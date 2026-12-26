@@ -1,4 +1,4 @@
-# Historical tables and exhibit sources
+# Course tables and exhibit sources
 
 [Regeneration](../docs/REPRODUCTION.md) · [Study population](../docs/DATA.md) · [Prespecified settings](../design/README.md)
 
@@ -52,3 +52,7 @@ The metric status distinguishes supported, missing, invalid, undefined, not comp
 | M2/MOOC · 27611 | 1 | 1 | 0 | 0 | 0 |
 
 Ten baseline pairs have all five values. Thirteen have partial coverage and five have none. M3/Email-EU at seed 27611 retains an accepted compact metric without local query rows. The input status separates missing or invalid evidence, unfinished stages and pending live checks. No target is admitted by this retrospective report. Private source locators, input indexes, actual per-request operands, snapshots and weights remain outside Git.
+
+## N03 · Delayed availability
+
+The [diagnostic dictionary](n03/README.md) describes the 50 predictor positions, 1,342 conditions, 18,800 offered primary queries, and the distinction between an authenticated boundary and a complete outcome. The design edition includes the crossed layout and a constructed dependence example. Historical file access confers no authority to run a trained predictor.

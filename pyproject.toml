@@ -5,11 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aai-temporal"
 version = "0.1.0"
-description = "Bitemporal decision semantics and chronological evidence for AAI-A-1.0"
+description = "Bitemporal decision semantics and delayed-availability diagnostics for AAI-A-1.0"
 requires-python = ">=3.12"
 
 [project.optional-dependencies]
 report = ["matplotlib>=3.8", "ipykernel>=6", "nbclient>=0.10", "nbformat>=5.10"]
+
+operators = ["numpy==2.5.5", "torch==2.8.0", "torch-geometric==2.7.0", "torch-scatter==2.1.2"]
+
+[tool.setuptools.package-data]
+"aai.operators" = ["NOTICE.md", "LICENSE.jodie", "tgb/LICENSE", "dyglib/LICENSE"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

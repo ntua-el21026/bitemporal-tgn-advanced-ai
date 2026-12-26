@@ -1,0 +1,17 @@
+# CPU operator provenance
+
+The course implementation adapts the author's Part A P-core operators, November 29, 2026 production freeze, typed S0 codec, and v1.3 live-state checks. The trained pathway reads the frozen operator configuration and strict named parameters. It uses no sibling packages. The separate development constructor uses the same dimensions, CPU algorithms, and feature widths with generated inputs, seeded initialization, and synthetic role scalers. It supplies no trained evidence.
+
+| Files | Upstream source and modifications | Terms |
+|---|---|---|
+| `tgb/` including DyRep memory | [TGB](https://github.com/shenyangHuang/TGB/tree/3b83e5cfb2010743fd4f7a80a01b0e19dfcf78cb/modules), based on PyG. Selected memory, last-neighbor, message, attention, time, and decoder layers with local imports. | [MIT, TGB Team](tgb/LICENSE) |
+| `native_jodie.py` | [JODIE](https://github.com/claws-lab/jodie/tree/177409bf8d173d4200547e2d5bf2dd0f701ebb77). Neural layers and projection from the coupled model. All original parameter slots remain present for strict checkpoint loading. | [MIT, srijankr](LICENSE.jodie) |
+| `dyglib/` | [DyGLib](https://github.com/yule-BUAA/DyGLib/tree/3aacc36b94b8d2d8293d70a74fdf6d39089b4163). Selected TGAT, DyGFormer, and shared layers. The course supplies the sampler and count construction. | [MIT, Yu Le](dyglib/LICENSE) |
+
+## Frozen boundaries
+
+Configure a dedicated, single-thread CPU worker with `configure_cpu()`. Use `aai.admission` to qualify and consume a target. `restore` accepts selected and state bytes under the checked receipts. It verifies both content identities, loads tensors and plain containers with restricted deserialization, validates typed fingerprints, reinstalls the recorded process generators, and tests the installed logical state. A successfully installed state still needs the detached continuation and prediction checks in the admission reader.
+
+`step` consumes one admissible physical interaction in application order. TGN and DyRep retain insertion order in their recent-neighbor structures and use signed elapsed ticks with the registered single-round conversion. DyRep computes attention before inserting, then scores from memory. JODIE preserves both role banks and standardized signed elapsed times. The history models insert into an index ordered by event tick and physical ID. TGAT uses strict recursive cutoffs and DyGFormer preserves sequence truncation and per-chunk padding.
+
+`score` accepts only `ScoreInput`. It checks actual words, owner identities, active indexes, storage ranges, write versions, and generators on both sides of the call. `fork` detaches the owner before scoring or advancing a branch. No other user of process-wide generators may run concurrently. `live` expresses owner state with stable physical identities. Incidence follows the application ledger and counts both ends of a self interaction. Neighborhood IDs and corresponding peers follow the native retrieval index. Ordered message slots are source then destination. A value of −1 means no pending entry or no previous item. The global owner −1 retains the cursor and JODIE sentinel where applicable. Raw insertion ordinals and scratch tensors are checked for restoration and purity, outside the aligned cross-order metric. Read witnesses identify real owners and their actual semantic accesses, with the selected physical events retained separately.

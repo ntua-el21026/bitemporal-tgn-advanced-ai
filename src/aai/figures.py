@@ -303,11 +303,11 @@ def baselines(pairs):
     fig = _sheet(
         "F04   Chronological P-core test results",
         "One point per supported predictor. Each label gives the number of usable seeds out of five. Higher MRR is better.",
-        8.6,
+        12.5,
     )
     axes = fig.subplots(3, 2)
     fig.subplots_adjust(
-        left=0.125, right=0.97, top=0.86, bottom=0.13, wspace=0.40, hspace=0.57
+        left=0.125, right=0.97, top=0.90, bottom=0.095, wspace=0.40, hspace=0.34
     )
     for ax, ds in zip(axes.flat, NAMES):
         group = [r for r in pairs if r["dataset"] == ds]
@@ -337,9 +337,11 @@ def baselines(pairs):
                 )
             for j, value in enumerate(row["seeds"]):
                 if value is not None:
-                    ax.plot(value, i + 0.145 * (j - 2), "o", ms=4.3, color=BLUE)
+                    ax.plot(value, i + 0.15 * (j - 2.8), "o", ms=3.9, color=BLUE)
             if row["mean"] is not None:
-                ax.plot(row["mean"], i, "D", ms=5.5, color=GOLD, mec="white", mew=0.7)
+                ax.plot(
+                    row["mean"], i + 0.39, "D", ms=5.5, color=GOLD, mec="white", mew=0.7
+                )
     fig.text(
         0.53,
         0.065,
@@ -364,7 +366,7 @@ def baselines(pairs):
                 c=GOLD,
                 ls="",
                 marker="D",
-                label="Five-seed mean only with full support",
+                label="Mean in bottom lane (5/5 only)",
             ),
         ],
     )

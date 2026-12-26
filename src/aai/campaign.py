@@ -1,0 +1,131 @@
+"""Plan by default. Acquisition requires a named member, condition and explicit mode."""
+
+import argparse
+import json
+import os
+import time
+from pathlib import Path
+
+from .design import read_design, require
+from .journal import Journal, atomic, encode, private_dir
+from .plan import plan
+
+
+def start(private):
+    """Call once immediately before the first authorized input preparation."""
+    root = private_dir(private)
+    require(
+        not (root / "n03" / "production").exists()
+        and not (root / "admissions").exists(),
+        "clock or prior experimental material already exists",
+    )
+    store = Journal(root, "production", True)
+    now = time.time_ns()
+    body = encode(
+        {
+            "design": "AAI-A-1.0",
+            "start_ns": now,
+            "deadline_ns": now + 120 * 3600 * 10**9,
+        }
+    )
+    atomic(store.base / "clock", store.sign(body) + body, new=True)
+    return require_clock(root)
+
+
+def require_clock(private):
+    store = Journal(private, "production")
+    data = (store.base / "clock").read_bytes()
+    require(store.sign(data[32:]) == data[:32], "clock identity")
+    clock = json.loads(data[32:])
+    require(
+        clock["design"] == "AAI-A-1.0"
+        and clock["start_ns"]
+        <= time.time_ns()
+        < clock["deadline_ns"]
+        == clock["start_ns"] + 120 * 3600 * 10**9,
+        "experiment outside authorized window",
+    )
+    return clock
+
+
+def worker(study, root, u, development):
+    from .admission import consume, decision_path, generated
+    from .worker import Worker
+
+    if development:
+        case = generated(u.model, u.dataset, u.training_seed)
+    else:
+        require_clock(root)
+        path = decision_path(root, (u.dataset, u.model, u.training_seed))
+        case = consume(root, json.loads(path.read_text()))
+    return Worker(study, case, Journal(root, case.namespace, create=development))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action",
+        choices=("plan", "start", "execute", "reduce", "ready"),
+        default="plan",
+        nargs="?",
+    )
+    parser.add_argument("--private", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--unit")
+    parser.add_argument("--children", type=int, nargs="+")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--development", action="store_true")
+    mode.add_argument("--production", action="store_true")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    study = read_design()
+    units = plan(study)
+    if args.action == "plan":
+        from .publication import design_edition
+
+        if args.output:
+            design_edition(study, units, args.output, args.private)
+        print(json.dumps({"units": len(units), "streams": list(study.workloads())}))
+        return
+    if not args.private or not (args.production or args.development):
+        parser.error("Choose an external private root and explicit namespace")
+    root = private_dir(args.private)
+    if args.action == "start":
+        require(args.production, "clock is only for authorized preparation")
+        print(start(root))
+    elif args.action == "execute":
+        require(args.unit in units, "one exact issued unit key required")
+        unit = units[args.unit]
+        w = worker(study, root, unit, args.development)
+        print(
+            w.journal.namespace,
+            unit.key,
+            "committed groups or searches",
+            w.execute(unit, args.children),
+        )
+    else:
+        from .publication import reduce_store
+
+        if args.action == "ready":
+            require(args.production, "ready queue requires controlled admissions")
+            require_clock(root)
+
+        require(
+            not args.development or args.unit in units,
+            "select one development member by unit",
+        )
+        require(args.action == "ready" or args.output, "output required")
+        result = reduce_store(
+            study,
+            units,
+            root,
+            args.development,
+            args.output,
+            args.unit,
+            args.action == "ready",
+        )
+        print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

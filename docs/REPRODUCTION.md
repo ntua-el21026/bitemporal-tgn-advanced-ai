@@ -1,12 +1,12 @@
-# Reproducing the chronological reports
+# Reproducing the course reports
 
 [Overview](../README.md) · [Results and provenance](../results/README.md) · [Execution boundaries](EXECUTION.md)
 
-The two notebooks are independent offline reports. Use the root of this checkout as the working directory. The scientific definitions are those of [AAI-A-1.0](../design/README.md). Historical evidence comes from the author's earlier Part A work. The course readers and displays implement a separate analysis. They do not start a trained model.
+The three notebooks run offline. Use the root of this checkout as the working directory. The scientific definitions are those of [AAI-A-1.0](../design/README.md). Historical evidence comes from the author's earlier Part A work. The course readers and displays implement a separate analysis. They do not start a trained model.
 
 ## Regenerate the reports
 
-Use Bash with an existing Python environment containing the reporting dependencies in [pyproject.toml](../pyproject.toml). The reviewed environment for rendering used CPython 3.12.14, Matplotlib 3.11.2, NumPy 2.5.5, ipykernel 7.4.0, nbclient 0.11.0 and nbformat 5.11.1. Use CPython 3.12.14 for the recorded sampling behavior. The controlled readers and tests use the standard library, including the Europe/Paris time zone database. A separate environment can install the package with its report extra using `uv pip install '.[report]'` where the dependencies are available. An existing compatible environment requires no installation.
+Use Bash with an existing Python environment containing the reporting dependencies in [pyproject.toml](../pyproject.toml). The reviewed environment for rendering used CPython 3.12.14, Matplotlib 3.11.2, NumPy 2.5.5, ipykernel 7.4.0, nbclient 0.11.0 and nbformat 5.11.1. Use CPython 3.12.14 for the recorded sampling behavior. The retrospective readers use the standard library, including the Europe/Paris time zone database. The separate diagnostic worker requires the frozen operator environment described below. A separate environment can install the package with its report extra using `uv pip install '.[report]'` where the dependencies are available. An existing compatible environment requires no installation.
 
 ```bash
 export PRIVATE="$(dirname "$PWD")/bitemporal-tgn-advanced-ai-storage"
@@ -18,7 +18,7 @@ mkdir -p "$PRIVATE/review"
 python -m aai.report --review "$PRIVATE/review"
 ```
 
-This executes each cleared source in a fresh kernel. It writes `01_data_and_oracle_report.ipynb` and `02_models_and_validation_report.ipynb` outside the checkout and updates changed SVG exports under `results/`. Use `--only 01` or `--only 02` for one report. Each kernel needs the course package, design and release tables. No network, other project, private dataset, scheduler or GPU is required. To work interactively, start a kernel from the same directory and environment.
+This executes each cleared source in a fresh kernel. It writes `01_data_and_oracle_report.ipynb`, `02_models_and_validation_report.ipynb` and `03_failure_modes_report.ipynb` outside the checkout and updates changed SVG exports under `results/`. Use `--only 01`, `--only 02` or `--only 03` for one report. Each kernel needs the course package, design and release tables. No network, other project, private dataset, scheduler or GPU is required. To work interactively, start a kernel from the same directory and environment.
 
 A missing table is identified at the point of use. Sections without its operands cannot supply new observations. Other independent sections can still run. Incompatible records fail validation. Interpret the prose as describing the accompanying edition. Review coverage and commentary again before publishing any updated edition. A previously exported figure is not evidence for a new table.
 
@@ -64,7 +64,82 @@ The public historical comparison is separate from the suspended upstream campaig
 ## Focused checks
 
 ```bash
-python -m unittest discover -s tests -v
+python -m unittest discover -s tests -p test_reporting.py -v
 ```
 
-The tests cover temporal cutoffs, delayed and tie-only assignments, score layouts, exact comparisons, masked support, complete-group boundaries, receipt joins and partial displays. Synthetic checks establish behavior of these components only. The offline executions exercise the reports against the actual course tables.
+For another historical check, select the relevant module from test_methods.py, test_evidence.py and test_sources.py. These modules cover temporal cutoffs, delayed and tie-only assignments, score layouts, exact comparisons, masked support, complete-group boundaries and receipt joins. Synthetic checks establish behavior of these components only. The offline executions exercise the reports against the actual course tables.
+
+## Diagnostic planning and a targeted inventory refresh
+
+Use the repository root, an existing compatible environment and the variables above. Planning reads the issued registers. The retrieval command reconciles known missing keys, references and recorded sizes in place. It produces only a private catalog at `$PRIVATE/evidence/retrieval-plan.json`. Its priority order covers the missing recovery member first, the remaining diagnosis prerequisites second and incremental compact baseline evidence last. A key contributes bytes once across all its dependent roles. Unknown sizes, unusable inputs and unresolved parents remain distinct.
+
+```bash
+python -m aai.campaign plan
+python -m aai.retrieval --private "$PRIVATE"
+```
+
+When the owner supplies a read-only object store, set `EXTRA` to its root. Use the same two-character prefix convention as for the historical index. Repeat `--member` for every affected predictor listed under the recovered keys. For example, the following commands refresh the designated MOOC member and derive a pre-acquisition edition. They inspect only the named targets and regenerate their dependent inventory and display views. If study-specific staging is needed, start accounting **before** staging. No command here retrieves an object from a provider.
+
+```bash
+python -m aai.retrieval --private "$PRIVATE" --store "$EXTRA" --member mooc/M2/27611
+python -m aai.campaign plan --private "$PRIVATE" --output results/n03
+python -m aai.report --only 02 --review "$PRIVATE/review/current"
+python -m aai.report --only 03 --review "$PRIVATE/review/current"
+```
+
+The coverage writer refuses to replace an observed edition or to infer zero admissions once experimental records exist. In that case use controlled reduction. Reopen affected reports after changing their source tables. Incomplete or stale release files fail the edition check.
+
+## Exercise the worker with generated inputs
+
+Use a dedicated Linux process with one CPU thread and a matching preexisting scientific environment. The `operators` extra records package versions. The specific Torch and torch-scatter builds, interpreter, deterministic execution, precision and devices must also match each producer receipt. Package versions alone do not qualify a numerical path. See the [operator notes](../src/aai/operators/NOTICE.md) for attribution and state semantics. A CUDA-enabled build can serve CPU inference. M2/Wikipedia retains a distinct CUDA training class.
+
+This bounded example uses generated data and an owner-only development store. The example uses the same keys as the issued units within a separate namespace. It uses 24 artificial groups and three original observations. No private historical source is opened. Its files cannot supply the course report. Use a new development directory when the implementation changes.
+
+```bash
+export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+DEV="$(mktemp -d "$PRIVATE/review/generated.XXXXXXXX")"
+unit='wikipedia/M2/27611:controls:no_delay:-:-'
+python -m aai.campaign execute --development --private "$DEV" --unit "$unit"
+python -m aai.campaign reduce --development --private "$DEV" --unit "$unit" --output "$DEV/tables"
+```
+
+The development reducer selects the predictor of the named unit and checks all its available boundaries. For focused software checks, select the relevant module in the same environment.
+
+```bash
+python -m unittest discover -s tests -p test_campaign.py -v
+```
+
+The other diagnostic modules are `test_admission.py`, `test_operators.py`, `test_interventions.py`, `test_outcomes.py` and `test_statistics.py`. They cover generated operators, historical schema obligations, counterexamples and exact small calculations. The frozen releases and trained checkpoints remain untested by these cases.
+
+## Controlled operations after experimental release
+
+These commands document separate operations for the authorized experiment. They are outside the offline reproduction path. The current design edition supplies no such authorization. Use one protected, durable course root. The wall clock starts once, immediately before the first preparation of released experimental inputs. Staging, waiting, admissions, acquisition, verification, reduction and retries all consume the same 120 hours. Never recreate the authority or the clock to resume work.
+
+```bash
+python -m aai.campaign start --private "$PRIVATE" --production
+```
+
+In a qualified CPU environment, issue a decision for a specified role and member. Repeating `--member` requests a set and requires every requested position to pass. Individual decisions remain usable if an unrelated member fails. Each decision binds the original source, accepted receipts, transformation, weight and snapshot identities, chronological query rows, numerical context and live witnesses. The subsequent worker reopens these operands. The suspended parent campaign's population-wide handoff remains unresolved.
+
+```bash
+python -m aai.admission --private "$PRIVATE" --role diagnosis --member collegemsg/M1/27611 --qualify
+python -m aai.campaign ready --private "$PRIVATE" --production
+```
+
+Pass a single ready key to a worker. For a stateful run, omit `--children`. For an isolated batch, pass only its approved group indices. These examples show successive dependencies for one training seed.
+
+```bash
+run=(python -m aai.campaign execute --private "$PRIVATE" --production)
+"${run[@]}" --unit 'collegemsg/M1/27611:controls:no_delay:-:-'
+"${run[@]}" --unit 'collegemsg/M1/27611:controls:tie_only:7611:-'
+"${run[@]}" --unit 'collegemsg/M1/27611:original:independent/lower:7611:-'
+"${run[@]}" --unit 'collegemsg/M1/27611:isolated:independent/lower:7611:-' --children 2 23
+```
+
+Repeat the same command after an interruption. The journal authenticates every completed group and its predecessor. It restores only the last committed boundary. A missing or changed required parent invalidates its descendants. Preserve the private authority, attempts, original decisions and input stores together. The release procedure requires a separate integrity review before replacing the public edition.
+
+```bash
+python -m aai.campaign reduce --private "$PRIVATE" --production --output "$PRIVATE/review/diagnostic-tables"
+```
+
+The reducer reads authenticated projections and lossless operands without installing a predictor. A later scientific review can read the stored evidence after acquisition closes. This does not authorize extending the experiment. Inspect the private `n03/production/withheld.json` for specific failures. Only reviewed compact tables and their corresponding manifest belong under `results/n03/`. Then use `python -m aai.report --only 03 --review "$PRIVATE/review/current"` for the offline report.

@@ -89,6 +89,18 @@ def exhibit(fig, folder, name, description):
     display(Image(data=raster.getvalue(), width=880, alt=description))
 
 
+def withdraw(folder, name):
+    """Replace only a previous generated export if the supporting table disappears."""
+    path = folder / (name + ".svg")
+    if path.is_file() and f"<dc:title>{name}</dc:title>" in path.read_text():
+        with NamedTemporaryFile(mode="w", dir=folder, delete=False) as tmp:
+            tmp.write(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="520" height="48">'
+                f'<text x="10" y="30">{name} unavailable. Supporting evidence missing.</text></svg>\n'
+            )
+        Path(tmp.name).replace(path)
+
+
 def execute():
     import nbformat
     from nbclient import NotebookClient
@@ -98,7 +110,7 @@ def execute():
         description="Execute course reports from the repository root"
     )
     parser.add_argument("--review", type=Path, required=True)
-    parser.add_argument("--only", choices=["01", "02"])
+    parser.add_argument("--only", choices=["01", "02", "03"])
     args = parser.parse_args()
     folder = args.review.resolve()
     if folder.is_relative_to(Path.cwd().resolve()):
@@ -109,7 +121,7 @@ def execute():
     os.environ["PATH"] = (
         str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]
     )
-    for stem in ("01_data_and_oracle", "02_models_and_validation"):
+    for stem in ("01_data_and_oracle", "02_models_and_validation", "03_failure_modes"):
         if args.only and not stem.startswith(args.only):
             continue
         nb = nbformat.read(Path("notebooks") / (stem + ".ipynb"), as_version=4)
