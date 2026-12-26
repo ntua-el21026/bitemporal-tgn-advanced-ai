@@ -97,6 +97,9 @@ def structural():
     total = sum(len(t["groups"]) for t in groups if t["family"] == "isolated")
     require(
         len({t["unit"] for t in groups}) == 1342
+        and len(groups) == 5522
+        and len(recovery) == 88
+        and counts["isolated"] == 4290
         and total == 31680
         and counts["dense"] == 110
         and sum(len(t["groups"]) for t in recovery) == 208
@@ -105,7 +108,25 @@ def structural():
         and all(set(t["parents"]) <= graph.keys() for t in groups),
         "incomplete graph",
     )
+    units = plan(study)
+    for name, assigned in groupby(
+        sorted(groups, key=lambda t: t["unit"]), key=lambda t: t["unit"]
+    ):
+        unit = units[name]
+        tasks = list(assigned)
+        require(
+            all(tuple(t["parents"]) == tuple(unit.parents) for t in tasks),
+            "changed dependencies",
+        )
+        if unit.family == "isolated":
+            require(
+                tuple(g for t in tasks for g in t["groups"])
+                == tuple(positions(study, unit, False)),
+                "lost or duplicated child",
+            )
     return workload.inventory(study) | {
+        "n03_assignments": len(groups),
+        "n04_assignments": len(recovery),
         "n03": 1342,
         "primary": counts["original"],
         "primary_queries": study.spec["diagnosis"]["primary_offered_queries"],
@@ -143,15 +164,19 @@ def reason(t, slot, at):
         return "numerical class"
     if "allowed" in slot and t["key"] not in slot["allowed"]:
         return "outside bounded qualification"
-    if t["exclusive"] and not slot.get("stratum"):
+    if t["exclusive"] and (
+        not slot.get("stratum")
+        or not slot.get("releases", {}).get(t["member"])
+        and slot["provider"] == "google"
+    ):
         return "timing qualification"
     if "strata" in t and slot.get("stratum") not in t["strata"]:
         return "matching minimal path"
     if t.get("prior") and slot.get("releases", {}).get(t["member"]) != t["prior"]:
         return "replacement stratum"
-    need = slot["profiles"].get(t["profile"])
+    need = slot.get("envelopes", slot["profiles"]).get(t["profile"])
     if not need:
-        return "unmeasured workload"
+        return "missing resource envelope"
     for field in ("memory", "scratch", "bandwidth"):
         if not 0 < need[field] <= slot[field]:
             return field

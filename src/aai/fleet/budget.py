@@ -1,5 +1,6 @@
 """Residual makespan and independent clearance. Durations are non-overlapping ns."""
 
+import itertools
 import json
 import subprocess
 from collections import Counter
@@ -50,8 +51,15 @@ def approved(folder, name):
     """The protected public key is provisioned out of band. No signing method here."""
     path = folder / (name + ".json")
     raw = path.read_bytes()
+    check_signature(folder, raw, path.with_suffix(".sig").read_bytes())
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def check_signature(folder, raw, signature):
     # Verify exactly the bytes to be consumed even across atomic updates.
-    with NamedTemporaryFile() as message:
+    with NamedTemporaryFile() as message, NamedTemporaryFile() as sig:
+        sig.write(signature)
+        sig.flush()
         message.write(raw)
         message.flush()
         result = subprocess.run(
@@ -66,14 +74,13 @@ def approved(folder, name):
                 "-in",
                 message.name,
                 "-sigfile",
-                str(path.with_suffix(".sig")),
+                sig.name,
             ],
             check=False,
             capture_output=True,
             timeout=10,
         )
     require(result.returncode == 0, "independent review signature")
-    return json.loads(raw, object_pairs_hook=unique)
 
 
 def natural(x):
@@ -110,33 +117,58 @@ def duration(t, obs, slow):
         )
     if t["family"] in ("original", "controls", "one_factor", "dense", "minimal"):
         require(phases["cold"] > 0, "cold coverage")
-    require(
-        obs["groups"] == len(t["groups"]) or t["family"] == "isolated", "phase geometry"
+    require(obs["groups"] == len(t["groups"]), "phase geometry")
+    return scale(obs["elapsed_ns"], obs, slow)
+
+
+def scale(n, record, slow):
+    return (n * (record["slower_ppm"] if slow else 1000000) + 999999) // 1000000
+
+
+def segments(t, slot, remaining):
+    """The child batch already is a restart unit. Split only sequential decisions."""
+    width = (
+        slot.get("chunk")
+        if not t["exclusive"]
+        and t["family"] not in ("catalog", "intervention", "isolated")
+        else None
     )
-    # Scale the variable terms of an ordered child batch only. Never prorate
-    # startup or a policy block. Leave in-flight work fully reserved until commit.
-    fixed = phases["startup"] + phases["transfer"]
-    variable = obs["elapsed_ns"] - fixed
-    ns = fixed + (variable * len(t["groups"]) + obs["groups"] - 1) // obs["groups"]
-    return (ns * obs["slower_ppm"] + 999999) // 1000000 if slow else ns
+    width = width or len(remaining)
+    for i in range(0, len(remaining), width):
+        yield remaining[i : i + width]
 
 
-def forecast(graph, cut, slots, overheads, at):
-    """List schedule with real dependency barriers, whole-host locks and explicit outages."""
+def route(task, slot, groups):
+    obs = slot["profiles"].get(task["profile"])
+    if obs and "segments" in obs:
+        obs = obs["segments"].get(digest(groups))
+        if obs is None and task["exclusive"]:
+            obs = slot["profiles"][task["profile"]]["segments"].get("block")
+    if not obs or obs["groups"] != len(groups):
+        return None
+    if (task["family"] == "isolated" or groups != task["groups"]) and obs.get(
+        "positions"
+    ) != groups:
+        return None
+    if obs["peak_bytes"] > slot["memory"]:
+        return None
+    return obs
+
+
+def forecast(
+    graph, cut, slots, overheads, at, *, phase="complete", storage_limits=None
+):
+    """Schedule each legal grant with one serialized transfer and publication channel."""
+    import graphlib
+    from bisect import bisect_left, insort
+
+    from . import storage
+
     capacity(slots)
-    require(set(overheads) == set(OVERHEAD), "unmeasured overhead phases")
-    for item in overheads.values():
-        require(
-            natural(item["observed_ns"])
-            and natural(item["slower_ppm"])
-            and item["slower_ppm"] > 10**6
-            and type(item["pending"]) is int
-            and item["pending"] >= 0,
-            "overhead evidence",
-        )
-    require(overheads["close"]["pending"] >= 1, "no close reserve")
+    require(phase in ("complete", "diagnosis", "recovery"), "unknown forecast")
     done = set(cut["done"])
     active = cut["running"]
+    advanced = "reservations" in cut
     require(
         done <= graph.keys()
         and set(active) <= graph.keys() - done
@@ -146,52 +178,148 @@ def forecast(graph, cut, slots, overheads, at):
         ),
         "invalid progress",
     )
-    require(not cut.get("failed"), "unresolved failed obligations")
-    if cut.get("assessment"):
-        require(
-            all(k in done or t["exclusive"] for k, t in graph.items()),
-            "premature assessment",
-        )
-    else:
-        require(
-            not any(graph[k]["exclusive"] for k in done | active.keys())
-            and overheads["assessment"]["pending"],
-            "assessment missing",
-        )
-    order = sorted(
-        (k for k in graph if k not in done),
-        key=lambda k: (graph[k]["exclusive"], k not in active, -graph[k]["critical"]),
+    assessed = bool(cut.get("assessment"))
+    require(
+        (
+            all(k in done or t["exclusive"] for k, t in graph.items())
+            if assessed
+            else not any(graph[k]["exclusive"] for k in done | active.keys())
+        ),
+        "premature assessment",
     )
-    # Kahn order within each phase, prioritizing the longest available chains.
-    import graphlib
-
+    require(
+        phase == "complete" or phase == ("recovery" if assessed else "diagnosis"),
+        "wrong phase",
+    )
+    needed = set(OVERHEAD)
+    if phase == "diagnosis":
+        needed = {"preparation", "qualification", "close"}
+    elif phase == "recovery":
+        needed = {"qualification", "reference", "sizing", "close"}
+    if advanced:
+        needed.add("approval")
+    for name in needed & overheads.keys():
+        item = overheads[name]
+        require(
+            natural(item["observed_ns"])
+            and natural(item["slower_ppm"])
+            and item["slower_ppm"] > 10**6
+            and type(item["pending"]) is int
+            and item["pending"] >= 0,
+            "overhead evidence",
+        )
+    require(overheads["close"]["pending"] >= 1, "no close reserve")
+    if not assessed and "assessment" in needed and "assessment" in overheads:
+        require(overheads["assessment"]["pending"], "assessment missing")
+    jobs = [
+        k
+        for k, t in graph.items()
+        if k not in done and (phase != "diagnosis" or not t["exclusive"])
+    ]
+    # Minimal executions are the prerequisites for stratum-matched profiles.
+    order = sorted(
+        jobs,
+        key=lambda k: (
+            k not in active,
+            graph[k]["family"] == "profile",
+            -graph[k]["critical"],
+            k,
+        ),
+    )
     topology = graphlib.TopologicalSorter(
         {k: set(graph[k]["parents"]) - done - {"assessment"} for k in order}
     )
     jobs = sorted(
-        topology.static_order(), key=lambda k: (graph[k]["exclusive"], k not in active)
+        topology.static_order(),
+        key=lambda k: (
+            graph[k]["exclusive"],
+            k not in active,
+            graph[k]["family"] == "profile",
+        ),
     )
+    partial = cut.get("partial", {})
 
     def scenario(slow=False, loss=None):
         def cost(name):
+            if name not in needed or name not in overheads:
+                return 0
             r = overheads[name]
-            return (
-                r["observed_ns"] * r["pending"] * (r["slower_ppm"] if slow else 1000000)
-                + 999999
-            ) // 1000000
+            return scale(r["observed_ns"] * r["pending"], r, slow)
 
-        start = sum(cost(x) for x in ("qualification", "preparation"))
-        free = {k: start for k in slots if slots[k]["boot"] != loss}
+        start = cost("preparation") + cost("qualification")
+        free = {k: start for k, s in slots.items() if s["boot"] != loss}
+        ends = dict.fromkeys(done, 0)
         reference = {}
         minimal = {}
         for k, stratum in cut.get("strata", {}).items():
             if graph[k]["family"] == "minimal":
-                minimal[k[:3], stratum] = start
+                for slot_id in cut.get("eligible_minimal", {}).get(k, []):
+                    minimal[k[:3], stratum, slot_id[-1]] = start
                 reference[k[:3]] = start
-        ends = dict.fromkeys(done, 0)
-        critical = None
-        missing = Counter()
         barrier = None
+        missing = Counter()
+        reasons = Counter()
+        for h in needed - overheads.keys():
+            missing["overhead/" + h] += 1
+            reasons["unmeasured"] += 1
+        for k in cut.get("failed", []):
+            missing[graph[k]["profile"]] += 1
+            reasons[
+                "unknown publication"
+                if k in cut.get("unresolved", [])
+                else "failed obligation"
+            ] += 1
+        for k in cut.get("intrinsic", []):
+            missing[k] += 1
+            reasons["incomplete policy coverage"] += 1
+        channel = []
+        demands = Counter()
+        # The controller must be available to collect each pending result.
+        # Reserve its bounded collection tail before filling the remaining gaps.
+        for k, r in cut.get("reservations", {}).items():
+            if r["boot"] == loss:
+                continue
+            begin = max(0, r["stop"] - at)
+            tail = max(0, r["collect_until"] - at)
+            if tail > begin:
+                insort(channel, (begin, tail))
+        if cut.get("issue_ns"):
+            channel.append((0, cut["issue_ns"]))
+            channel.sort()
+        merged = []
+        for a, b in channel:
+            if merged and a < merged[-1][1]:
+                if advanced:
+                    missing["controller"] += 1
+                    reasons["collection windows overlap"] += 1
+                merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+            else:
+                merged.append((a, b))
+        channel = merged
+
+        # Insert into gaps, including while a worker is doing neural computation.
+        def reserve(bookings, after, ns):
+            i = bisect_left(channel, (after, 0))
+            if i:
+                after = max(after, channel[i - 1][1])
+            while i < len(channel) and channel[i][0] < after + ns:
+                after = channel[i][1]
+                i += 1
+            bookings.append((after, after + ns))
+            return after + ns
+
+        critical = None
+        occupied = Counter(cut.get("retained", {}))
+        space = Counter()
+        lane_peak = {}
+        for active_key, r in cut.get("reservations", {}).items():
+            for h, amount in r.get("charge", {}).items():
+                occupied[h] += amount["retained"]
+                lane_peak[active[active_key], h] = amount["temporary"]
+                space[h] += amount["temporary"]
+        claims = 0
+        lost_work = 0
+        waits = 0
         for key in jobs:
             t = graph[key]
             if t["exclusive"] and barrier is None:
@@ -199,53 +327,158 @@ def forecast(graph, cut, slots, overheads, at):
                     cost(x) for x in ("assessment", "sizing", "reference")
                 )
             after = max([ends.get(p, 0) for p in t["parents"]] + [barrier or 0])
-            choices = []
-            if t["family"] == "isolated" and cut.get("partial", {}).get(key):
-                t = t | {"groups": cut["partial"][key]}
+            first = key[:3]
+            if t.get("audits"):
+                after = max(after, reference.get(first, 0))
             if t["exclusive"]:
                 t = t | {"prior": cut.get("replacements", {}).get(key)}
-                if t.get("audits"):
-                    after = max(after, reference.get(key[:3], 0))
+                if t["prior"] and not 1 <= cut.get("disturbances", {}).get(key, 0) <= 2:
+                    missing[t["profile"]] += 1
+                    reasons["ineligible replacement"] += 1
+                    continue
+            groups = partial.get(key, t["groups"])
+            binding = cut.get("reservations", {}).get(key)
+            running = active.get(key)
+            if running and binding:
+                # The active segment is inseparable from its original reservation.
+                release = max(0, binding["collect_until"] - at)
+                held = [
+                    n
+                    for n in free
+                    if n == running
+                    or t["exclusive"]
+                    and slots[n]["boot"] == binding["boot"]
+                ]
+                if running not in free:
+                    waits = max(waits, release)
+                    lost_work += max(0, at - binding["started"])
+                    after = max(after, release)
+                    if t["exclusive"]:
+                        # Contact loss never establishes a disturbance. Only the
+                        # disposition transition can create a replacement task.
+                        missing[t["profile"]] += 1
+                        reasons["unresolved active timing host"] += 1
+                        continue
+                else:
+                    for n in held:
+                        free[n] = max(free[n], release)
+                    after = max(after, release)
+                    groups = groups[binding["count"] :]
+                    if not groups:
+                        ends[key] = after
+                        if t.get("audits"):
+                            reference.setdefault(first, after)
+                        if t["family"] == "minimal":
+                            for position in t["groups"]:
+                                minimal[first, binding["stratum"], position[-1]] = after
+                        continue
+            if key in cut.get("failed", []):
+                continue
+            best = None
+            obstacles = set()
             for name in free:
                 s = slots[name]
-                if (
-                    key in active
-                    and name != active[key]
-                    and (active[key] in free or t["exclusive"])
-                ):
+                if running and not binding and running in free and name != running:
                     continue
                 earliest = after
                 if t["family"] == "profile":
-                    path = (key[:3], s.get("stratum"))
+                    path = (first, s.get("stratum"), key[-1])
                     if path not in minimal:
+                        obstacles.add("unmatched stratum")
                         continue
                     earliest = max(earliest, minimal[path])
-                if reason(t, s, at):
-                    continue
-                obs = s["profiles"][t["profile"]]
-                if obs["peak_bytes"] > obs["memory"]:
+                why = reason(t, s, at)
+                if why:
+                    obstacles.add(why)
                     continue
                 owners = (
                     [n for n in free if slots[n]["boot"] == s["boot"]]
                     if t["exclusive"]
                     else [name]
                 )
-                end = max(earliest, max(free[n] for n in owners)) + duration(
-                    t, obs, slow
-                )
-                if at + end <= s["until_ns"]:
-                    choices.append((end, name, owners))
-            if not choices:
+                end = max(earliest, max(free[n] for n in owners))
+                additions = Counter()
+                temp = Counter()
+                count = 0
+                price = Counter()
+                # Share the calendar until a feasible choice is found.
+                calendar = []
+                for count, piece in enumerate(segments(t, s, groups), 1):
+                    obs = route(t, s, piece)
+                    if obs is None:
+                        obstacles.add("unmeasured")
+                        break
+                    total = duration(t | {"groups": piece}, obs, slow)
+                    transfer = scale(obs["ns"]["transfer"], obs, slow)
+                    publish = scale(obs["ns"]["verification"], obs, slow)
+                    work = total - transfer - publish
+                    review = cost("approval")
+                    if review:
+                        end = reserve(calendar, end, review)
+                    end = reserve(calendar, end, transfer) + work
+                    end = reserve(calendar, end, publish)
+                    price.update(
+                        approval=review,
+                        transfer=transfer,
+                        publication=publish,
+                        worker=work,
+                        audit=scale(obs["ns"]["audit"], obs, slow),
+                    )
+                    if storage_limits:
+                        for host, amounts in storage.charge(s, t).items():
+                            additions[host] += amounts["retained"]
+                            temp[host] = max(temp[host], amounts["temporary"])
+                else:
+                    if at + end >= s["until_ns"]:
+                        obstacles.add("host cutoff")
+                        continue
+                    if storage_limits and any(
+                        occupied[h]
+                        + n
+                        + space[h]
+                        + max(0, temp[h] - lane_peak.get((name, h), 0))
+                        + storage_limits[h]["initial"]
+                        + storage_limits[h]["protected"]
+                        > storage_limits[h]["limit"]
+                        for h, n in additions.items()
+                    ):
+                        obstacles.add("storage")
+                        continue
+                    if best is None or end < best[0]:
+                        best = (
+                            end,
+                            name,
+                            owners,
+                            calendar,
+                            count,
+                            price,
+                            additions,
+                            temp,
+                        )
+            if best is None:
                 missing[t["profile"]] += 1
+                reasons.update(obstacles or {"no surviving placement"})
                 continue
-            end, name, owners = min(choices)
+            end, name, owners, chosen, count, price, additions, temp = best
+            for window in chosen:
+                insort(channel, window)
+            demands.update(price)
+            claims += count
+            occupied.update(additions)
+            for h, n in temp.items():
+                extra = max(0, n - lane_peak.get((name, h), 0))
+                lane_peak[name, h] = max(lane_peak.get((name, h), 0), n)
+                space[h] += extra
             if end >= max(free.values()):
                 critical = (key, name)
             ends[key] = end
             if t.get("audits"):
-                reference.setdefault(key[:3], end)
+                reference.setdefault(first, end)
             if t["family"] == "minimal":
-                minimal.setdefault((key[:3], slots[name]["stratum"]), end)
+                for position in t["groups"]:
+                    minimal.setdefault(
+                        (first, slots[name]["stratum"], position[-1]), end
+                    )
             for n in owners:
                 free[n] = end
         total = max(free.values(), default=start) + sum(
@@ -253,11 +486,34 @@ def forecast(graph, cut, slots, overheads, at):
         )
         if barrier is None:
             total += sum(cost(x) for x in ("assessment", "sizing", "reference"))
+        status = "scheduled"
+        if missing:
+            if reasons["failed obligation"] or reasons["incomplete policy coverage"]:
+                status = "coverage impossible"
+            elif (
+                reasons["unresolved active timing host"]
+                or reasons["unknown publication"]
+            ):
+                status = "pending disposition"
+            elif reasons["unmeasured"]:
+                status = "unmeasured"
+            elif not free:
+                status = "no surviving capacity"
+            else:
+                status = "placement not established"
         return {
             "ns": None if missing else total,
             "unplaced": dict(missing),
             "limiting": critical,
             "lost": loss,
+            "state": status,
+            "causes": dict(reasons),
+            "grants": claims,
+            "demand_ns": dict(demands),
+            "lost_work_ns": lost_work,
+            "wait_ns": waits,
+            "retained_bytes": dict(occupied),
+            "controller_busy_ns": sum(b - a for a, b in channel),
         }
 
     losses = [scenario(loss=s) for s in sorted({v["boot"] for v in slots.values()})]
@@ -269,9 +525,58 @@ def forecast(graph, cut, slots, overheads, at):
     return {"expected": scenario(), "slower_host": scenario(True), "lost_worker": worst}
 
 
+def committed_wave(doc, graph):
+    """Price the proposed lanes and cuts as reserved, never as free choices."""
+    from . import storage
+
+    original = doc["cut"]
+    if not doc.get("wave"):
+        return original
+    active = dict(original["running"])
+    fixed = dict(original["reservations"])
+    io = 0
+    for name, offer in sorted(doc["wave"].items()):
+        key = offer["key"]
+        slot = doc["slots"][name]
+        task = graph[key]
+        groups = next(
+            segments(task, slot, original["partial"].get(key, task["groups"]))
+        )
+        obs = route(task, slot, groups)
+        if not obs:
+            raise ValueError("unmeasured wave profile " + task["profile"])
+        io += scale(obs["ns"]["transfer"], obs, True)
+        live = scale(
+            obs["elapsed_ns"] - obs["ns"]["transfer"] - obs["ns"]["verification"],
+            obs,
+            True,
+        )
+        require(
+            io + live + doc["reserve_ns"] <= offer["work_ns"],
+            "wave transfer or service exceeds reservation",
+        )
+        active[key] = name
+        fixed[key] = {
+            "started": doc["issued_ns"],
+            "stop": offer["stop"],
+            "count": len(groups),
+            "collect_until": offer["stop"] + offer["collection_ns"],
+            "stratum": slot.get("stratum"),
+            "charge": storage.charge(slot, task),
+            "boot": slot["boot"],
+        }
+    return original | {"running": active, "reservations": fixed, "issue_ns": io}
+
+
 def assessment(doc, graph):
     result = forecast(
-        graph, doc["cut"], doc["slots"], doc["overheads"], doc["issued_ns"]
+        graph,
+        committed_wave(doc, graph),
+        doc["slots"],
+        doc["overheads"],
+        doc["issued_ns"],
+        phase=doc.get("horizon", "complete"),
+        storage_limits=doc.get("storage"),
     )
     remaining = {k: r["ns"] for k, r in result.items()}
     headroom = min(COURSE_END, doc["scope"]["clock"]["deadline_ns"]) - doc["issued_ns"]
@@ -279,23 +584,25 @@ def assessment(doc, graph):
         "scenarios": result,
         "remaining_ns": remaining,
         "headroom_ns": headroom,
-        "fit": all(natural(n) and n <= headroom for n in remaining.values()),
+        "fit": all(natural(n) and n < headroom for n in remaining.values()),
     }
 
 
 def preview(doc, graph):
-    """An unsigned calculation can expose gaps but can never confer authority."""
+    """Planning arithmetic is never an issue permission."""
     try:
-        if doc.get("namespace") != "production" or any(
-            slot.get("provider") != "google" for slot in doc["slots"].values()
-        ):
+        if doc.get("namespace") != "production":
             raise ValueError("no production measurements")
         if "bounded" in doc:
             raise ValueError("bounded observations only")
-        result = assessment(doc, graph)
-        missing = result["scenarios"]["expected"]["unplaced"]
-        if missing:
-            result.update(fit=None, unmeasured=sorted(missing))
+        # A planning cut may have no new reservations. It cannot authorize issue.
+        result = validate(doc, graph, "production", planning=True)
+        result["horizon"] = doc.get("horizon", "complete")
+        if result["horizon"] != "complete":
+            result["phase_fit"] = result["fit"]
+            result["fit"] = None
+        if any(n is None for n in result["remaining_ns"].values()):
+            result["fit"] = None
         return result
     except (ValueError, TypeError, KeyError) as exc:
         return {"fit": None, "remaining_ns": None, "unmeasured": [str(exc)]}
@@ -307,37 +614,21 @@ def fresh(doc, at, current):
         "stale progress or decision",
     )
     if "bounded" in doc:
-        require(at + doc["reserve_ns"] < doc["bounded"]["stop_ns"], "pilot cutoff")
-        return
-    require(
-        at + max(doc["remaining_ns"].values())
-        <= min(COURSE_END, doc["scope"]["clock"]["deadline_ns"]),
-        "insufficient residual time",
-    )
+        require(
+            at + doc["reserve_ns"] < doc["bounded"]["stop_ns"], "observation cutoff"
+        )
+    elif doc.get("purpose", "wave") == "wave":
+        require(
+            all(natural(n) for n in doc["remaining_ns"].values())
+            and at + max(doc["remaining_ns"].values())
+            < min(COURSE_END, doc["scope"]["clock"]["deadline_ns"]),
+            "insufficient residual time",
+        )
 
 
-@lru_cache(maxsize=8)
-def _recompute(identity, encoded):
-    doc = json.loads(encoded)
-    graph = compile_plan()
-    fields(
-        doc,
-        namespace="production",
-        plan=digest(graph),
-        approved=True,
-        units="ns",
-        cut_id=digest(doc["cut"]),
-    )
+def evidence(doc, namespace):
+    """Resource qualification does not require the future service duration."""
     clock = doc["scope"]["clock"]
-    capacity(doc["slots"])
-    require(
-        doc["slots"] and all(s["provider"] == "google" for s in doc["slots"].values()),
-        "no generated capacity",
-    )
-    require(
-        doc["reserve_ns"] == doc["overheads"]["close"]["observed_ns"] > 0,
-        "recorded close reserve",
-    )
 
     def timed(record):
         return (
@@ -348,126 +639,375 @@ def _recompute(identity, encoded):
         )
 
     require(
-        doc["cut"]["capacity"]
-        == digest(
-            {"slots": doc["slots"], "code": doc["code"], "namespace": "production"}
-        ),
-        "different measured capacity",
+        doc["slots"] and doc["reserve_ns"] >= clock.get("close_ns", 1),
+        "empty capacity or insufficient close reserve",
     )
+    capacity(doc["slots"])
     for s in doc["slots"].values():
+        require(s["boot"] != "controller", "controller cannot be a worker")
         trial = s["trial"]
-        fields(trial, boot=s["boot"], namespace="production")
+        fields(trial, boot=s["boot"], namespace=namespace)
+        fields(
+            s,
+            provider="google" if namespace == "production" else "development",
+            threads=1,
+            role="cpu",
+            paid=False,
+            protected=True,
+        )
         require(
             timed(trial)
             and natural(trial["combined_peak_bytes"])
             and trial["combined_peak_bytes"] <= trial["memory"]
-            and s["protected"]
-            and s["paid"] is False
-            and s["threads"] == 1
-            and s["role"] == "cpu",
+            and s["lease_ns"] >= 10**9
+            and natural(s.get("chunk", 1)),
             "uncertified combined capacity",
         )
-    close = doc["overheads"]["close"]
-    fields(close, namespace="production", phase="close")
-    require(
-        timed(close) and close["observed_ns"] == close["end_ns"] - close["start_ns"],
-        "unmeasured close",
-    )
-    require(
-        natural(doc["reserve_ns"])
-        and natural(doc["issued_ns"])
-        and natural(doc["expires_ns"]),
-        "decision units",
-    )
-    if "bounded" in doc:
-        # Only an independent, finite list of registered first observations.
-        # It conveys no forecast or authorization for the remaining population.
-        pilot = doc["bounded"]
-        keys = pilot["keys"]
-        cut = doc["cut"]
-        require(
-            doc.get("remaining_ns") is None
-            and doc.get("fit") is None
-            and doc["scope"].get("branch") != "independent"
-            and doc["issued_ns"]
-            < pilot["stop_ns"]
-            <= min(doc["expires_ns"], clock["deadline_ns"], COURSE_END)
-            and isinstance(keys, list)
-            and keys
-            and len(keys) <= len(doc["slots"])
-            and len(set(keys)) == len(keys)
-            and set(keys) <= graph.keys() - cut["done"].keys() - cut["running"].keys()
-            and all(
-                graph[k]["exclusive"] == bool(cut["assessment"])
-                and set(graph[k]["parents"]) - {"assessment"} <= cut["done"].keys()
-                for k in keys
-            )
-            and len({graph[k]["profile"] for k in keys}) == len(keys),
-            "bounded observation eligibility",
-        )
-        return doc
+        for envelope in s["envelopes"].values():
+            fields(envelope, trial=digest(trial))
+        for profile, r in s["profiles"].items():
+            for sample in r["segments"].values() if "segments" in r else [r]:
+                fields(
+                    sample,
+                    boot=s["boot"],
+                    runtime=s["runtime"],
+                    namespace=namespace,
+                    profile=profile,
+                    trial=digest(trial),
+                )
+                require(
+                    timed(sample)
+                    and sample["end_ns"] - sample["start_ns"] == sample["elapsed_ns"],
+                    "route interval",
+                )
     for name, r in doc["overheads"].items():
-        fields(r, namespace="production", phase=name)
+        fields(r, namespace=namespace, phase=name)
         require(
-            timed(r) and r["observed_ns"] == r["end_ns"] - r["start_ns"],
-            "overhead measurement",
+            type(r["pending"]) is int
+            and r["pending"] >= 0
+            and natural(r["observed_ns"])
+            and natural(r["slower_ppm"])
+            and r["slower_ppm"] > 10**6,
+            "invalid overhead",
         )
+        if r.get("bound"):
+            # A cap must cover a finite, guarded operation. It is not a measurement.
+            pins(r["bound"])
+            require(
+                name not in ("close", "approval")
+                and r["pending"] > 0
+                and r["limit_ns"] == r["observed_ns"],
+                "unbounded phase",
+            )
+        else:
+            require(
+                timed(r) and r["observed_ns"] == r["end_ns"] - r["start_ns"],
+                "overhead measurement",
+            )
         if not r["pending"]:
             require(
-                r["completed"]
-                and r["completed"]["phase"] == name
+                r["completed"]["phase"] == name
                 and clock["start_ns"] <= r["completed"]["at"] <= doc["issued_ns"],
                 "unpriced overhead",
             )
-    routes = {t["profile"]: t for t in graph.values()}
-    for s in doc["slots"].values():
-        for profile, r in s["profiles"].items():
-            require(profile in routes, "unknown route")
-            duration(routes[profile], r, False)
+    close = doc["overheads"]["close"]
+    require(
+        close["pending"] and doc["reserve_ns"] == close["observed_ns"],
+        "measured close reserve",
+    )
+
+
+def validate(doc, graph, namespace, *, draft=False, planning=False):
+    from . import storage
+
+    fields(
+        doc,
+        namespace=namespace,
+        plan=digest(graph),
+        approved=True,
+        units="ns",
+        cut_id=digest(doc["cut"]),
+    )
+    clock = doc["scope"]["clock"]
+    require(
+        clock["deadline_ns"] == clock["start_ns"] + 120 * 3600 * 10**9
+        and clock["start_ns"]
+        <= doc["issued_ns"]
+        < doc["expires_ns"]
+        <= min(COURSE_END, clock["deadline_ns"])
+        and natural(doc["reserve_ns"]),
+        "decision interval",
+    )
+    cut = doc["cut"]
+    fields(
+        cut,
+        capacity=digest(
+            {"slots": doc["slots"], "code": doc["code"], "namespace": namespace}
+        ),
+    )
+    evidence(doc, namespace)
+    require(
+        not set(cut["done"]) & cut["running"].keys()
+        and (
+            all(t["exclusive"] or k in cut["done"] for k, t in graph.items())
+            if cut["assessment"]
+            else not any(
+                graph[k]["exclusive"] for k in set(cut["done"]) | cut["running"].keys()
+            )
+        ),
+        "phase barrier",
+    )
+    phase = "recovery" if cut["assessment"] else "diagnosis"
+    fields(doc["scope"], stage=phase, namespace=namespace, version=doc["code"])
+    keys = set()
+    lanes = set()
+    profiles = set()
+    writers = set()
+    charges = [r["charge"] for r in cut["reservations"].values()]
+    locked = {
+        r["boot"] for k, r in cut["reservations"].items() if graph[k]["exclusive"]
+    }
+    busy = {r["boot"] for r in cut["reservations"].values()}
+    scoped = doc.get("wave", {})
+    bounded = "bounded" in doc
+    require(
+        (scoped or planning) and set(cut["reservations"]) == set(cut["running"]),
+        "empty wave or missing reservations",
+    )
+    for lane, offer in scoped.items():
+        key = offer["key"]
+        s = doc["slots"][lane]
+        t = graph[key] | {"prior": cut["replacements"].get(key)}
+        require(
+            lane not in cut["running"].values()
+            and s["boot"] not in locked
+            and key not in keys | set(cut["failed"])
+            and key not in cut["done"]
+            and key not in cut["running"]
+            and t["exclusive"] == bool(cut["assessment"])
+            and set(t["parents"]) - {"assessment"} <= cut["done"].keys()
+            and not reason(t, s, doc["issued_ns"]),
+            "ineligible assignment or duplicate",
+        )
+        require(
+            natural(offer["work_ns"])
+            and natural(offer["collection_ns"])
+            and offer["stop"] == doc["issued_ns"] + offer["work_ns"]
+            and offer["stop"] + offer["collection_ns"] + doc["reserve_ns"]
+            < min(s["until_ns"], COURSE_END, clock["deadline_ns"]),
+            "reservation exceeds safe close",
+        )
+        charges.append(storage.charge(s, t))
+        if t["exclusive"]:
+            if t["prior"]:
+                require(
+                    t["family"] == "minimal"
+                    and 1 <= cut["disturbances"].get(key, 0) <= 2,
+                    "unauthorized replacement",
+                )
+            require(s["boot"] not in busy, "exclusive conflict")
+            locked.add(s["boot"])
+            scope = doc["scopes"][lane]
             fields(
-                r,
-                boot=s["boot"],
+                scope,
+                namespace=namespace,
+                host=s["boot"],
                 runtime=s["runtime"],
-                namespace="production",
-                profile=profile,
+                stratum=s["stratum"],
+                assessment=cut["assessment"] if namespace == "production" else None,
+                clock=clock if namespace == "production" else None,
+                branch="primary",
+                model=t["member"].split("/")[1],
+            )
+            require(s["releases"].get(t["member"]), "no release")
+            if t["family"] == "profile":
+                require(
+                    any(
+                        k[:3] == key[:3]
+                        and graph[k]["family"] == "minimal"
+                        and v == s["stratum"]
+                        and any(
+                            slot_id[-1] == key[-1]
+                            for slot_id in cut["eligible_minimal"][k]
+                        )
+                        for k, v in cut["strata"].items()
+                    ),
+                    "no matching minimal",
+                )
+            if t["audits"] and key[:3] not in cut["references"]:
+                require(
+                    key[:3] not in writers
+                    and not any(k[:3] == key[:3] for k in cut["running"]),
+                    "duplicate reference writer",
+                )
+                writers.add(key[:3])
+        keys.add(key)
+        profiles.add(t["profile"])
+        lanes.add(lane)
+    storage.check(doc["storage"], cut["retained"], charges)
+    windows = sorted(
+        [(r["stop"], r["collect_until"]) for r in cut["reservations"].values()]
+        + [(o["stop"], o["stop"] + o["collection_ns"]) for o in scoped.values()]
+    )
+    require(
+        all(end <= start for (_, end), (start, _) in itertools.pairwise(windows)),
+        "overlapping collection windows",
+    )
+    if bounded:
+        b = doc["bounded"]
+        require(
+            doc.get("remaining_ns") is None
+            and doc.get("fit") is None
+            and len(keys) == len(b["keys"]) == len(profiles) == len(lanes)
+            and set(b["keys"]) == keys
+            and max(o["stop"] for o in scoped.values())
+            <= b["stop_ns"]
+            <= doc["expires_ns"],
+            "bounded observation eligibility",
+        )
+    else:
+        require(
+            doc["horizon"] in (phase, "complete")
+            and doc["overheads"]["approval"]["pending"] == 1,
+            "decision horizon or latency",
+        )
+        if doc["horizon"] == "complete":
+            require(
+                cut["assessment"], "full decision requires closed diagnostic assessment"
             )
             require(
-                doc["scope"]["clock"]["start_ns"]
-                <= r["start_ns"]
-                < r["end_ns"]
-                <= doc["issued_ns"]
-                and r["end_ns"] - r["start_ns"] == r["elapsed_ns"],
-                "unmeasured route interval",
+                all(
+                    doc["overheads"][k]["pending"]
+                    for k in ("independent", "reduction", "protection")
+                ),
+                "missing final obligations",
             )
-    result = assessment(doc, graph)
-    require(
-        result["fit"]
-        and result["remaining_ns"] == doc["remaining_ns"]
-        and doc["reserve_ns"] == doc["overheads"]["close"]["observed_ns"] > 0,
-        "incomplete measurement or infeasible plan",
-    )
+        result = assessment(doc, graph)
+        if planning and not result["fit"]:
+            return result
+        if draft:
+            print(
+                json.dumps(
+                    {
+                        "horizon": doc["horizon"],
+                        "scenarios": result["scenarios"],
+                        "headroom_ns": result["headroom_ns"],
+                    }
+                )
+            )
+            doc.setdefault("remaining_ns", result["remaining_ns"])
+        require(
+            planning
+            or (result["fit"] and result["remaining_ns"] == doc["remaining_ns"]),
+            "unmeasured or infeasible horizon",
+        )
+        require(
+            doc.get("fit") is None
+            or doc["horizon"] == "complete"
+            and doc["fit"] is True,
+            "misleading phase fit",
+        )
+        for lane, offer in scoped.items():
+            task = graph[offer["key"]]
+            slot = doc["slots"][lane]
+            groups = next(
+                segments(task, slot, cut["partial"].get(task["key"], task["groups"]))
+            )
+            obs = route(task, slot, groups)
+            require(
+                obs
+                and offer["work_ns"] >= duration(task | {"groups": groups}, obs, True)
+                and offer["collection_ns"]
+                >= scale(obs["ns"]["verification"], obs, True),
+                "underpriced assignment",
+            )
+        if planning:
+            return result
     return doc
 
 
+@lru_cache(maxsize=4)
+def _recompute(identity, encoded, namespace):
+    doc = json.loads(encoded)
+    require(digest(doc) == identity, "decision content")
+    return validate(doc, compile_plan(namespace == "development"), namespace)
+
+
 def verify(root, scope, decision_id, at, *, live):
+    """Reopen an immutable release, an assigned wave or a detached authority."""
     folder = root / "fleet"
     pins(decision_id)
     doc = approved(folder, "decisions/" + decision_id)
     require(digest(doc) == decision_id, "decision content")
-    doc = _recompute(decision_id, json.dumps(doc))
-    fields(doc, scope=scope, code=code())
-    require(
-        scope["clock"]["start_ns"] <= doc["issued_ns"] <= at < doc["expires_ns"],
-        "invalid decision interval",
-    )
-    if live:
-        current = approved(folder, "current")
-        require(
-            natural(current["sequence"])
-            and current["decisions"].get(scope["stratum"]) == decision_id,
-            "superseded decision",
-        )
-        fresh(doc, at, current["cut_id"])
-    else:
+    fields(doc, namespace="production", code=code(), approved=True, units="ns")
+    require(doc["issued_ns"] <= at < doc["expires_ns"], "expired decision")
+    if doc.get("purpose") == "wave":
+        doc = _recompute(decision_id, encode_json(doc), "production")
+        require(scope in doc["scopes"].values(), "different timing scope")
+        if live:
+            # Job-specific proof is installed before issue. A subsequent wave
+            # cannot invalidate an already running timing.
+            require(scope["branch"] == "primary", "detached assignment")
         fresh(doc, at, doc["cut_id"])
+    else:
+        fields(doc, scope=scope, plan=digest(compile_plan()))
+        require(
+            scope["clock"]["start_ns"] <= doc["issued_ns"]
+            and doc["expires_ns"] <= min(scope["clock"]["deadline_ns"], COURSE_END),
+            "authority outside clock",
+        )
+        if doc["purpose"] == "release":
+            require(not live and "model" in scope, "release cannot authorize execution")
+        else:
+            require(
+                doc["purpose"] == "independent"
+                and scope["branch"] == "independent"
+                and doc["overheads"]["independent"]["pending"] > 0
+                and natural(doc["reserve_ns"])
+                and doc["reserve_ns"] == doc["overheads"]["close"]["observed_ns"]
+                and at + doc["reserve_ns"] < doc["stop_ns"] <= doc["expires_ns"],
+                "detached authority",
+            )
+            close = doc["overheads"]["close"]
+            work = doc["overheads"]["independent"]
+            fields(close, namespace="production", phase="close")
+            fields(work, namespace="production", phase="independent")
+            require(
+                natural(close["pending"])
+                and natural(work["pending"])
+                and natural(work["limit_ns"])
+                and doc["cut"]["assessment"] == scope["assessment"]
+                and doc["cut"]["publication"] == scope["publication"]
+                and not doc["cut"]["running"]
+                and "R08/1" in doc["cut"]["done"],
+                "detached evidence",
+            )
+            require(
+                doc["cut_id"] == digest(doc["cut"])
+                and doc["cut"]["assessment"]
+                and doc["overheads"]["close"]["end_ns"]
+                - doc["overheads"]["close"]["start_ns"]
+                == doc["reserve_ns"]
+                and scope["clock"]["start_ns"]
+                <= doc["overheads"]["close"]["start_ns"]
+                < doc["overheads"]["close"]["end_ns"]
+                <= doc["issued_ns"]
+                and doc["reserve_ns"] >= scope["clock"]["close_ns"]
+                and doc["overheads"]["independent"]["limit_ns"] > 0
+                and doc["stop_ns"] - doc["issued_ns"]
+                >= doc["overheads"]["independent"]["limit_ns"] + doc["reserve_ns"],
+                "detached deadline and costs",
+            )
+            if live:
+                current = approved(folder, "current")
+                require(
+                    current["decisions"].get(scope["stratum"]) == decision_id
+                    and current["cut_id"] == doc["cut_id"]
+                    and natural(current["sequence"]),
+                    "superseded detached authority",
+                )
     return doc
+
+
+def encode_json(doc):
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False)

@@ -9,10 +9,11 @@ from collections import defaultdict
 from fractions import Fraction
 from functools import lru_cache
 from itertools import pairwise, product
-from math import fsum, inf, isclose, nextafter
+from math import fsum, inf, nextafter
 from random import Random
 from statistics import variance
 
+from .derivatives import check_record
 from .design import require
 from .lineage import digest
 from .outcomes import PARTITION, validate
@@ -712,80 +713,21 @@ def _grids(study, series, sources, *, resample):
                     yield label | {"schedule": "isolated", "domain": domain} | estimate
 
 
-def _released(unit, row, catalogs):
+def _released(unit, row, catalogs, *, complete=True):
     """Reconstruct only aggregate operands. Private tick and layout checks precede release."""
+    require(
+        row.get("family", unit.family) == unit.family, "different diagnostic family"
+    )
+    check_record(row, complete=complete)
     groups = row["groups"]
     for g in groups:
         n = g["nodes"]
-        w = g["weight"]
         require(
-            type(n) is int
-            and n > 0
-            and catalogs.setdefault(unit.dataset, n) == n
-            and all(
-                type(g[k]) is int and 0 <= g[k] <= n
-                for k in ("affected", *PARTITION, "lookup_support")
-            )
-            and g["incidence_only"] + g["other"] == g["affected"]
-            and g["overlap"] <= g["other"]
-            and g["state"] == g["affected"] / n
-            and (
-                0 <= g["lookup_count"] <= g["lookup_support"]
-                if g["lookup_support"]
-                else g["lookup_count"] is None
-            ),
-            "owner denominators or decomposition",
-        )
-        require(
-            w == g["eligible"] == g["offered"] > 0
+            catalogs.setdefault(unit.dataset, n) == n
+            and g["weight"] == g["eligible"] == g["offered"] > 0
             and g["excluded"] == 0
-            and g["reason"] is None
-            and g["gains"] + g["losses"] == g["rank_changed"]
-            and g["rank_changed"] + g["unchanged"] == w
-            and g["rank_changed"] + g["score_only"] == g["score_changed"] <= w
-            and g["delta"] == g["delta_sum"] / w
-            and -1 <= g["delta"] <= 1
-            and isclose(g["D"] - g["CA"], g["delta"], abs_tol=2e-15, rel_tol=0),
-            "inconsistent directed query totals",
-        )
-    t = row["trace"]
-    if t:
-        require(
-            t["groups"] == len(groups)
-            and all(
-                t[k] == sum(g[k] for g in groups)
-                for k in (
-                    "affected",
-                    "nodes",
-                    *PARTITION,
-                    "eligible",
-                    "offered",
-                    "weight",
-                    "rank_changed",
-                    "score_changed",
-                    "changed_reads",
-                    "lookup_support",
-                )
-            )
-            and t["delta_sum"] == fsum(g["delta_sum"] for g in groups)
-            and t["state"] == t["affected"] / t["nodes"]
-            and all(t[k + "_fraction"] == t[k] / t["nodes"] for k in PARTITION)
-            and t["delta"] == t["delta_sum"] / t["weight"]
-            and all(
-                t[k + "_fraction"] == t[k] / t["eligible"]
-                for k in ("rank_changed", "score_changed")
-            )
-            and t["lookup_count"]
-            == (
-                sum(g["lookup_count"] or 0 for g in groups)
-                if t["lookup_support"]
-                else None
-            )
-            and t["lookup_fraction"]
-            == (
-                t["lookup_count"] / t["lookup_support"] if t["lookup_support"] else None
-            ),
-            "trace disagrees with released groups",
+            and g["reason"] is None,
+            "directed query or owner denominators",
         )
     return [
         dict(
@@ -828,6 +770,7 @@ def _check_interval(sample, lo, hi):
 
 def reconcile(study, units, tables, fragments, rows, sources):
     """Check all coordinates, paired ratios, bounds and support without resampling."""
+    require(not tables.keys() & fragments.keys(), "overlapping evidence")
     records, catalogs = {}, {}
     for key, t in (tables | fragments).items():
         u = units[key]
@@ -839,7 +782,9 @@ def reconcile(study, units, tables, fragments, rows, sources):
                 bool(t["trace"]) == (u.family != "isolated" and key in tables),
                 "trace support disagrees with observation status",
             )
-            records[u] = _released(u, t, catalogs)
+            records[u] = _released(u, t, catalogs, complete=key in tables)
+        else:
+            check_record(t, complete=key in tables)
     expected = _grids(study, records, sources, resample=False)
     for actual, ref in zip(rows, expected, strict=True):
         checked = actual.copy()

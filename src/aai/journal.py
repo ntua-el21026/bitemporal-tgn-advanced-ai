@@ -16,45 +16,88 @@ import struct
 import time
 import zlib
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from .design import require
 from .lineage import digest
 
+_pinned = ContextVar("pinned_mounts", default=())
+
+
+@contextmanager
+def pin(prefix, root):
+    """Preserve the caller's open mount descriptor through journal construction."""
+    token = _pinned.set((*_pinned.get(), (prefix, root)))
+    try:
+        yield
+    finally:
+        _pinned.reset(token)
+
+
+def physical(path):
+    for prefix, root in _pinned.get():
+        if path.is_relative_to(prefix):
+            return root / path.relative_to(prefix)
+    return path
+
 
 def private_dir(root):
-    root = root.resolve()
+    resolved = root.resolve()
+    if physical(root) != root:
+        require(resolved == physical(root), "detached or redirected private root")
+    else:
+        root = resolved
     require(
         root.is_dir()
         and root.stat().st_uid == os.getuid()
         and not root.stat().st_mode & 0o077
-        and not root.is_relative_to(Path.cwd().resolve()),
+        and not resolved.is_relative_to(Path.cwd().resolve()),
         "owner-only external directory",
     )
     return root
 
 
-def atomic(path, data, *, new=False):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as out:
-        tmp = Path(out.name)
-        out.write(data)
-        out.flush()
-        os.fsync(out.fileno())
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY)
     try:
-        if new:
-            os.link(tmp, path)
-        else:
-            tmp.replace(path)
-        fd = os.open(path.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        os.fsync(fd)
     finally:
-        tmp.unlink(missing_ok=True)
+        os.close(fd)
+
+
+def atomic(path, data, *, new=False, staging=None):
+    """Install by a single name operation.
+
+    Recovery streams use an authenticated temporary name outside their
+    inventory. Until link succeeds no name exists in the committed tree.
+    """
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if staging is not None:
+        require(new, "recovery staging requires an immutable object")
+        directory = staging.parent
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require(directory.resolve() == physical(directory), "redirected staging")
+    tmp = staging or path.with_name(".install-" + secrets.token_hex(16))
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        try:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            from .fleet.deadline import check_write
+
+            check_write()
+            if new:
+                os.link(tmp, path)
+            else:
+                tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    sync_directory(path.parent)
+    if staging is not None:
+        sync_directory(directory)
 
 
 def encode(row):

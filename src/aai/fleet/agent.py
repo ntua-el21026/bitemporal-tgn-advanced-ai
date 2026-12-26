@@ -14,6 +14,7 @@ from ..lineage import digest, fields
 from ..recovery import acceptance, commands, host
 from ..recovery.store import Store
 from . import budget, capsule, graph, transport
+from .deadline import writes_before
 
 
 class Agent:
@@ -88,6 +89,50 @@ class Agent:
                 w.execute(u, limit=limit)
             return reused
 
+    def _notify(self, grant, job):
+        """The immutable receipt is the outbox. Retry notice delivery only."""
+        token = grant["token"]
+        if self.ns == "development" and not (self.root / "notice").exists():
+            return
+        result = transport.receive(job / "receipt", self.secret)
+        fields(result, token=token, grant=digest(grant), generation=grant["generation"])
+        cutoff = transport.deadline(grant)
+        delay = 0.1
+        while time.time_ns() < cutoff:
+            try:
+                with (
+                    writes_before(cutoff),
+                    transport.mounted(self.root / "notice", self.ns) as root,
+                ):
+                    path = root / token
+                    if path.exists():
+                        require(
+                            transport.receive(path, self.secret) == result,
+                            "conflicting notice",
+                        )
+                        transport.sync_directory(root)
+                    else:
+                        transport.send(path, self.secret, result, new=True)
+                return
+            except OSError:
+                # The controller also collects directly after the reservation.
+                time.sleep(min(delay, max(0, (cutoff - time.time_ns()) / 1e9)))
+                delay = min(5, 2 * delay)
+
+    def _deliver(self, grant, job, result=None):
+        """Bound notification even if the return filesystem stops responding."""
+        cutoff = transport.deadline(grant)
+        if time.time_ns() >= cutoff:
+            return
+        signal.setitimer(signal.ITIMER_REAL, max(1e-6, (cutoff - time.time_ns()) / 1e9))
+        try:
+            if result is not None:
+                with writes_before(cutoff):
+                    transport.send(job / "receipt", self.secret, result, new=True)
+            self._notify(grant, job)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
     def once(self):
         path = self.root / "grant"
         if not path.exists():
@@ -98,6 +143,10 @@ class Agent:
             return False
         self.last = token
         job = transport.secure(self.root / "jobs" / token, self.root)
+        fields(g, namespace=self.ns, code=self.version)
+        if (job / "receipt").exists():
+            self._deliver(g, job)
+            return False
         if (job / "started").exists() or (job / "fenced").exists():
             return False
         if self.ns == "production":
@@ -128,26 +177,26 @@ class Agent:
         started = time.monotonic_ns()
         stop = threading.Event()
 
-        def pulse():
-            beat = {"token": token, "at": time.time_ns()}
-            transport.send(job / "beat", self.secret, beat)
-            if self.ns == "production" and not t["exclusive"]:
-                transport.send(self.root / "notice" / "beat", self.secret, beat)
-
-        def renew():
+        def renew(beat):
             while not stop.wait(g["lease_ns"] / 3e9):
-                if (job / "fenced").exists():
+                try:
+                    at = time.time_ns()
+                    if (job / "fenced").exists() or at > min(
+                        g["stop"], beat["at"] + g["lease_ns"]
+                    ):
+                        raise InterruptedError("lost renewal")
+                    beat = transport.pulse(job, self.secret, g, at, beat)
+                except (ValueError, OSError):
                     os.kill(os.getpid(), signal.SIGINT)
                     return
-                pulse()
 
-        pulse()
         error = None
         interruption = False
         reused = False
         heartbeat = None
         if not t["exclusive"]:
-            heartbeat = threading.Thread(target=renew)
+            first = transport.pulse(job, self.secret, g, time.time_ns())
+            heartbeat = threading.Thread(target=renew, args=(first,))
             heartbeat.start()
         # Untimed owners have no descendants. Exclusive slots have independent
         # process-group watchdogs and no heartbeat traffic inside a bracket.
@@ -156,7 +205,8 @@ class Agent:
         )
         closure = None
         try:
-            reused = self.run(g, job)
+            with writes_before(g["stop"]):
+                reused = self.run(g, job)
             if t["exclusive"]:
                 store = Store(job, self.ns)
                 index = len(commands._locations(store, t["key"])) - 1
@@ -176,10 +226,12 @@ class Agent:
             interruption = isinstance(exc, (KeyboardInterrupt, InterruptedError))
             self.resident = None
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
             stop.set()
-            if heartbeat:
-                heartbeat.join()
+            try:
+                if heartbeat:
+                    heartbeat.join()
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
         result = {
             "token": token,
             "grant": digest(g),
@@ -192,11 +244,7 @@ class Agent:
             "elapsed_ns": time.monotonic_ns() - started,
             "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         }
-        transport.send(job / "receipt", self.secret, result)
-        # Production uses a controller-local, lane-only notification return
-        # path. The controller never probes the timing host during measurement.
-        if self.ns == "production":
-            transport.send(self.root / "notice" / token, self.secret, result)
+        self._deliver(g, job, result)
         return True
 
     def serve(self):

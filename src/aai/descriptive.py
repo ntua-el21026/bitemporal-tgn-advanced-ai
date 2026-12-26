@@ -117,7 +117,13 @@ def _group(pre, post, gap):
             row[k] = post[k]
     valid = [q for q in post["queries"] if q["reason"] is None]
     w = post["weight"]
+    repeat = {q["strata"]["repeat"] for q in post["queries"]}
     row.update(
+        composition="mixed"
+        if len(repeat) > 1
+        else "repeated"
+        if True in repeat
+        else "novel",
         gap_seconds=gap,
         state=post["affected"] / post["nodes"],
         ownerless=len(post["ownerless"]),

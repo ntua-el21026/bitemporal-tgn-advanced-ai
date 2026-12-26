@@ -108,6 +108,13 @@ def stage(private, source, priority, active):
     with (directory / "import.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         active()
+        require(
+            not (private / "n04/production/primary/history").exists(),
+            "historical edition already fixed",
+        )
+        require(
+            not (directory / "pending-refresh.json").exists(), "finish member refresh"
+        )
         index = Index.open(private)
         intent = directory / "pending-import.json"
         j = Journal(private, "production")
@@ -169,6 +176,7 @@ def stage(private, source, priority, active):
         active()
         if affected:
             refresh(index, sorted(affected), [objects], directory / "n02")
+        active()
         status = {
             "objects": len(work["rows"]) - len(failures),
             "bytes": transferred,
@@ -180,5 +188,6 @@ def stage(private, source, priority, active):
             plan(index, csv_rows(directory / "missing.csv")),
         )
         save(directory / f"import-{priority}.json", status)
+        active()
         intent.unlink()
         return status

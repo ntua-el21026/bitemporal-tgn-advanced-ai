@@ -276,11 +276,14 @@ def _changed(a, b, x, y, side):
     return (x ^ y) | {k for k in x & y if value(a, k) != value(b, k)}
 
 
-def _observation(eid, after, coords):
+def _observation(eid, position, coords, affected):
     # Sorting is only for serialization. No ordering within an operation is observed.
     return {
         "event": eid,
-        "after": after,
+        "position": position,
+        "after": max(0, position - 2),
+        "read_owners": len({owner for owner, _ in coords if owner != "-1"}),
+        "affected_owners": len(affected),
         "fields": sorted({field for _, field in coords}),
         "coordinates": [[int(owner), field] for owner, field in sorted(coords)],
     }
@@ -332,6 +335,7 @@ def dependency(reference, swapped):
         inputs = _changed(a, b, reads, other_reads, "before")
         copied = _changed(a, b, maintenance, other_maintenance, "maintenance")
         outputs = _changed(a, b, writes, other_writes, "after")
+        changed = {int(i) for i, _ in inputs | copied | outputs if i != "-1"}
         global_inputs = {k for k in inputs if k[0] == "-1"}
         for label, coords in (
             ("first_changed_read", inputs),
@@ -341,9 +345,9 @@ def dependency(reference, swapped):
         ):
             if coords and first[label] is None:
                 first[label] = _observation(
-                    eid, max(0, position - differing[1]), coords
+                    eid, position - differing[0] + 1, coords, changed
                 )
-        affected.update(int(i) for i, _ in inputs | copied | outputs if i != "-1")
+        affected.update(changed)
         changed_writes.extend(
             {"event": eid, "owner": int(owner), "field": name}
             for owner, name in sorted(outputs)

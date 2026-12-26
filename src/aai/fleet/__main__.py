@@ -14,7 +14,7 @@ from ..evidence import read
 from ..journal import Journal, atomic, private_dir
 from ..lineage import digest, fields
 from ..recovery.store import Store
-from . import budget, graph, material, transport
+from . import budget, deadline, graph, material, storage, transport
 from .controller import Controller, control, status
 
 
@@ -28,7 +28,16 @@ def enroll(root, name, dev):
     fields(config, namespace=ns, code=budget.code())
     require(name.isidentifier(), "lane name")
     slot = config["slots"][name]
-    lane = private_dir(Path(slot["root"]))
+    path = private_dir(Path(slot["root"]))
+    require(
+        not path.is_relative_to(root) and not root.is_relative_to(path),
+        "distinct mounted root",
+    )
+    with transport.mounted(path, ns) as lane:
+        return _enroll(root, lane, ns, name, dev)
+
+
+def _enroll(root, lane, ns, name, dev):
     require(
         not lane.is_relative_to(root) and not root.is_relative_to(lane), "distinct root"
     )
@@ -41,6 +50,8 @@ def enroll(root, name, dev):
         notice = root / "fleet/notices" / name
         notice.mkdir(mode=0o700, parents=True, exist_ok=True)
         transport.relay(Journal(root, ns), j, "clock")
+        for field in ("activation.json", "activation.sig", "reviewer.pem"):
+            transport.put(lane / "fleet" / field, (root / "fleet" / field).read_bytes())
     return {"enrolled": name}
 
 
@@ -62,10 +73,73 @@ def start(root):
         < min(permit["until_ns"], budget.COURSE_END),
         "activation window",
     )
-    return campaign.start(root)
+    require(
+        budget.natural(permit["close_ns"])
+        and permit["until_ns"] <= permit["prepare_until_ns"] <= budget.COURSE_END
+        and time.time_ns() + permit["close_ns"] < permit["prepare_until_ns"],
+        "preparation boundary",
+    )
+    return campaign.start(root, permit)
 
 
-def operate(args):
+def dispatch(c, until):
+    from contextlib import closing
+
+    from .events import Changes
+
+    folder = c.folder
+    started = time.time_ns()
+    delay = 0.1
+    with closing(Changes()) as events:
+        (folder / "responses").mkdir(mode=0o700, exist_ok=True)
+        events.watch([folder / "responses"])
+        while c.row()["mode"] in ("running", "drain"):
+            now = time.time_ns()
+            if now >= until:
+                with c.db:
+                    c.log(
+                        "wait deadline",
+                        elapsed_ns=now - started,
+                        requires="resume supervision under current authority",
+                    )
+                return
+            events.watch([folder / "notices" / k for k in c.slots])
+            try:
+                issued = c.step()
+            except (ValueError, TypeError, KeyError, OSError) as exc:
+                if getattr(c, "invalid", None) != str(exc):
+                    with c.db:
+                        c.log(
+                            "invalid authority",
+                            reason=str(exc),
+                            requires="repair evidence before issue",
+                        )
+                    c.invalid = str(exc)
+                issued = []
+            if c.row()["mode"] not in ("running", "drain"):
+                break
+            active = c.db.execute(
+                "select min(expires) from attempts where ended is null"
+            ).fetchone()[0]
+            if (
+                active is None
+                and not c.db.execute(
+                    "select 1 from tasks where state='ready'"
+                ).fetchone()
+            ):
+                c.wait(
+                    "phase ended",
+                    "inspect failed obligations or obtain the next assessment",
+                )
+                break
+            # No polling during a clean bracket. Only the local notice or
+            # reservation boundary enables a read of that timing host.
+            delay = 0.1 if issued else min(5.0, delay * 2)
+            stop = min(until, active if active and active > now else until)
+            events.wait(max(0, min(delay, (stop - time.time_ns()) / 1e9)))
+
+
+def operate(args, *, guarded=False):
     verb = args.command
     if verb == "plan":
         return graph.structural() | {"code": budget.code()}
@@ -80,15 +154,29 @@ def operate(args):
         )
         atomic(args.output, json.dumps(result, indent=2).encode(), new=True)
         return result["accessible_builds"]
+    if verb == "storage":
+        return storage.inventory({"controller": root})
     if verb == "capacity":
         if args.input:
             return budget.preview(read(args.input), graph.compile_plan())
+        now = time.time_ns()
+        info = status(root)
+        started = None
+        if (root / "n03/production/clock").is_file():
+            journal = Journal(root, "production")
+            contents = (journal.base / "clock").read_bytes()
+            require(journal.sign(contents[32:]) == contents[:32], "clock identity")
+            started = json.loads(contents[32:])["start_ns"]
         return graph.structural() | {
             "unmeasured": list(budget.PHASES)
             + list(budget.OVERHEAD)
-            + ["combined trials", "eligible slots"],
-            "course_headroom_ns": budget.COURSE_END - time.time_ns(),
-            "status": status(root),
+            + ["approval", "combined trials", "eligible slots"],
+            "course_headroom_ns": budget.COURSE_END - now,
+            "part_b_planning_slack_ns_after_full_A": budget.COURSE_END
+            - (started or now)
+            - (120 + 72) * 3600 * 10**9,
+            "part_a_start_ns": started,
+            "status": info,
         }
     require(args.development or args.production, "explicit namespace required")
     dev = args.development
@@ -101,6 +189,38 @@ def operate(args):
     if verb == "start":
         require(not dev and args.activate, "explicit activation required")
         return start(root)
+    if (
+        not dev
+        and not guarded
+        and verb
+        in (
+            "stage",
+            "dispatch",
+            "reduce",
+            "assess",
+            "recover",
+            "import-host",
+            "enroll",
+            "retire",
+        )
+    ):
+        if verb in ("stage", "import-host", "enroll"):
+            stop, end = deadline.preparation(root)
+        else:
+            clock = campaign.require_clock(root)
+            end = min(budget.COURSE_END, clock["deadline_ns"])
+            stop = end - clock["close_ns"]
+        require(
+            verb != "dispatch" or args.until_ns, "explicit dispatch deadline required"
+        )
+        if args.until_ns is not None:
+            now = time.time_ns()
+            require(now < args.until_ns < stop, "explicit deadline before safe close")
+            end = args.until_ns + (end - stop)
+            stop = args.until_ns
+            if verb == "dispatch":
+                args.until_ns -= min(end - stop, (stop - now) // 4)
+        return deadline.guarded(lambda: operate(args, guarded=True), stop, end)
     if verb == "reduce":
         from ..recovery.report import issue
 
@@ -121,17 +241,19 @@ def operate(args):
             not dev and args.activate and args.source and args.priority is not None,
             "controlled stage",
         )
-        return material.stage(
-            root, args.source, args.priority, lambda: campaign.require_clock(root)
-        )
+
+        def active():
+            deadline.check_write()
+            campaign.require_clock(root)
+
+        return material.stage(root, args.source, args.priority, active)
     if verb == "enroll":
         return enroll(root, args.lane, dev)
     if verb == "import-host":
         config = budget.approved(root / "fleet", "lanes")
         require(not dev, "production host only")
-        return transport.qualification(
-            root, Path(config["slots"][args.lane]["root"]), ns, args.stratum
-        )
+        with transport.mounted(Path(config["slots"][args.lane]["root"]), ns) as lane:
+            return transport.qualification(root, lane, ns, args.stratum)
     if verb == "cut":
         # A separate pricing process may read a consistent cut during dispatch.
         c = Controller(root, dev)
@@ -148,7 +270,8 @@ def operate(args):
             require(
                 c.row()["mode"] in ("paused", "closed"), "drain before retiring a lane"
             )
-            atomic(Path(c.slots[args.lane]["root"]) / "stop", b"")
+            with transport.mounted(Path(c.slots[args.lane]["root"]), ns) as lane:
+                atomic(lane / "stop", b"")
             with c.db:
                 c.log("retired", lane=args.lane)
         if verb == "assess":
@@ -156,37 +279,12 @@ def operate(args):
         if verb == "recover":
             c.reconcile()
         if verb == "dispatch":
-            from contextlib import closing
-
-            from .events import Changes
-
-            with closing(Changes()) as events:
-                events.watch([root / "fleet"])
-                fenced = None
-                while c.row()["mode"] in ("running", "drain"):
-                    events.watch([root / "fleet/notices" / k for k in c.slots])
-                    try:
-                        c.step()
-                        fenced = None
-                    except (ValueError, FileNotFoundError) as error:
-                        if not c.db.execute(
-                            "select 1 from attempts where ended is null"
-                        ).fetchone():
-                            raise
-                        if str(error) != fenced:
-                            fenced = str(error)
-                            with c.db:
-                                c.log("fenced", reason=fenced)
-                    if (
-                        not c.db.execute(
-                            "select 1 from attempts where ended is null"
-                        ).fetchone()
-                        and not c.db.execute(
-                            "select 1 from tasks where state='ready'"
-                        ).fetchone()
-                    ):
-                        break
-                    events.wait(1)
+            require(
+                args.until_ns and time.time_ns() < args.until_ns,
+                "explicit future supervision cutoff",
+            )
+            c.supervise_until = args.until_ns
+            dispatch(c, args.until_ns)
         return status(root)
 
 
@@ -201,6 +299,7 @@ def main():
             "status",
             "matrix",
             "capacity",
+            "storage",
             "rehearse",
             "start",
             "stage",
@@ -221,6 +320,7 @@ def main():
     )
     for name in ("private", "input", "output", "source"):
         parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--until-ns", type=int)
     parser.add_argument("--lane")
     parser.add_argument("--stratum")
     parser.add_argument("--priority", type=int, choices=range(3))

@@ -134,7 +134,7 @@ _DOMAINS = (
     ("Independent", "Node-Correlated"),
     ("Half", "Double", "Shuffle"),
     ("Left", "Right", "Both ends", "Interior", "Gap"),
-    ("Shared", "Disjoint"),
+    ("MOOC · shared", "MOOC · disjoint", "Wikipedia · shared", "Wikipedia · disjoint"),
     ("Lower", "Higher"),
     ("Order", "Backlog", "Absence"),
     ("repeated", "novel", "mixed"),
@@ -191,10 +191,7 @@ def _panel(title, subtitle, panels, dev):
                 x, y = zip(*points)
                 if xl == "Swap checkpoint":
                     cuts = ["immediate", "after8", "decision"]
-                    x = [
-                        cuts.index(cut) + (-0.055 if t == "Shared" else 0.055)
-                        for cut in x
-                    ]
+                    x = [cuts.index(cut) + 0.09 * (domain.index(t) - 1.5) for cut in x]
                     ax.set_xticks(range(3), ["Immediate", "After 8", "Decision"])
                     ax.set_xlim(-0.25, 2.25)
                     ax.yaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=1))
@@ -437,7 +434,7 @@ def _panels(tables, fragments=None):
         ],
     )
     interventions = [
-        (e, "Shared" if e["shared"] else "Disjoint")
+        (e, NAMES[e["dataset"]] + (" · shared" if e["shared"] else " · disjoint"))
         for t in _series(tables, "intervention")
         for e in t["extra"]
     ]
@@ -446,6 +443,8 @@ def _panels(tables, fragments=None):
             "F10",
             "First changed read",
             (
+                ("first_position", "First input · branch position"),
+                ("first_affected_owners", "Affected owners at that step"),
                 ("first_read_after", "Operations to first changed input"),
                 ("first_global_after", "Operations to first differing cursor"),
                 ("first_maintenance_after", "Operations to first differing row read"),
@@ -479,7 +478,7 @@ def _panels(tables, fragments=None):
             num,
             name,
             {
-                "F10": "First differing inputs by checkpoint. No latency is assigned without an observed read.",
+                "F10": "Positions 1 and 2 form the swap. Both have lag zero. No latency is assigned without an observed read.",
                 "F11": "Owners and queries have different denominators. A changed vector can preserve the rank.",
                 "F12": "Compare stored rows at each cut. Evictions count losses along the swapped path.",
             }[num],
@@ -715,43 +714,170 @@ def _panels(tables, fragments=None):
     )
 
 
-def schedules(edition, study):
-    """Align the dense response to the appropriate sparse response at each position."""
-    require(type(edition) is Edition, "unverified schedule")
-    tables = edition.validate().tables
+def _calendar(study, tables, fragments, *, development=False):
+    """Join verified positions only. Missing children never occupy a calendar row."""
+    require(not tables.keys() & fragments.keys(), "duplicate calendar evidence")
     extension = (
-        {r["group_index"]: r for r in study.extension}
-        if edition.namespace != "development"
-        else {}
+        {r["group_index"]: r for r in study.extension} if not development else {}
     )
-    isolated = {t["parents"][0]: t for t in _series(tables, "isolated")}
-    for dense in _series(tables, "dense"):
-        key = dense["parents"][0]
-        original = {g["group"]: g for g in tables[key]["groups"]}
-        extra = {g["group"]: g for g in isolated.get(key, {}).get("groups", [])}
-        for g in dense["groups"]:
-            i = g["group"]
-            ref = original.get(i, extra.get(i))
+    primary = (
+        {0, 12, 20}
+        if development
+        else {i for i, r in extension.items() if r["role"] == "original"}
+    )
+    union = tuple(range(24)) if development else tuple(extension)
+    family = ("original", "controls", "isolated", "dense")
+    keys = ("dataset", "model", "regime", "training_seed", "arrival_seed")
+    paths = {}
+    for unit, t in (tables | fragments).items():
+        if t["family"] not in family[2:]:
+            continue
+        (parent,) = t["parents"]
+        p = tables[parent]
+        kind = t["family"]
+        signature = tuple(t[k] for k in keys)
+        require(
+            p["family"] in family[:2]
+            and signature[:2] == ("collegemsg", "M1")
+            and signature == tuple(p[k] for k in keys)
+            and (parent, kind) not in paths,
+            "ambiguous calendar parent",
+        )
+        expected = tuple(i for i in union if kind == "dense" or i not in primary)
+        groups = {g["group"]: g for g in t["groups"]}
+        order = tuple(groups)
+        require(
+            groups
+            and len(groups) == len(t["groups"])
+            and (
+                order == expected
+                if unit in tables
+                else len(groups) < len(expected)
+                and order
+                == (
+                    expected[: len(groups)]
+                    if kind == "dense"
+                    else tuple(i for i in expected if i in groups)
+                )
+            ),
+            "calendar sequence or duplicate",
+        )
+        paths[parent, kind] = groups
+    for (key, kind), dense in paths.items():
+        if kind != "dense":
+            continue
+        p = tables[key]
+        original = {g["group"]: g for g in p["groups"]}
+        require(
+            len(p["groups"]) == len(primary)
+            and tuple(original) == tuple(sorted(primary)),
+            "incomplete calendar parent",
+        )
+        extra = paths.get((key, "isolated"), {})
+        for i, g in dense.items():
+            ref = original[i] if i in primary else extra.get(i)
             if ref is None:
                 continue
+            reg = extension.get(i, {})
             require(
-                (ref["eligible"], ref["weight"], ref["offered"])
-                == (g["eligible"], g["weight"], g["offered"]),
+                all(
+                    ref[k] == g[k]
+                    for k in (
+                        "eligible",
+                        "weight",
+                        "offered",
+                        "nodes",
+                        "historical",
+                        "available",
+                        "absent",
+                    )
+                )
+                and (development or reg["queries"] == g["offered"]),
                 "calendar support",
             )
             yield {
                 "condition": key,
+                "family": p["family"],
                 "group": i,
-                "domain": "Original horizon" if i <= max(original) else "Tail",
-                "reference": "Original" if i in original else "Isolated",
-                "window": extension.get(i, {}).get("window", ""),
-                "role": extension.get(i, {}).get("role", "development"),
+                "domain": "Original horizon" if i <= max(primary) else "Tail",
+                "reference": "Original" if i in primary else "Isolated",
+                "window": reg.get("window", ""),
+                "role": reg.get("role", "development"),
+                "inclusion_probability": reg.get("inclusion_probability") or None,
                 "weight": g["weight"],
                 "dense_gap": g["gap_seconds"],
                 "reference_gap": ref["gap_seconds"],
                 "effect": g["delta"] - ref["delta"] if g["weight"] else None,
                 "state": g["state"] - ref["state"],
             }
+
+
+def schedules(edition, study):
+    """Align the dense response to the appropriate sparse response at each position."""
+    require(type(edition) is Edition, "unverified schedule")
+    edition.validate()
+    yield from _calendar(
+        study,
+        edition.tables,
+        edition.fragments,
+        development=edition.namespace == "development",
+    )
+
+
+def _calendar_table(rows, study):
+    """Give each supported visit a denominator from the fixed calendar."""
+    stop = max(r["group_index"] for r in study.extension if r["role"] == "original")
+    counts = Counter(
+        ("Original horizon" if r["group_index"] <= stop else "Tail", r["role"])
+        for r in study.extension
+    )
+    design = study.spec["diagnosis"]
+    n = len(study.spec["cohort"]["training_seeds"])
+    arms = (
+        ("original", n * len(design["arrival_seeds"]) * len(design["regimes"])),
+        ("controls", n * len(design["baseline_controls"])),
+    )
+
+    def gaps(items, k):
+        observed = [r[k] for r in items if r[k] is not None]
+        return f"{min(observed):g} to {max(observed):g}" if observed else "—"
+
+    data = []
+    for family, paths in arms:
+        for (domain, role), count in counts.items():
+            subset = [
+                r
+                for r in rows
+                if (r["family"], r["domain"], r["role"]) == (family, domain, role)
+            ]
+            data.append(
+                [
+                    "Delayed" if family == "original" else "Controls",
+                    domain,
+                    role.replace("_", " ").title(),
+                    "Original" if role == "original" else "Isolated",
+                    f"{len(subset):,} / {paths * count:,}",
+                    f"{sum(r['weight'] for r in subset):,}" if subset else "—",
+                    gaps(subset, "reference_gap"),
+                    gaps(subset, "dense_gap"),
+                    sum(bool(r["window"]) for r in subset),
+                ]
+            )
+    table(
+        [
+            "Paths",
+            "Domain",
+            "Role",
+            "Reference",
+            "Matched / planned",
+            "Weight",
+            "Reference gaps (s)",
+            "Dense gaps (s)",
+            "In window",
+        ],
+        data,
+        "Matched visits include verified fragments. Weight counts eligible queries. Window visits remain in their assigned role.",
+    )
 
 
 def figures(edition, study):
@@ -766,7 +892,7 @@ def figures(edition, study):
             yield name, fig, caption
     data = list(schedules(edition, study))
     if data:
-        subtitle = "Dense minus the original or isolated response at each shared decision. All gaps use physical time."
+        subtitle = "Dense minus original or isolated at matched visits. Dotted lines mark windows. Dashes mark sample overlap."
 
         def tag(r):
             return (
@@ -1132,6 +1258,8 @@ def details(edition, study):
                     "Stream",
                     "Group",
                     "Shared",
+                    "Position / lag",
+                    "Read / affected owners",
                     "First inputs",
                     "First global read",
                     "First owner read",
@@ -1143,6 +1271,12 @@ def details(edition, study):
                         NAMES[r["dataset"]],
                         r["group"],
                         r["shared"],
+                        f"{r['first_position']} / {r['first_read_after']}"
+                        if r["first_read"]
+                        else "—",
+                        f"{r['first_read_owners']} / {r['first_affected_owners']}"
+                        if r["first_read"]
+                        else "—",
                         ", ".join(r["first_read"]) or "None",
                         ", ".join(r["first_global_read"]) or "None",
                         ", ".join(r["first_owner_read"]) or "None",
@@ -1153,7 +1287,7 @@ def details(edition, study):
                     for r in t["extra"]
                     if r["checkpoint"] == "decision"
                 ],
-                "Fields differ jointly at the first qualifying operation in each class. Scores and ranks report the first observed cut.",
+                "The first differing input fixes the branch position. Owner counts exclude the global cursor. Scores and ranks give the first observed cut.",
             )
             table(
                 [
@@ -1183,7 +1317,7 @@ def details(edition, study):
                     for r in t["extra"]
                     if r["checkpoint"] == "decision"
                 ],
-                "Swap through the decision. Retained inputs and overwritten stores refer to the branch. Losses compare final rows.",
+                "Swap through the decision. Disjoint role maps preclude retained opposite-role messages. Losses compare final rows.",
             )
         if label == "catalog":
             table(
@@ -1241,39 +1375,4 @@ def details(edition, study):
             )
     rows = list(schedules(edition, study))
     if rows:
-
-        def gaps(items, k):
-            observed = [r[k] for r in items if r[k] is not None]
-            return f"{min(observed):g} to {max(observed):g}" if observed else "—"
-
-        table(
-            [
-                "Domain",
-                "Reference",
-                "Matched groups",
-                "Weight",
-                "Reference gaps (s)",
-                "Dense gaps (s)",
-                "Window positions",
-            ],
-            [
-                [
-                    domain,
-                    ref,
-                    len(group),
-                    sum(r["weight"] for r in group),
-                    gaps(group, "reference_gap"),
-                    gaps(group, "dense_gap"),
-                    len({r["group"] for r in group if r["window"]}),
-                ]
-                for domain, ref in sorted({(r["domain"], r["reference"]) for r in rows})
-                if (
-                    group := [
-                        r
-                        for r in rows
-                        if (r["domain"], r["reference"]) == (domain, ref)
-                    ]
-                )
-            ],
-            "Matches across trajectories. Dotted lines mark window positions. A dashed line marks overlap.",
-        )
+        _calendar_table(rows, study)

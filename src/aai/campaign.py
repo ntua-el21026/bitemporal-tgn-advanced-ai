@@ -11,7 +11,7 @@ from .journal import Journal, atomic, encode, private_dir
 from .plan import plan
 
 
-def start(private):
+def start(private, permit):
     """Call once immediately before the first authorized input preparation."""
     root = private_dir(private)
     require(
@@ -21,10 +21,15 @@ def start(private):
     )
     store = Journal(root, "production", True)
     now = time.time_ns()
+    from .lineage import digest
+
+    require(permit["from_ns"] <= now < permit["until_ns"], "expired activation")
     body = encode(
         {
             "design": "AAI-A-1.0",
             "start_ns": now,
+            "activation": digest(permit),
+            "close_ns": permit["close_ns"],
             "deadline_ns": now + 120 * 3600 * 10**9,
         }
     )

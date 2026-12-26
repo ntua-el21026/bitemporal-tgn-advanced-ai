@@ -113,6 +113,21 @@ def _write(
     fragments=None,
 ):
     prior = history_files(root if namespace == "production" else None)
+    if namespace == "production":
+        from .statistics import reconcile
+
+        reconcile(
+            study,
+            units,
+            tables,
+            fragments or {},
+            intervals,
+            history_rows(prior, "n01/sources.csv"),
+        )
+    elif namespace == "development":
+        from .derivatives import check_displays
+
+        check_displays(tables, fragments or {})
     if namespace != "design":
         for name, value in prior.items():
             atomic(folder / "history" / name, value)
@@ -385,7 +400,10 @@ def open_edition(
             history_rows(prior, "n01/sources.csv"),
         )
     else:
+        from .derivatives import check_displays
+
         require(e.grids == [], "empirical grid outside production")
+        check_displays(e.tables, e.fragments)
     e._seal = (
         id(e),
         digest([e.namespace, e.members, e.plan, e.tables, e.fragments, e.grids]),
@@ -509,13 +527,12 @@ def _isolated(worker, u, cache, review, history, files):
     parents = [cache[k] for k in u.parents]
     require(set(history) <= set(frame.positions), "foreign child attempt")
     result = Series(u.key, journal.namespace, mapping)
+    read = worker.isolated_reader(u, parents, prepared=(frame, mapping))
     for g in frame.positions:
         if g not in history and g not in files:
             continue
         try:
-            child = worker._walk(
-                u, parents, partial=True, only=g, prepared=(frame, mapping)
-            )
+            child = read(g)
             _reconcile(journal, u, history[g], child, g in child.pins, g)
             require((g in files) == (g in child.pins), "missing child commit")
         except _INVALID as exc:
@@ -702,11 +719,8 @@ def reduce_store(
     atomic(root / "n03" / ns / "withheld.json", json.dumps(review.errors).encode())
     estimates = []
     if not development:
-        from .statistics import reconcile
-
         sources = history_rows(history_files(root), "n01/sources.csv")
         estimates = list(grids(study, review.post, sources))
-        reconcile(study, units, review.tables, review.fragments, estimates, sources)
     _write(
         study,
         units,

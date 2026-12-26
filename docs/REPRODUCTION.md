@@ -78,7 +78,7 @@ python -m aai.campaign plan
 python -m aai.retrieval --private "$PRIVATE"
 ```
 
-After authorized activation, use the [selective import procedure](FLEET.md#activation-and-inputs). It authenticates required objects from a read-only source and refreshes the affected members. A separate refresh of an already staged member uses `python -m aai.retrieval --private "$PRIVATE" --store "$EXTRA" --member mooc/M2/27611` under the same active clock. The resulting N02 tables remain in the private evidence directory. Keep the prior public edition intact until a coordinated release of all dependent tables, manifests, and reports. The offline notebooks continue to read the reviewed edition.
+After authorized activation, use the [selective import procedure](FLEET.md#activation-and-inputs). It authenticates required objects from a read-only source and refreshes the affected members. A separate refresh of an already staged member uses `python -m aai.retrieval --private "$PRIVATE" --store "$EXTRA" --member mooc/M2/27611` under the same active clock and preparation authority. Finish an interrupted member refresh with identical arguments before staging or assessment. Both refresh routes close when the historical edition is fixed. The resulting N02 tables remain in the private evidence directory. Keep the prior public edition intact until a coordinated release of all dependent tables, manifests, and reports. The offline notebooks continue to read the reviewed edition.
 
 ## Exercise the worker with generated inputs
 
@@ -183,23 +183,27 @@ python -m aai.fleet import-host "${real[@]}" --lane "$NAME" --stratum "$Q"
 python -m aai.recovery scope "${real[@]}" --model M2 --stratum "$Q"
 ```
 
-The independent authority reviews this exact scope and provides the signed initial decision. Use its content identity in `INITIAL`. Keep that decision, its signature and the immutable release. Record the returned release identity in the approved lane configuration before requesting the current dispatch decision. For each new grant the controller needs independently approved residual costs for the current cut and capacity. The [release reader](../src/aai/recovery/gates.py) authenticates the historical authorization separately. Keep the four arms of each matched block together, preserve attempts, and place a profile with an eligible minimal path from the same stratum.
+The independent authority reviews this exact scope and provides a signed decision with `purpose=release`, `namespace=production`, `approved=true`, `units=ns`, `code`, `plan`, `scope`, `issued_ns`, and `expires_ns`. Use the complete returned scope, including the clock, assessment and timing stratum. Store the JSON and its detached signature under the content digest as specified in the [decision procedure](FLEET.md#independent-decisions). The release permits no execution. Use its content identity in `INITIAL`. Keep that decision, its signature and the immutable release. Record the returned release identity in the approved lane configuration before requesting the current dispatch decision. For each grant the reviewer must authorize the current cut, placement, and costs in a bounded or priced wave. Choose the [supervision cutoff](FLEET.md#dispatch-inspection-and-closure) before dispatch. The [release reader](../src/aai/recovery/gates.py) authenticates the historical authorization separately. Keep the four arms of each matched block together, preserve attempts, and place a profile with an eligible minimal path for that policy in the same stratum.
 
 ```bash
 python -m aai.recovery release "${real[@]}" --model M2 --stratum "$Q" --decision "$INITIAL"
 # After lane configuration, current approval and controller release
-python -m aai.fleet dispatch "${real[@]}"
+python -m aai.fleet dispatch "${real[@]}" --until-ns "$UNTIL_NS"
 python -m aai.recovery verify "${real[@]}" --key R08/1
-python -m aai.recovery reduce "${real[@]}" --output "$PRIVATE/review/recovery-tables"
+python -m aai.fleet reduce "${real[@]}" --until-ns "$REDUCE_UNTIL_NS" --output "$PRIVATE/review/recovery-tables"
 ```
 
 Resolve a lost acknowledgment through controller recovery and the signed ledger. Once writers are fenced, `python -m aai.recovery reconcile "${real[@]}" --key R08/1` records a missing closure in that root. It never resumes or approves a partial comparison. Inspect retained receipts and audit support independently of worker exit status. Protect each private edition against replacement. A later offline inspection cannot extend the experimental deadline.
 
 ### Independent physical recovery
 
-Before copying, save `python -m aai.recovery manifest "${real[@]}"` privately. Its contents identify the registered workloads, resolved logical paths, authenticated diagnostic capsule, recovery inputs and primary physical disks. Restore the required evidence on genuinely separate media at the same logical paths. Keep the original records read-only and the primary unavailable. The [exercise reader](../src/aai/recovery/independent.py) checks for persistent device identities, restored paths, absence of the primary devices and independent authority. Proving physical independence also requires external custody evidence.
+After drain, keep the full controller cut and the publication digest from the primary inventory. Before copying, save `python -m aai.recovery manifest "${real[@]}"` privately. Its contents identify the registered workloads, resolved logical paths, authenticated diagnostic capsule, recovery inputs and primary physical disks. Restore the required evidence on genuinely separate media at the same logical paths. Keep the original records read-only and the primary unavailable. The [exercise reader](../src/aai/recovery/independent.py) checks for persistent device identities, restored paths, absence of the primary devices and independent authority. Proving physical independence also requires external custody evidence.
 
 The custodian must provide the reviewer-signed `fleet/isolation.json` and `fleet/isolation.sig` on the restored system. The `n04-physical-copy-v2` statement binds the independent branch, original clock, producer version, exercise keys, primary and restored disk identities, disconnection evidence digest, manifest digest, restored boot, primary unavailability, issue time and expiry. Keep this authority separate from each execution decision. Use the same restored root, boot and admitted numerical class for each route. `M1_PYTHON` and `M2_PYTHON` can select different interpreters.
+
+Request two separate `purpose=independent` decisions, one for each returned scope. Include the same base fields as the release, the drained primary `cut` extended with `publication` from the restored inventory, its canonical `cut_id`, `stop_ns`, `reserve_ns`, and `overheads`. The cut must include the original assessment and accepted R08/1. Supply the measured `close` entry and an `independent` entry with `namespace=production`, `phase=independent`, positive `pending`, and the controlled execution budget `limit_ns`. Allow at least that budget and the close reserve between issue and stop. All operations must fit the separate custody window and the remaining study time. Keep the separately signed M2 release.
+
+On the detached system only, the reviewer signs `fleet/current.json` and `fleet/current.sig` for each new independent decision. The JSON names a positive advancing `sequence`, the same `cut_id`, and `decisions` mapping the returned stratum to the decision digest. Keep prior decisions readable for verification. The M1 trace runs under an external process-group deadline. The restored M2 block retains its own launch and deadline checks. No independent observation can replace or repair the original sample.
 
 ```bash
 exercise=(--production --independent --private "$RESTORED")

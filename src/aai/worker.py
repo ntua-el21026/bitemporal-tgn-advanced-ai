@@ -259,6 +259,39 @@ class Worker:
         )
         return results, rows
 
+    def isolated_reader(self, u, parents, *, prepared=None):
+        """Read at most eight siblings per authenticated, read-only predecessor.
+
+        Only the input to delta decoding is shared. Each invocation verifies
+        a separate child file and cursor. Neither a live owner nor a result
+        crosses calls. Recreate this reader for every transfer or reduction.
+        """
+        require(
+            u.family == "isolated"
+            and len(parents) == 1
+            and u.parents == (parents[0].key,),
+            "foreign isolated parent",
+        )
+        if prepared is None:
+            frame = self.frame(u)
+            prepared = frame, acquire.describe(frame, self.case)
+        batch, remaining = None, 0
+
+        def read(group):
+            nonlocal batch, remaining
+            require(group in prepared[0].positions, "unregistered child")
+            if self.batch:
+                k, _ = self._prior(u, group, parents[0])
+                if not remaining or batch.predecessor != k:
+                    batch = _Batch(k, None, None)
+                    remaining = 8
+                remaining -= 1
+            return self._walk(
+                u, parents, partial=True, only=group, prepared=prepared, batch=batch
+            )
+
+        return read
+
     def read(self, u, cache=None, partial=False):
         """Reopen parents from their independently authenticated physical groups."""
         if cache is None:
@@ -397,7 +430,11 @@ class Worker:
             acquire.Canonical(self.case) if attempt and not self.simple else None
         )
         existing = any(j.path(u, g).exists() for g in ids)
-        if not self.simple and (attempt or existing) and not (batch and batch.original):
+        if (
+            not self.simple
+            and (attempt or existing)
+            and not (batch and (batch.original or batch.base is not None))
+        ):
             j.seed(self.case, create=bool(attempt) and not existing and not parents)
         for g in ids:
             start = monotonic_ns()
@@ -413,11 +450,16 @@ class Worker:
             if j.path(u, g).is_file():
                 if isolated and self.batch and prior is not None:
                     k = self._prior(u, g, parent)[0]
+                    if batch:
+                        require(batch.predecessor == k, "wrong readback predecessor")
+                        loaded_base = batch.base
                     if loaded_base is None or loaded_base[1] != parent.pins[k]:
                         loaded_base = (
                             self._parent_record(self.units[u.parents[0]], parent, k),
                             parent.pins[k],
                         )
+                        if batch:
+                            batch.base = loaded_base
                     prior_row = loaded_base
                 rec, _, pin = j.load(u, g, prior=prior_row)
                 if checks is not None:

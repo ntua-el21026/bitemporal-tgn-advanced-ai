@@ -151,6 +151,18 @@ def schedules(case):
 
 
 def prepare(store, model):
+    if store.namespace == "production":
+        require(
+            store.branch == "primary" and store.has("assessment"),
+            "diagnostic assessment required",
+        )
+        from ..fleet.deadline import guarded, preparation
+
+        return guarded(lambda: _prepare(store, model), *preparation(store.root))
+    return _prepare(store, model)
+
+
+def _prepare(store, model):
     from . import service
 
     with store.writer(model), store.cost("preparation/" + model):

@@ -431,6 +431,37 @@ def refresh(index: Index, requested: list[Member], stores: list[Path], output: P
     )
 
 
+def _refresh_members(root, members, stores):
+    """Match the selective import's lock and preserve unfinished refresh intent."""
+    import fcntl
+
+    from .journal import Journal, atomic, encode
+
+    directory = root / "evidence"
+    with (directory / "import.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(
+            not (directory / "pending-import.json").exists(), "finish selective import"
+        )
+        require(
+            not (root / "n04/production/primary/history").exists(),
+            "historical edition fixed",
+        )
+        intent = directory / "pending-refresh.json"
+        body = encode([members, [str(p.resolve(strict=True)) for p in stores]])
+        signed = Journal(root, "production").sign(body) + body
+        if intent.exists():
+            require(intent.read_bytes() == signed, "different pending refresh")
+        else:
+            atomic(intent, signed, new=True)
+        index = Index.open(root)
+        refresh(index, members, stores, directory / "n02")
+        report = plan(index, csv_rows(directory / "missing.csv"))
+        save(directory / "retrieval-plan.json", report)
+        intent.unlink()
+        return report["summary"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--private", type=Path, required=True)
@@ -438,12 +469,17 @@ def main():
     parser.add_argument("--store", action="append", type=Path, default=[])
     args = parser.parse_args()
     require(not args.store or args.member, "specify members to refresh")
-    index = Index.open(args.private)
     if args.member:
-        from .campaign import require_clock
+        from .fleet.deadline import guarded, preparation
+        from .journal import private_dir
 
-        require_clock(index.root)
-        refresh(index, args.member, args.store, index.root / "evidence/n02")
+        root = private_dir(args.private)
+        summary = guarded(
+            lambda: _refresh_members(root, args.member, args.store), *preparation(root)
+        )
+        print(json.dumps(summary, indent=2))
+        return
+    index = Index.open(args.private)
     directory = index.root / "evidence"
     report = plan(index, csv_rows(directory / "missing.csv"))
     save(directory / "retrieval-plan.json", report)

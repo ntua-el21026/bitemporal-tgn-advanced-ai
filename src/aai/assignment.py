@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from itertools import groupby
+from itertools import chain, groupby
 from math import ceil
 
 from .design import require
@@ -70,6 +70,18 @@ class Frame:
         self.unit = unit
         self.catalog = case.catalog
         self.dev = case.namespace == "development"
+        if unit.family == "intervention":
+            # The registered TGN swaps require two disjoint roles, including S0.
+            targets = set(case.catalog)
+            require(
+                unit.model == "M1"
+                and unit.dataset in ("mooc", "wikipedia")
+                and all(
+                    e.src not in targets and e.dst in targets
+                    for e in chain(case.warmup, case.events)
+                ),
+                "non-bipartite intervention history",
+            )
         self.positions = positions(study, unit, self.dev)
         self.chronological_positions = (
             positions(study, replace(unit, family="controls"), self.dev)

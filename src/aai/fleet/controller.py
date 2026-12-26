@@ -18,9 +18,13 @@ from ..lineage import digest, fields
 from ..plan import plan
 from ..recovery import acceptance, gates
 from ..recovery.store import Store
-from . import budget, graph, transport
+from . import budget, graph, review, storage, transport
 
 SCHEMA = """
+CREATE TABLE handoff(token PRIMARY KEY,failures,next_ns,detail);
+CREATE TABLE requests(sequence INTEGER PRIMARY KEY,cut,identity UNIQUE,body,until_ns,state);
+CREATE TABLE progress(epoch);
+INSERT INTO progress VALUES(0);
 CREATE TABLE control(mode,namespace,code,assessment,start);
 CREATE TABLE approvals(sequence INTEGER PRIMARY KEY,identity UNIQUE,manifest);
 CREATE TABLE tasks(id PRIMARY KEY,state,generation,ready,remaining,release);
@@ -29,7 +33,35 @@ CREATE TABLE attempts(token PRIMARY KEY,id,generation,lane,grant,started,expires
 CREATE UNIQUE INDEX one_live ON attempts(lane) WHERE ended IS NULL;
 CREATE TABLE recovery_publications(token PRIMARY KEY,signature BLOB NOT NULL);
 CREATE TABLE events(seq INTEGER PRIMARY KEY,at,event,detail);
+CREATE TRIGGER charge AFTER INSERT ON events
+WHEN NEW.event IN ('transfer','readback','transfer_interrupted','incomplete_io')
+BEGIN UPDATE progress SET epoch=epoch+1; END;
+CREATE TRIGGER reserve AFTER INSERT ON attempts BEGIN UPDATE progress SET epoch=epoch+1; END;
+CREATE TRIGGER transition AFTER UPDATE OF ended,grant,status,output ON attempts BEGIN UPDATE progress SET epoch=epoch+1; END;
+CREATE TRIGGER obligation AFTER UPDATE ON tasks BEGIN UPDATE progress SET epoch=epoch+1; END;
+CREATE TRIGGER phase AFTER UPDATE OF assessment ON control BEGIN UPDATE progress SET epoch=epoch+1; END;
 """
+
+
+def _placement(slot):
+    """Do not resize an active partition by substituting a new capacity trial."""
+    return digest(
+        {
+            k: slot[k]
+            for k in (
+                "root",
+                "boot",
+                "cpu",
+                "core",
+                "threads",
+                "runtime",
+                "memory",
+                "scratch",
+                "bandwidth",
+                "trial",
+            )
+        }
+    )
 
 
 def status(root):
@@ -61,12 +93,25 @@ def status(root):
             "live": db.execute(
                 "select id,generation,lane,expires from attempts where ended is null"
             ).fetchall(),
+            "pending_review_ns": db.execute(
+                """select (select max(0,?-json_extract(body,'$.created_ns')) from requests where state='pending' order by sequence desc limit 1)""",
+                (time_ns(),),
+            ).fetchone()[0],
             "charged_ns": db.execute(
                 "select coalesce(sum(ended-started),0) from attempts"
             ).fetchone()[0],
             "withheld": db.execute(
-                "select id,reason from attempts where status='failed'"
+                "select id,reason from attempts where status in ('failed','unresolved')"
             ).fetchall(),
+            "handoffs": db.execute(
+                "select a.id,a.generation,a.status,h.failures,h.next_ns,h.detail from attempts a join handoff h on a.token=h.token where a.ended is null"
+            ).fetchall(),
+            "review": db.execute(
+                "select sequence,state,identity,until_ns from requests order by sequence desc limit 1"
+            ).fetchone(),
+            "wait": db.execute(
+                "select at,event,detail from events where event in ('wait','invalid authority','wait deadline','review accepted') order by seq desc limit 1"
+            ).fetchone(),
             "latest": db.execute(
                 "select at,event,detail from events order by seq desc limit 1"
             ).fetchone(),
@@ -114,6 +159,10 @@ class Controller:
         self.ns = "development" if development else "production"
         self.graph = graph.compile_plan(development)
         self.version = budget.code()
+        self.plan_id = digest(self.graph)
+        self.reviewed = (
+            not self.dev or (self.folder / "development-review.json").is_file()
+        )
         self.study = read_design()
         self.units = plan(self.study)
         self.reader = None
@@ -162,7 +211,7 @@ class Controller:
 
     def configure(self):
         stamp = tuple(
-            (p.stat().st_ino, p.stat().st_mtime_ns)
+            (p.stat().st_ino, p.stat().st_ctime_ns, p.stat().st_mtime_ns)
             for p in [self.folder / "lanes.json"]
             + (
                 []
@@ -183,7 +232,12 @@ class Controller:
             return
         slots = config["slots"]
         graph.capacity(slots)
-        paths = [private_dir(Path(s["root"])) for s in slots.values()]
+        # Do not probe a timing host on restart or capacity refresh.
+        paths = [Path(s["root"]) for s in slots.values()]
+        require(
+            all(p.is_absolute() and ".." not in p.parts for p in paths),
+            "absolute lane roots",
+        )
         require(
             len(set(paths)) == len(paths)
             and all(
@@ -214,25 +268,91 @@ class Controller:
             ),
             "retain draining lane until reconciliation",
         )
+        for lane, raw in self.db.execute(
+            "select lane,grant from attempts where ended is null"
+        ):
+            g = json.loads(raw)
+            if "placement" in g:
+                require(
+                    g["placement"] == _placement(slots[lane]),
+                    "changed active lane",
+                )
         self.stamp = stamp
         self.config, self.slots = config, slots
+        self.cached = None
+        self.awaiting = None
 
     def link(self, name):
         return (self.folder / "keys" / name).read_bytes()
 
     def cut(self):
+        epoch = self.db.execute("select epoch from progress").fetchone()[0]
+        if getattr(self, "cached", None) and self.cached[0] == epoch:
+            return self.cached[1]
+        from collections import Counter
+
+        reservations = {}
+        retained = Counter()
+        intrinsic = []
+        references = set()
+        for row in self.db.execute(
+            "select id,started,grant,status,ended,reason from attempts"
+        ):
+            t = self.graph[row["id"]]
+            g = json.loads(row["grant"])
+            if row["ended"] is None:
+                groups = json.loads(
+                    self.db.execute(
+                        "select remaining from tasks where id=?", (row["id"],)
+                    ).fetchone()[0]
+                )
+                count = (
+                    len(groups)
+                    if t["exclusive"] or t["family"] == "isolated"
+                    else min(len(groups), g.get("chunk") or len(groups))
+                )
+                reservations[row["id"]] = {
+                    "assignment": digest(g),
+                    "charge": g.get("charge", {}),
+                    "started": row["started"],
+                    "collect_until": g.get("collect_until", g["stop"]),
+                    "stop": g["stop"],
+                    "boot": g["boot"],
+                    "stratum": g.get("stratum"),
+                    "count": count,
+                    "decision": g.get("authority", g["decision"]),
+                }
+            else:
+                for h, v in g.get("charge", {}).items():
+                    retained[h] += v["retained"]
+                    # After an interruption even the temporary copy can remain
+                    # allocated. No reclamation follows merely from lease loss.
+                    if row["status"] not in ("accepted", "continued") or row["reason"]:
+                        retained[h] += v["temporary"]
+                if t["exclusive"] and row["status"] == "accepted":
+                    if t["audits"]:
+                        references.add(row["id"][:3])
+                    if row["reason"]:
+                        intrinsic.append(row["id"])
         done = {
             r["id"]: digest(json.loads(r["output"]))
             for r in self.db.execute(
                 "select id,output from attempts where status='accepted'"
             )
         }
-        return {
+        result = {
             "done": done,
             "running": dict(
                 self.db.execute("select id,lane from attempts where ended is null")
             ),
             "assessment": self.row()["assessment"],
+            "eligible_minimal": {
+                k: json.loads(v)["eligible"]
+                for k, v in self.db.execute(
+                    "select id,output from attempts where status='accepted' and id like 'R%'"
+                )
+                if self.graph[k]["family"] == "minimal"
+            },
             "strata": {
                 k: json.loads(v)["stratum"]
                 for k, v in self.db.execute(
@@ -246,7 +366,9 @@ class Controller:
             ),
             "failed": sorted(
                 k
-                for (k,) in self.db.execute("select id from tasks where state='failed'")
+                for (k,) in self.db.execute(
+                    "select id from tasks where state in ('failed','unresolved')"
+                )
             ),
             "attempt_costs": digest(
                 [
@@ -275,6 +397,42 @@ class Controller:
                 )
             },
         }
+
+        result["io_failures"] = [
+            list(r)
+            for r in self.db.execute("""select json_extract(detail,'$.token'),count(*),sum(json_extract(detail,'$.elapsed_ns'))
+            from events where event in ('transfer_interrupted','incomplete_io') group by 1 order by 1""")
+        ]
+        unresolved = [
+            k
+            for (k,) in self.db.execute(
+                "select id from tasks where state='unresolved' order by id"
+            )
+        ]
+        if unresolved:
+            result["unresolved"] = unresolved
+        result.update(
+            disturbances=dict(
+                self.db.execute(
+                    "select id,count(*) from attempts where status='disturbed' group by id"
+                )
+            ),
+            reservations=reservations,
+            retained=dict(retained),
+            references=sorted(references),
+            intrinsic=sorted(intrinsic),
+            charged_ns=self.db.execute(
+                "select coalesce(sum(ended-started),0) from attempts"
+            ).fetchone()[0],
+            costs=[
+                list(r)
+                for r in self.db.execute("""select event,count(*),sum(json_extract(detail,'$.elapsed_ns')),sum(json_extract(detail,'$.bytes')) from events
+            where event in ('transfer','readback','transfer_interrupted','incomplete_io') group by event order by event""")
+            ],
+        )
+        if not self.db.in_transaction:
+            self.cached = epoch, result
+        return result
 
     def assess(self):
         if not self.dev:
@@ -347,42 +505,22 @@ class Controller:
             self.reader = unit.member, w
         return self.reader[1]
 
-    def admit(self, at):
+    def clock(self):
         if self.dev:
-            return None
-        clock = campaign.require_clock(self.root)
-        current = budget.approved(self.folder, "current")
-        require(budget.natural(current["sequence"]), "authority sequence")
-        previous = self.db.execute(
-            "select sequence,identity from approvals order by sequence desc limit 1"
-        ).fetchone()
-        pin = digest(current)
-        if previous is None or previous["sequence"] < current["sequence"]:
+            record = read(self.folder / "development-review.json")
+            fields(record, namespace="development")
+            return record["clock"]
+        return campaign.require_clock(self.root)
+
+    def wait(self, reason, change):
+        message = (reason, change)
+        if getattr(self, "waiting", None) != message:
+            self.waiting = message
             with self.db:
-                self.db.execute(
-                    "insert into approvals values(?,?,?)",
-                    (current["sequence"], pin, encode(current)),
-                )
-        else:
-            require(previous["identity"] == pin, "conflicting or older approval")
-        self.authorization = pin
-        key = "diagnosis" if not self.row()["assessment"] else "recovery"
-        require(
-            current["cut_id"] == digest(self.cut()),
-            "progress changed, reprice before dispatch",
-        )
-        if key == "diagnosis":
-            scope = {
-                "clock": clock,
-                "namespace": self.ns,
-                "stage": key,
-                "version": self.version,
-                "stratum": key,
-            }
-            return budget.verify(
-                self.root, scope, current["decisions"][key], at, live=True
-            )
-        return current
+                self.log("wait", reason=reason, requires=change)
+
+    def admit(self, at, offers):
+        return review.admit(self, offers, self.clock(), at)
 
     def schedule(self):
         changed = (
@@ -397,6 +535,18 @@ class Controller:
         if self.row()["mode"] != "running":
             return []
         at = time_ns()
+        if self.reviewed:
+            epoch = self.db.execute("select epoch from progress").fetchone()[0]
+            if getattr(self, "awaiting", None):
+                last, ref, until = self.awaiting
+                if (
+                    epoch == last
+                    and at < until
+                    and (self.folder / "pending.json").exists()
+                    and not (self.folder / "responses" / (ref + ".json")).exists()
+                ):
+                    return []
+                self.awaiting = None
         active = {
             r["lane"]: json.loads(r["grant"])
             for r in self.db.execute(
@@ -404,11 +554,14 @@ class Controller:
             )
         }
         measured = {}
-        for key, payload in self.db.execute(
-            "select id,grant from attempts where status='accepted' and id like 'R%'"
+        for key, payload, output in self.db.execute(
+            "select id,grant,output from attempts where status='accepted' and id like 'R%'"
         ):
             if self.graph[key]["family"] == "minimal":
-                measured.setdefault(key[:3], set()).add(json.loads(payload)["stratum"])
+                for position in json.loads(output)["eligible"]:
+                    measured.setdefault((key[:3], position[-1]), set()).add(
+                        json.loads(payload)["stratum"]
+                    )
         ready = []
         for r in self.db.execute(
             "select * from tasks where state='ready' order by ready,id"
@@ -418,7 +571,9 @@ class Controller:
             if t["family"] == "isolated":
                 t = t | {"groups": groups}
             if t["family"] == "profile":
-                t = t | {"strata": sorted(measured.get(t["key"][:3], set()))}
+                t = t | {
+                    "strata": sorted(measured.get((t["key"][:3], t["key"][-1]), set()))
+                }
             if t["exclusive"] and t["audits"]:
                 schedule = t["key"][:3]
                 if not (
@@ -458,34 +613,8 @@ class Controller:
             ).fetchone()
             if last:
                 free[lane] = slot | {"resident": json.loads(last[0])["task"]["member"]}
-        budget_doc = self.admit(at)
+        budget_doc = None
         if not self.dev:
-            # Price once for all simultaneous grants in this cut. Filter
-            # approved scopes before matching to avoid stranding a finite grant.
-            for name in list(free):
-                slot = free[name]
-                proof = budget_doc
-                if self.row()["assessment"]:
-                    decision = budget_doc["decisions"].get(slot.get("stratum"))
-                    if not decision:
-                        del free[name]
-                        continue
-                    from ..lineage import pins
-
-                    pins(decision)
-                    authority = read(self.folder / "decisions" / (decision + ".json"))
-                    proof = budget.verify(
-                        self.root, authority["scope"], decision, at, live=True
-                    )
-                    require(
-                        proof["scope"]["stratum"] == slot["stratum"]
-                        and proof["scope"]["host"] == slot["boot"]
-                        and proof["scope"]["runtime"] == slot["runtime"]
-                        and proof["cut"]["assessment"] == self.row()["assessment"],
-                        "assessment changed",
-                    )
-                if "bounded" in proof:
-                    free[name] = slot | {"allowed": proof["bounded"]["keys"]}
             ready = [
                 t
                 for t in ready
@@ -505,9 +634,49 @@ class Controller:
                 if getattr(self, "idle", None) != reason:
                     self.log("wait", reasons=reason, ready=len(ready))
                     self.idle = reason
+        if not grants:
+            return []
+        if self.reviewed:
+            budget_doc = self.admit(at, grants)
+            if budget_doc is None:
+                row = self.db.execute(
+                    "select identity,until_ns,state from requests order by sequence desc limit 1"
+                ).fetchone()
+                if row["state"] == "pending":
+                    self.awaiting = epoch, row["identity"], row["until_ns"]
+                self.wait(
+                    "awaiting current review",
+                    "signed response before the request cutoff",
+                )
+                return []
+            grants = {name: r["key"] for name, r in budget_doc["wave"].items()}
+            if any(
+                r["stop"] + r["collection_ns"]
+                >= getattr(self, "supervise_until", budget.COURSE_END)
+                for r in budget_doc["wave"].values()
+            ):
+                self.wait(
+                    "short supervision interval",
+                    "extend the dispatch session before issue",
+                )
+                return []
+            if not all(
+                name in free
+                and key in self.ready
+                and not graph.reason(self.ready[key], free[name], time_ns())
+                for name, key in grants.items()
+            ):
+                with self.db:
+                    self.db.execute(
+                        "update requests set state='withdrawn' where sequence=?",
+                        (budget_doc["sequence"],),
+                    )
+                self.wait("placement changed", "review remaining eligible lanes")
+                return []
+            self.waiting = None
         issued = []
         schedules = set()
-        for lane, key in grants.items():
+        for lane, key in sorted(grants.items()):
             t = self.ready[key]
             if t.get("reference"):
                 require(key[:3] not in schedules, "duplicate reference writer")
@@ -517,11 +686,24 @@ class Controller:
             except (OSError, ValueError, KeyError) as exc:
                 with self.db:
                     self.log("blocked", key=key, lane=lane, reason=str(exc))
+                    if self.reviewed and not isinstance(exc, OSError):
+                        self.db.execute(
+                            "update requests set state='withdrawn' where sequence=?",
+                            (budget_doc["sequence"],),
+                        )
+                break
         return issued
 
     def present(self, name, at):
         slot = self.slots[name]
-        file = Path(slot["root"]) / "online"
+        try:
+            with transport.mounted(Path(slot["root"]), self.ns) as base:
+                return self._online(name, private_dir(base), slot)
+        except OSError:
+            return False
+
+    def _online(self, name, base, slot):
+        file = base / "online"
         try:
             if not file.exists() or (file.parent / "stop").exists():
                 return False
@@ -546,6 +728,7 @@ class Controller:
             "namespace": self.ns,
             "boot": slot["boot"],
             "cpu": slot["cpu"],
+            "placement": _placement(slot),
             "runtime": slot["runtime"],
             "code": self.version,
             "lease_ns": slot["lease_ns"],
@@ -556,10 +739,10 @@ class Controller:
             require(t["prior"] in (None, seal), "changed replacement conditions")
             grant.update(stratum=slot["stratum"], release=seal)
             if not self.dev:
-                decision = doc["decisions"][slot["stratum"]]
+                decision = digest(doc)
                 store = Store(self.root, self.ns)
                 scope = store.get("releases/" + seal)["scope"]
-                doc = budget.verify(self.root, scope, decision, time_ns(), live=True)
+                require(scope == doc["scopes"][lane], "changed recovery scope")
                 grant["decision"] = decision
         else:
             w = self._reader(t)
@@ -575,27 +758,34 @@ class Controller:
                 digest(self._runtime(t)) == slot["runtime"],
                 "unqualified member runtime",
             )
-        if not self.dev:
-            require(doc["slots"] == self.slots, "changed capacity")
+        if self.reviewed:
+            require(
+                doc
+                and doc["slots"] == self.slots
+                and doc["wave"][lane]["key"] == t["key"],
+                "changed placement",
+            )
             budget.fresh(doc, time_ns(), doc["cut_id"])
+            offer = doc["wave"][lane]
             grant.update(
-                decision=digest(doc),
+                authority=digest(doc),
+                decision=None if self.dev and t["exclusive"] else digest(doc),
+                sequence=doc["sequence"],
                 cut_id=doc["cut_id"],
-                authorization=self.authorization,
                 decision_until=doc["expires_ns"],
+                stop=offer["stop"],
+                collect_until=offer["stop"] + offer["collection_ns"],
+                charge=storage.charge(slot, t),
             )
-            if "bounded" in doc:
-                require(t["key"] in doc["bounded"]["keys"], "outside qualification set")
-                deadline = min(deadline, doc["bounded"]["stop_ns"])
-            deadline = min(
-                deadline, doc["scope"]["clock"]["deadline_ns"], budget.COURSE_END
-            )
-        grant["stop"] = deadline - (10**9 if self.dev else doc["reserve_ns"])
+        else:
+            grant.update(stop=deadline - 10**9, collect_until=deadline)
         require(time_ns() < grant["stop"], "close reserve")
         with self.db:
             self.db.execute("begin immediate")
             require(self.row()["mode"] == "running", "paused")
             k = t["key"]
+            if self.reviewed:
+                review.valid_issue(self, grant, time_ns())
             gen = self.db.execute(
                 "update tasks set state='active',generation=generation+1 where id=? and state='ready' returning generation",
                 (k,),
@@ -649,42 +839,73 @@ class Controller:
         )["runtime"]
 
     def dispatch(self, g):
-        base = Path(self.slots[g["lane"]]["root"])
+        from .deadline import writes_before
+
+        with (
+            writes_before(min(g["stop"], g.get("decision_until", g["stop"]))),
+            transport.mounted(Path(self.slots[g["lane"]]["root"]), self.ns) as base,
+        ):
+            self._dispatch(g, base)
+
+    def _dispatch(self, g, base):
+        if self.reviewed:
+            require(
+                g["collect_until"]
+                < getattr(self, "supervise_until", budget.COURSE_END),
+                "short supervision",
+            )
+            review.valid_issue(self, g, time_ns())
+        private_dir(base)
         job = transport.secure(base / "jobs" / g["token"], base)
         job.mkdir(parents=True, mode=0o700, exist_ok=True)
         start = monotonic_ns()
-        size = transport.transfer(self.root, job, g, self.ns)
+        with transport.meter() as stats:
+            try:
+                size = transport.transfer(self.root, job, g, self.ns)
+            except OSError:
+                with self.db:
+                    self.log(
+                        "transfer_interrupted",
+                        token=g["token"],
+                        elapsed_ns=monotonic_ns() - start,
+                        **stats,
+                    )
+                raise
         with self.db:
             self.db.execute("begin immediate")
             require(
                 self.row()["mode"] == "running" and time_ns() < g["stop"], "draining"
             )
-            self.db.execute(
-                "update attempts set status='issued',expires=? where token=?",
+            changed = self.db.execute(
+                "update attempts set status='issued',expires=? where token=? and generation=? and status='transfer' and ended is null",
                 (
                     g["stop"]
                     if g["task"]["exclusive"]
                     else min(g["stop"], time_ns() + g["lease_ns"]),
                     g["token"],
+                    g["generation"],
                 ),
             )
+            require(changed.rowcount == 1, "lost transfer reservation")
             self.log(
                 "transfer",
                 token=g["token"],
                 bytes=size,
                 elapsed_ns=monotonic_ns() - start,
             )
-            if not self.dev:
-                campaign.require_clock(self.root)
-                current = budget.approved(self.folder, "current")
-                require(
-                    digest(current) == g["authorization"]
-                    and current["cut_id"] == g["cut_id"]
-                    and current["decisions"].get(g.get("stratum", "diagnosis"))
-                    == g["decision"]
-                    and time_ns() < g["decision_until"],
-                    "stale authorization during transfer",
-                )
+            if self.reviewed:
+                self.clock()
+                self.configure()
+                require(budget.code() == self.version, "changed code at issue")
+                review.valid_issue(self, g, time_ns())
+            if g["task"]["exclusive"]:
+                # Make a possibly visible reservation quiet even across a
+                # crash just after the mailbox rename. Never reissue it.
+                self.db.commit()
+                self.db.execute("begin immediate")
+                require(self.row()["mode"] == "running", "paused before delivery")
+                if self.reviewed:
+                    review.valid_issue(self, g, time_ns())
             transport.send(base / "grant", self.link(g["lane"]), g)
 
     def finish(
@@ -693,10 +914,27 @@ class Controller:
         with self.db:
             self.db.execute("begin immediate")
             token = row["token"]
+            current = self._active(row)
+            if current is None or any(
+                current[k] != row[k] for k in ("status", "expires", "beat")
+            ):
+                return False
+            now = time_ns()
+            if now >= transport.deadline(json.loads(current["grant"])):
+                state, output, remaining, release = "unresolved", None, None, None
+                detail = "collection cutoff reached, retain pending evidence"
             require(
                 self.db.execute(
-                    "update attempts set ended=?,status=?,output=?,reason=? where token=? and ended is null",
-                    (time_ns(), state, encode(output), detail, token),
+                    "update attempts set ended=?,status=?,output=?,reason=? where token=? and generation=? and status=? and ended is null",
+                    (
+                        now,
+                        state,
+                        encode(output),
+                        detail,
+                        token,
+                        row["generation"],
+                        row["status"],
+                    ),
                 ).rowcount
                 == 1,
                 "lost generation",
@@ -752,7 +990,12 @@ class Controller:
                 detail = json.dumps(output["excluded"]) if output["excluded"] else None
             else:
                 size, output, failed = transport.diagnostic(
-                    self.root, job, g, self.ns, self._reader(t)
+                    self.root,
+                    job,
+                    g,
+                    self.ns,
+                    self._reader(t),
+                    fence_ns=receipt.get("fence_ns"),
                 )
                 left = [i for i in t["groups"] if i not in output and i not in failed]
                 detail = json.dumps(failed) if failed else None
@@ -802,46 +1045,121 @@ class Controller:
             KeyError,
             IndexError,
             RuntimeError,
-            OSError,
         ) as exc:
-            if (
-                t["exclusive"]
-                and isinstance(exc, OSError)
-                and not isinstance(exc, FileNotFoundError)
-            ):
-                # The durable receipt and generation stay in "publishing".
-                raise
             self.finish(
                 row,
                 "failed",
                 detail=f"{receipt['error'] or ''} {type(exc).__name__} {exc}",
             )
 
+    def _active(self, row):
+        return self.db.execute(
+            """select a.* from attempts a join tasks t on a.id=t.id and a.generation=t.generation
+               where a.token=? and a.generation=? and a.ended is null and t.state='active'""",
+            (row["token"], row["generation"]),
+        ).fetchone()
+
+    def _change(self, row, **updates):
+        """One compare-and-swap. Never mutate a sealed or superseded attempt."""
+        require(
+            updates.keys() <= {"status", "expires", "beat", "receipt"}, "handoff update"
+        )
+        with self.db:
+            self.db.execute("begin immediate")
+            current = self._active(row)
+            if current is None or any(
+                current[k] != row[k] for k in ("status", "beat", "expires")
+            ):
+                return None
+            self.db.execute(
+                "update attempts set "
+                + ",".join(f"{k}=?" for k in updates)
+                + " where token=? and generation=? and status=? and ended is null",
+                (*updates.values(), row["token"], row["generation"], row["status"]),
+            )
+            return self._active(row)
+
+    def _unavailable(self, row, error):
+        # The handoff can already have committed a renewal or receipt before
+        # transport failed. Neither stale expiry nor EIO proves absence.
+        with self.db:
+            self.db.execute("begin immediate")
+            current = self._active(row)
+            if current is None:
+                return
+            token = current["token"]
+            old = self.db.execute(
+                "select failures from handoff where token=?", (token,)
+            ).fetchone()
+            count = old[0] + 1 if old else 1
+            g = json.loads(current["grant"])
+            delay = (
+                0
+                if count == 1
+                else min(5_000_000_000, 100_000_000 << min(6, count - 2))
+            )
+            if not g["task"]["exclusive"]:
+                delay = min(delay, g["lease_ns"] // 3)
+            retry = min(time_ns() + delay, transport.deadline(g))
+            self.db.execute(
+                "insert or replace into handoff values(?,?,?,?)",
+                (token, count, retry, str(error)),
+            )
+            self.log(
+                "unavailable",
+                lane=current["lane"],
+                token=token,
+                phase=current["status"],
+                reason=str(error),
+                next_ns=retry,
+                failures=count,
+            )
+
     def reconcile(self):
+        from .deadline import writes_before
+
         for row in list(self.db.execute("select * from attempts where ended is null")):
-            try:
-                self._receive(row)
-            except OSError as exc:
-                # A disconnected mount cannot justify a successful disposition.
-                # Preserve other lanes and retry the same publication on recovery.
-                reason = str(exc)
-                if row["reason"] != reason:
-                    with self.db:
-                        self.log("unavailable", lane=row["lane"], reason=reason)
-                        self.db.execute(
-                            "update attempts set reason=? where token=?",
-                            (reason, row["token"]),
+            g = json.loads(row["grant"])
+            now = time_ns()
+            if now >= transport.deadline(g):
+                self.finish(
+                    row,
+                    "unresolved",
+                    detail="collection cutoff reached, retain pending evidence",
+                )
+                continue
+            retry = self.db.execute(
+                "select next_ns from handoff where token=?", (row["token"],)
+            ).fetchone()
+            if retry and now < retry[0]:
+                continue
+            with transport.meter() as stats:
+                start = monotonic_ns()
+                try:
+                    with writes_before(transport.deadline(g)):
+                        self._receive(row)
+                except OSError as exc:
+                    self._unavailable(row, exc)
+                    if any(stats.values()):
+                        with self.db:
+                            self.log(
+                                "incomplete_io",
+                                token=row["token"],
+                                elapsed_ns=monotonic_ns() - start,
+                                **stats,
+                            )
+                except (
+                    TypeError,
+                    KeyError,
+                    ValueError,
+                    IndexError,
+                    RuntimeError,
+                ) as exc:
+                    current = self._active(row)
+                    if current is not None:
+                        self.finish(
+                            current, "failed", detail="handoff rejected: " + str(exc)
                         )
-                if time_ns() >= row["expires"] and row["status"] != "publishing":
-                    self.finish(
-                        row,
-                        "failed"
-                        if json.loads(row["grant"])["task"]["exclusive"]
-                        else "expired",
-                        detail="unreachable at expiry: " + reason,
-                    )
-            except (TypeError, KeyError, ValueError) as exc:
-                self.finish(row, "failed", detail="handoff rejected: " + str(exc))
         if (
             self.row()["mode"] == "drain"
             and not self.db.execute(
@@ -855,121 +1173,111 @@ class Controller:
     def _receive(self, row):
         g = json.loads(row["grant"])
         name = row["lane"]
-        base = Path(self.slots[name]["root"])
+        link = self.link(name)
         notice = self.folder / "notices" / name / row["token"]
         if (
             not self.dev
             and g["task"]["exclusive"]
             and row["status"] == "issued"
             and time_ns() < row["expires"]
-            and not notice.exists()
         ):
-            return
+            # Never touch the remote timing host within the bracket.
+            if not notice.exists():
+                return
+            fields(
+                transport.receive(notice, link),
+                token=row["token"],
+                generation=row["generation"],
+                grant=digest(g),
+            )
+        with transport.mounted(Path(self.slots[name]["root"]), self.ns) as base:
+            self._collect(row, g, base, link)
+
+    def _collect(self, row, g, base, link):
         job = transport.secure(base / "jobs" / row["token"], base)
-        link = self.link(name)
         if row["status"] == "transfer":
             # SQLite may have rolled back after an atomic mailbox rename.
             # Recognize the original grant, never issue a second writer.
-            if (
-                not (base / "grant").exists()
-                or transport.receive(base / "grant", link) != g
+            if (base / "grant").exists() and transport.receive(
+                base / "grant", link
+            ) == g:
+                if self._change(
+                    row,
+                    status="issued",
+                    expires=g["stop"] if g["task"]["exclusive"] else row["expires"],
+                ):
+                    with self.db:
+                        self.log("recovered grant", token=row["token"])
+                return
+            if self.row()["mode"] != "running" or time_ns() >= min(
+                g["stop"], g.get("decision_until", g["stop"])
             ):
                 self.finish(row, "interrupted", detail="transfer stopped before issue")
                 return
-            with self.db:
-                self.db.execute(
-                    "update attempts set status='issued',expires=? where token=?",
-                    (
-                        g["stop"] if g["task"]["exclusive"] else row["expires"],
-                        row["token"],
-                    ),
-                )
-                self.log("recovered grant", token=row["token"])
+            # Reopen the original assignment. Dispatch rechecks the current
+            # authority, deadline, and progress cut after the transfer.
+            self.dispatch(g)
             return
         if row["status"] == "publishing":
             self.publish(row, job)
             return
+        require(row["status"] == "issued", "invalid handoff state")
         expiry = row["expires"]
-        if not g["task"]["exclusive"] and (job / "beat").exists():
-            beat = transport.receive(job / "beat", link)
-            fields(beat, token=row["token"])
-            if (row["beat"] or 0) < beat["at"] <= min(expiry, time_ns()):
-                expiry = min(g["stop"], beat["at"] + g["lease_ns"])
-                with self.db:
-                    self.db.execute(
-                        "update attempts set beat=?,expires=? where token=?",
-                        (beat["at"], expiry, row["token"]),
-                    )
-        # A pre-expiry absence cannot justify fencing after the clock advances.
         observed = time_ns()
         exclusive = g["task"]["exclusive"]
-        if (job / "receipt").exists() and not (exclusive and (job / "fenced").exists()):
-            result = transport.receive(job / "receipt", link, timestamp=exclusive)
+        fenced = job / "fenced"
+        path = job / "receipt"
+        result = (
+            transport.receive(path, link, timestamp=True) if path.exists() else None
+        )
+        if result is not None:
             fields(
                 result,
                 grant=digest(g),
                 token=row["token"],
                 generation=row["generation"],
             )
-            require(row["started"] <= result["at"] <= time_ns(), "publication time")
-            if exclusive:
-                require(row["started"] <= result["written_ns"], "stale receipt")
-            if max(result["at"], result.get("written_ns", 0)) <= expiry:
-                with self.db:
-                    self.db.execute(
-                        "update attempts set status='publishing',receipt=? where token=? and ended is null",
-                        (encode(result), row["token"]),
-                    )
-                self.publish(
-                    self.db.execute(
-                        "select * from attempts where token=?", (row["token"],)
-                    ).fetchone(),
-                    job,
-                )
-                return
-        if observed >= expiry:
-            # A lease never authorizes reuse of an unclosed clean block.
-            transport.send(job / "fenced", link, {"token": row["token"]})
-            if g["task"]["exclusive"]:
-                transport.retain_interruption(self.root, job, g, self.ns)
-                if (job / "receipt").exists():
-                    # Preserve a late receipt without admitting it.
-                    with self.db:
-                        self.db.execute(
-                            "update attempts set receipt=? where token=?",
-                            (
-                                encode(
-                                    transport.receive(
-                                        job / "receipt", link, timestamp=True
-                                    )
-                                ),
-                                row["token"],
-                            ),
-                        )
-                self.finish(
-                    row, "failed", detail="expired timing reservation, excluded"
-                )
-            elif (job / "started").exists():
-                # Recover the last durable boundary, never unpublished memory.
-                result = {"error": "lease lost", "interruption": True}
-                with self.db:
-                    self.db.execute(
-                        "update attempts set status='publishing',receipt=? where token=?",
-                        (encode(result), row["token"]),
-                    )
-                if any(
-                    (job / "n03" / self.ns / digest(g["task"]["unit"])).glob("*.group")
-                ):
-                    self.publish(
-                        self.db.execute(
-                            "select * from attempts where token=?", (row["token"],)
-                        ).fetchone(),
-                        job,
-                    )
-                else:
-                    self.finish(row, "expired", detail="no committed boundary")
-            else:
-                self.finish(row, "expired", detail="lease lapsed before start")
+            require(
+                row["started"] <= result["at"] <= time_ns()
+                and row["started"] <= result["written_ns"],
+                "publication time",
+            )
+        if not exclusive and not fenced.exists():
+            beat, expiry = transport.renewal(job, link, g, row, time_ns())
+            if beat and encode(beat) != row["beat"]:
+                row = self._change(row, beat=encode(beat), expires=expiry)
+                if row is None:
+                    return
+        if (
+            result
+            and not fenced.exists()
+            and max(result["at"], result["written_ns"]) <= expiry
+        ):
+            row = self._change(row, status="publishing", receipt=encode(result))
+            if row is not None:
+                self.publish(row, job)
+            return
+        if observed < expiry:
+            return
+        if not fenced.exists():
+            transport.send(fenced, link, {"token": row["token"]}, new=True)
+        else:
+            fields(transport.receive(fenced, link), token=row["token"])
+        if exclusive:
+            transport.retain_interruption(self.root, job, g, self.ns)
+            if result is not None:
+                row = self._change(row, receipt=encode(result))
+                if row is None:
+                    return
+            self.finish(row, "failed", detail="expired timing reservation, excluded")
+        elif (job / "started").exists():
+            # Never import a late suffix as an authorized checkpoint.
+            result = {"error": "lease lost", "interruption": True, "fence_ns": expiry}
+            row = self._change(row, status="publishing", receipt=encode(result))
+            if row is not None:
+                self.publish(row, job)
+        else:
+            self.finish(row, "expired", detail="lease lapsed before start")
 
     def step(self):
         self.reconcile()

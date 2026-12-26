@@ -80,6 +80,10 @@ $$
 
 A positive value means a better rank under the actual order. Report the mean absolute reciprocal-rank change, fraction of changed ranks, positive and negative contributions, unchanged ranks, tie counts, score-vector changes, and target margin over the strongest negative. For $k=1,10$, the share of the target's tie group inside the top $k$ is $\max(0,\min(1,(k-g_i)/(1+e_i)))$. Show changes in this share separately from unambiguous entries and exits.
 
+For each group check the mean change in fractional inclusion against the difference of the two arm means for both cutoffs. With a single eligible query, the reciprocal rank and tie count also determine the number of higher scores. Reconstruct the two shares and the entry and exit indicators exactly in that case. Summing changes by query need not round identically to subtracting two group means. Allow an absolute difference of at most $2\times10^{-15}$ in these arithmetic identities. This allowance does not affect the comparisons that determine signs, ties, or ranks.
+
+Reconcile trace counts, signed and absolute contributions, and mean effects with the same groups before release and again at readback. A positive contribution and a negative contribution in the same trace indicate cancellation even when the net effect differs from zero. A zero denominator leaves a rate undefined. These checks use the released operands. They do not reconstruct individual score vectors from their aggregates.
+
 Inspect cases where a changed field was never read, a score changed without changing rank, or gains and losses canceled. Compare canonical predictions with EdgeBank and recency/popularity on matched lawful history and candidate layouts where the corresponding evidence exists. A zero mean alone cannot establish predictive equivalence.
 
 ### Separating order, pending work, and unavailable information

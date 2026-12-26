@@ -475,6 +475,21 @@ def decision_path(private: Path, ident: Member, role: str = "diagnosis"):
 def qualify(
     private: Path, dataset: str, model: str, seed: int, role: str = "diagnosis"
 ) -> dict:
+    from .fleet.deadline import guarded, preparation
+
+    if role == "recovery":
+        from .recovery.store import Store
+
+        require(
+            Store(private, "production").has("assessment"),
+            "diagnostic assessment required",
+        )
+    return guarded(
+        lambda: _qualify(private, dataset, model, seed, role), *preparation(private)
+    )
+
+
+def _qualify(private, dataset, model, seed, role):
     case = _production(private, (dataset, model, seed), role)
     path = decision_path(private, (dataset, model, seed), role)
     require(

@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import islice
+from struct import Struct
 
 import torch
 
@@ -68,7 +69,7 @@ def _banks(*values):
         prior[device] = end
 
 
-def _tgb(op):
+def _tgb(op, incidence=None):
     loader, mem = op.loader, op.memory
     n, size = op.nodes, op.config["neighbors"]
     require(
@@ -93,6 +94,8 @@ def _tgb(op):
     roles = ({}, {})
     for ordinal, e in enumerate(op.events.values()):
         for node, peer in ((e.src, e.dst), (e.dst, e.src)):
+            if incidence is not None and node in incidence:
+                incidence[node].append(e.eid)
             if node not in slots:
                 slots[node] = deque(maxlen=size)
             slots[node].appendleft((ordinal, peer))
@@ -163,7 +166,7 @@ def _tgb(op):
     )
 
 
-def _jodie(op):
+def _jodie(op, incidence=None):
     _banks(op.user_bank, op.item_bank)
     _independent_rows(op.previous, op.user_clock, op.item_clock)
     users = {u: i for i, u in enumerate(op.config["user_ids"])}
@@ -175,6 +178,10 @@ def _jodie(op):
     user = [op.origin] * len(users)
     item = [op.origin] * (op.dummy + 1)
     for e in op.events.values():
+        if incidence is not None:
+            for node in (e.src, e.dst):
+                if node in incidence:
+                    incidence[node].append(e.eid)
         u, v = users[e.src], items[e.dst]
         previous[u] = v
         user[u] = item[v] = e.tick
@@ -195,12 +202,14 @@ def _jodie(op):
     )
 
 
-def _history(op):
+def _history(op, incidence=None):
     _independent_rows(*(row for row in op._incidences if isinstance(row, list)))
     _check(op.ordinals, list(op.events), "history ordinals")
     rows = [[] for _ in range(op.nodes)]
     for slot, e in enumerate(op.events.values(), 1):
         for node, peer in ((e.src, e.dst), (e.dst, e.src)):
+            if incidence is not None and node in incidence:
+                incidence[node].append(e.eid)
             rows[node].append((e.tick, e.eid, slot, peer))
     # Do not call .index or .node_raw_features. Both expose mutable storage.
     for expected, actual in zip(rows, op._incidences, strict=True):
@@ -248,8 +257,8 @@ _SESSION = ContextVar("n03_live_history", default=None)
 
 
 @contextmanager
-def session(op, metrics, *, warm, fork):
-    """One bounded set of immutable typed input words for an isolated batch.
+def session(op, metrics, *, warm, fork, recovery=False):
+    """Bounded literal input words for one isolated batch or private service run.
 
     Each use still compares every live field in order and rehashes the bytes.
     A nonmatching block is encoded directly. No model tensor or mutable index
@@ -258,22 +267,34 @@ def session(op, metrics, *, warm, fork):
     require(_SESSION.get() is None, "nested live owner")
     rows, blocks = [], []
     used = 0
+    # The larger allowance covers the two registered recovery histories.
+    # This limit only controls reuse. Later rows always use the full encoder.
+    limit, budget = (350000, 64 << 20) if recovery else (65536, 12 << 20)
+    pack = Struct(f">{op.width}d").pack
     if warm:
         source = iter(op.events.values())
-        while len(rows) < 65536:
-            part = tuple(islice(source, 64))
-            if not part:
+        while len(rows) < limit:
+            part = tuple(islice(source, min(limit - len(rows), 64)))
+            if not part or any(
+                type(e) is not Event
+                or type(e.feature) is not tuple
+                or len(e.feature) != op.width
+                or any(type(v) is not float for v in e.feature)
+                for e in part
+            ):
                 break
             block = row_words(e.row() for e in part)
-            if used + len(block) > 12 * 1024**2:
+            if used + len(block) > budget:
                 break
             blocks.append(block)
             used += len(block)
             rows.extend(
-                (e.eid, e.src, e.dst, e.tick, e.available, e.feature) for e in part
+                (e.eid, e.src, e.dst, e.tick, e.available, pack(*e.feature))
+                for e in part
             )
-    metrics["warm_bytes"] = max(metrics["warm_bytes"], used)
-    token = _SESSION.set((tuple(rows), tuple(blocks), fork, metrics))
+    if metrics is not None:
+        metrics["warm_bytes"] = max(metrics["warm_bytes"], used)
+    token = _SESSION.set((tuple(rows), tuple(blocks), fork, metrics, pack))
     try:
         yield
     finally:
@@ -285,7 +306,8 @@ def fork_memo(op):
     current = _SESSION.get()
     if not current or not current[2]:
         return None
-    current[3]["fast_forks"] += 1
+    if current[3] is not None:
+        current[3]["fast_forks"] += 1
     memo = {id(op.events): op.events.copy()}
     if isinstance(op, TemporalGraphOperator):
         # Active role messages have exclusive storage, established by the
@@ -318,7 +340,7 @@ def _live_history(op):
     current = _SESSION.get()
     if not current or not current[0]:
         return _direct_history(op)
-    warm, blocks, _, metrics = current
+    warm, blocks, _, metrics, pack = current
     source = iter(op.events.items())
     extrema = None
     for key in warm:
@@ -333,8 +355,10 @@ def _live_history(op):
             or type(e.tick) is not int
             or type(e.available) is not int
             or (e.eid, e.src, e.dst, e.tick, e.available) != key[:5]
-            or e.feature is not key[5]
-            and row_words([e.feature]) != row_words([key[5]])
+            or type(e.feature) is not tuple
+            or len(e.feature) * 8 != len(key[5])
+            or any(type(v) is not float for v in e.feature)
+            or pack(*e.feature) != key[5]
         ):
             return _direct_history(op)
         extrema = (
@@ -347,11 +371,12 @@ def _live_history(op):
         require(type(eid) is int and eid == e.eid, "Live event owner differs")
         tail.append(e.row())
         extrema = (max(extrema[0], e.tick), max(extrema[1], e.available))
-    metrics["warm_rows_checked"] += len(warm)
+    if metrics is not None:
+        metrics["warm_rows_checked"] += len(warm)
     return history_fingerprint(len(op.events), blocks, tail, extrema), extrema
 
 
-def witness(op, *, device=None):
+def witness(op, *, device=None, incidence=None):
     """Certify actual frozen stores, with no export, repair or state installation."""
     model = op.config["model_id"]
     target = op.device.type
@@ -381,7 +406,7 @@ def witness(op, *, device=None):
         op.width,
         op.scale,
         dict(op.named_buffers()),
-        _ROUTES[model][1](op),
+        _ROUTES[model][1](op, incidence),
     )
     return LiveWitness(
         model,

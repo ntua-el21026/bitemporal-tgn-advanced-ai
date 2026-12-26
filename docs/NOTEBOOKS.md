@@ -45,12 +45,12 @@ Address RQ1–RQ3. Present the original requests first. Show isolated and dense 
 | 01–04 | Assignment, calendar, measured disorder, no-delay and tie controls, and dependence examples | F05 realized disorder, S03 controlled interaction sequence, S04 crossed design |
 | 05–06 | Single-factor changes in frequency and depth | F06 frequency contrasts and F07 displacement by delay depth |
 | 07–08 | Union and intersection of state discrepancies, exposure and censored observations | F08 incidence-only and other fields, F09 observed runs and censored prefixes |
-| 09–11 | Trained swaps, dependency tracing, changing neighborhoods, clustering, window and shuffle controls | F10 joint changes at first use, F11 owners, retrievals, scores, and ranks, F12 retained order, removals, and messages, F13 paired assignments and their decomposition, F14 window experiments |
+| 09–11 | Trained swaps, dependency tracing, changing neighborhoods, clustering, window and shuffle controls | F10 joint changes at first use, branch position, lag, and distinct owners by stream, F11 owners, retrievals, scores, and ranks, F12 retained order, removals, and messages, F13 paired assignments and their decomposition, F14 window experiments |
 | 12–14 | Order, backlog, information absence, rank predicates, and signed effects | F15 decomposition, F16 margins and ties by arm and inclusion changes by model, F17 signed MRR changes with separate gains, losses, and mean absolute change |
 | 15–17 | Associations, repeat and novelty strata, leverage, and candidate sensitivity | F18 changed reads versus rank changes, F19 support by stratum, F20 sampled and complete catalogs |
 | 18–19 | Applicability, crossed uncertainty, design weights, coverage, and reproducible estimates | F21 is reserved for the historical interval-contact check and inapplicable to the point-only delay cohort. Show coverage in a table. |
 
-Add a schedule panel for the original versus dense trajectory at shared points and for isolated versus dense answers at added points. Separate the original horizon from the remaining tail. Mark all window overlaps, denominators, and irregular time gaps. A design-weighted estimate belongs only to the isolated question.
+Add a schedule panel for the original versus dense trajectory at shared points and for isolated versus dense answers at added points. Separate the original horizon from the remaining tail. Match verified positions within each parent, including those in partial calendars. Mark window overlaps, denominators, and irregular time gaps. A design-weighted estimate belongs only to the isolated question.
 
 **Completion criterion.** Account for the 1,000 primary traces and every additional obligation in the [design register](../design/README.md). Every reported cell has its original paired operands, control status, and valid denominator. A failed equal-history comparison is withheld at every downstream display.
 

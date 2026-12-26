@@ -4,25 +4,115 @@ The operator mounts a dedicated, private, integrity- and confidentiality-protect
 POSIX export on each lane. The SQLite database is local to the controller.
 """
 
+import errno
 import hmac
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 
 from ..admission import decision_path
 from ..design import read_design, require
-from ..journal import Journal, atomic, encode
+from ..journal import Journal, atomic, encode, physical, pin, sync_directory
 from ..lineage import fields, pins
 from ..plan import plan
 from ..readback import canonical
 from ..recovery import commands, host, inputs
 from ..recovery.store import Store
 
+_meters = ContextVar("transfer_meter", default=None)
 
-def send(path, secret, row):
+
+@contextmanager
+def meter():
+    """Envelope I/O only. No inference about network or filesystem caching."""
+    counters = {"read_bytes": 0, "installed_bytes": 0}
+    token = _meters.set(counters)
+    try:
+        yield counters
+    finally:
+        _meters.reset(token)
+
+
+def _count(name, size):
+    current = _meters.get()
+    if current is not None:
+        current[name] += size
+
+
+def _read(path):
+    data = path.read_bytes()
+    _count("read_bytes", len(data))
+    return data
+
+
+def _mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        for line in info:
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+    raise OSError(errno.ENODEV, "missing mount identity")
+
+
+@contextmanager
+def mounted(path, namespace):
+    """Pin an exact Linux mount, including bind mounts, for the entire I/O.
+
+    Relative operations via procfs cannot fall through to a newly uncovered
+    directory after a lazy unmount. Local development uses ordinary roots.
+    """
+    if namespace == "development":
+        yield path
+        return
+    require(namespace == "production" and path.resolve() == path, "mount path")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        parent = os.open(path.parent, flags)
+        try:
+            if _mount_id(fd) == _mount_id(parent):
+                raise OSError(errno.ENODEV, "dedicated mount unavailable", str(path))
+        finally:
+            os.close(parent)
+        prefix = Path(f"/proc/self/fd/{fd}")
+        if prefix.resolve() != path:
+            raise OSError(errno.ESTALE, "changed mount")
+        with pin(prefix, path):
+            yield prefix
+    finally:
+        os.close(fd)
+
+
+def deadline(grant):
+    if grant["namespace"] == "development":
+        return grant.get("collect_until", grant["stop"] + 30_000_000_000)
+    require(grant["collect_until"] > grant["stop"], "no publication reserve")
+    return grant["collect_until"]
+
+
+def _files(root):
+    """Do not silently skip a directory on remote I/O failure."""
+    if not root.exists():
+        return
+    if not root.is_dir():
+        yield root
+        return
+
+    def fail(error):
+        raise error
+
+    for folder, dirs, names in os.walk(root, onerror=fail):
+        for sub in dirs:
+            require(not (Path(folder) / sub).is_symlink(), "linked directory")
+        for name in names:
+            yield Path(folder) / name
+
+
+def send(path, secret, row, *, new=False):
     data = encode(row)
-    atomic(path, hmac.digest(secret, data, "sha256") + data)
+    atomic(path, hmac.digest(secret, data, "sha256") + data, new=new)
 
 
 def receive(path, secret, *, timestamp=False):
@@ -43,22 +133,26 @@ def receive(path, secret, *, timestamp=False):
 
 def secure(path, base):
     require(
-        path.resolve() == path and path.is_relative_to(base) and not path.is_symlink(),
+        path.resolve() == physical(path)
+        and path.is_relative_to(base)
+        and not path.is_symlink(),
         "unsafe handoff path",
     )
     return path
 
 
-def put(path, data):
+def put(path, data, *, staging=None):
     if path.exists():
-        require(path.read_bytes() == data, "conflicting durable object")
+        require(_read(path) == data, "conflicting durable object")
+        sync_directory(path.parent)
         return 0
-    atomic(path, data, new=True)
+    atomic(path, data, new=True, staging=staging)
+    _count("installed_bytes", len(data))
     return len(data)
 
 
 def relay(source, target, relative):
-    raw = secure(source.base / relative, source.base).read_bytes()
+    raw = _read(secure(source.base / relative, source.base))
     require(
         len(raw) > 32 and hmac.compare_digest(source.sign(raw[32:]), raw[:32]),
         "journal transfer",
@@ -68,7 +162,7 @@ def relay(source, target, relative):
     )
 
 
-def ledger(source, target, u, children=None):
+def ledger(source, target, u, children=None, *, fence_ns=None):
     """Merge a job's own attempt lines once. Parallel children have independent tokens."""
     path = secure(target.folder(u) / "attempts.jsonl", target.base)
     secure(source.folder(u) / "attempts.jsonl", source.base)
@@ -77,6 +171,10 @@ def ledger(source, target, u, children=None):
     size = 0
     for row in source.attempts(u):
         if children is not None and row["child"] not in children:
+            continue
+        if fence_ns and row["time_ns"] > fence_ns and row["stage"] != "failed":
+            # Never claim commits beyond the last proved renewal. Preserve
+            # the full attempt on the lane, including any late closure.
             continue
         key = (row["attempt"], row["stage"])
         if key in ids:
@@ -91,26 +189,24 @@ def ledger(source, target, u, children=None):
             line = encode(row)
             data.extend(target.sign(line).hex().encode() + b" " + line + b"\n")
         atomic(path, data)
+        _count("installed_bytes", len(data))
     return size
 
 
 def tree(source, target, prefix):
     """Re-envelope each raw N04 chunk independently without expanding the stream."""
     root = secure(source.base / prefix, source.base)
-    if not root.exists():
-        return 0
     size = 0
-    for path in [root] if root.is_file() else root.rglob("*"):
+    for path in _files(root):
         secure(path, source.base)
-        if path.is_dir():
-            continue
-        require(
-            path.is_file() and path.stat().st_nlink == 1, "unexpected transfer type"
-        )
         key = str(path.relative_to(source.base))
+        source.verify_links(key)
         destination = secure(target.base / key, target.base)
+        if destination.exists():
+            target.verify_links(key)
         if key.startswith("qualifications/"):
             q = source.get(key)
+            _count("read_bytes", path.stat().st_size)
             require(
                 host.verify(source.root, q, source.namespace) == path.name,
                 "host transfer",
@@ -122,9 +218,13 @@ def tree(source, target, prefix):
             else:
                 target.put(key, q)
                 size += destination.stat().st_size
+                _count("installed_bytes", destination.stat().st_size)
         else:
             data = source.get(key, binary=True)
-            size += put(destination, target._sign(key, data) + data)
+            _count("read_bytes", len(data) + 32)
+            size += put(
+                destination, target._sign(key, data) + data, staging=target.staging(key)
+            )
     return size
 
 
@@ -135,6 +235,13 @@ def qualification(root, lane, namespace, stratum):
     )
 
 
+def _link(cached, destination):
+    if destination.exists():
+        require(destination.samefile(cached), "conflicting cached object")
+    else:
+        os.link(cached, destination)
+
+
 def _cached_group(source, target, path, cache):
     """Reuse a parent's signed, immutable packet only within one lane and admission.
 
@@ -142,7 +249,7 @@ def _cached_group(source, target, path, cache):
     the job as usual. A corrupt cached packet must fail that read, never replace
     its origin. Hard links avoid a second payload transfer and disk allocation.
     """
-    raw = secure(path, source.base).read_bytes()
+    raw = _read(secure(path, source.base))
     body = memoryview(raw)[32:]
     require(
         len(raw) > 32 and hmac.compare_digest(source.sign(body), raw[:32]),
@@ -155,8 +262,7 @@ def _cached_group(source, target, path, cache):
     if not cached.exists():
         count = put(cached, target.sign(body) + body)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not destination.exists():
-        os.link(cached, destination)
+    _link(cached, destination)
     return count
 
 
@@ -195,8 +301,8 @@ def transfer(root, job, grant, namespace):
         if namespace == "production":
             names.append("assessment")
             path = decision_path(root, inputs.ROUTES[model], "recovery")
-            size += put(job / path.relative_to(root), path.read_bytes())
-            files = ["reviewer.pem", "current.json", "current.sig"]
+            size += put(job / path.relative_to(root), _read(path))
+            files = ["reviewer.pem"]
             for pin in {record["decision"], grant["decision"]}:
                 pins(pin)
                 files.extend(
@@ -205,7 +311,7 @@ def transfer(root, job, grant, namespace):
             for name in files:
                 size += put(
                     secure(job / "fleet" / name, job),
-                    (root / "fleet" / name).read_bytes(),
+                    _read(root / "fleet" / name),
                 )
         for name in names:
             size += tree(src, dst, name)
@@ -220,11 +326,10 @@ def transfer(root, job, grant, namespace):
     for name in ("state", "events"):
         cached = secure(cache / name, job.parent.parent)
         if not cached.exists():
-            size += put(cached, (source.base / member / name).read_bytes())
+            size += put(cached, _read(source.base / member / name))
         path = secure(target.base / member / name, job)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not path.exists():
-            os.link(cached, path)
+        _link(cached, path)
     size += relay(source, target, member / "manifest")
     if (source.base / "immutable" / key).exists():
         size += relay(source, target, "immutable/" + key)
@@ -242,12 +347,14 @@ def transfer(root, job, grant, namespace):
         size += ledger(source, target, u)
         for path in source.folder(u).glob("*.group"):
             size += _cached_group(source, target, path, cache)
+        if target.folder(u).is_dir():
+            sync_directory(target.folder(u))
 
     copy(units[t["unit"]])
     return size
 
 
-def diagnostic(root, job, grant, namespace, reader):
+def diagnostic(root, job, grant, namespace, reader, *, fence_ns=None):
     """Authenticate in the receiver. An isolated failure has one child as its scope."""
     from ..progress import attempts, claims
 
@@ -256,10 +363,13 @@ def diagnostic(root, job, grant, namespace, reader):
     task = grant["task"]
     unit = reader.units[task["unit"]]
     require(reader.case.key == grant["admission"], "unrelated admission")
-    count = relay(source, target, "immutable/" + reader.case.key)
     isolated = unit.family == "isolated"
     ids = task["groups"]
-    count += ledger(source, target, unit, ids if isolated else [None])
+    count = ledger(source, target, unit, ids if isolated else [None], fence_ns=fence_ns)
+    if fence_ns and not (source.base / "immutable" / reader.case.key).exists():
+        require(not any(source.path(unit, i).exists() for i in ids), "missing seed")
+        return count, {}, {}
+    count += relay(source, target, "immutable/" + reader.case.key)
     history = attempts(target, unit)
     successful = {}
     rejected = {}
@@ -267,20 +377,26 @@ def diagnostic(root, job, grant, namespace, reader):
     parents = [reader.read(reader.units[k], cache) for k in unit.parents]
 
     def publish(i):
-        if not source.path(unit, i).exists():
+        path = source.path(unit, i)
+        if not path.exists():
             return 0
-        return relay(source, target, source.path(unit, i).relative_to(source.base))
+        if fence_ns:
+            stamp = path.stat()
+            if max(stamp.st_ctime_ns, stamp.st_mtime_ns) > fence_ns:
+                return 0
+        return relay(source, target, path.relative_to(source.base))
 
     if isolated:
+        child = reader.isolated_reader(unit, parents)
         for i in ids:
             try:
                 count += publish(i)
-                entry = reader._walk(unit, parents, partial=True, only=i)
+                entry = child(i)
                 check = claims(history[i], set(entry.pins))
                 if i in entry.pins:
                     check(i, entry.attempts[i])
                     successful[i] = entry.pins[i]
-            except (OSError, ValueError, TypeError, KeyError) as exc:
+            except (ValueError, TypeError, KeyError) as exc:
                 rejected[i] = str(exc)
     else:
         count += sum(publish(i) for i in ids)
@@ -367,3 +483,57 @@ def retain_interruption(root, job, grant, namespace):
     for prefix in ("attempts/" + key, "cost", "preflight"):
         tree(source, target, prefix)
     commands.reconcile(target, key)
+
+
+def pulse(job, secret, grant, at, checkpoint=None):
+    """Append one authenticated, generation-specific interval, never overwrite a gap."""
+    index, previous = (
+        (0, None) if checkpoint is None else (checkpoint["index"] + 1, checkpoint["at"])
+    )
+    row = {
+        "token": grant["token"],
+        "generation": grant["generation"],
+        "index": index,
+        "previous": previous,
+        "at": at,
+    }
+    from .deadline import writes_before
+
+    until = min(grant["stop"], (previous or at) + grant["lease_ns"])
+    with writes_before(until):
+        send(job / "beats" / str(index), secret, row, new=True)
+    return row
+
+
+def renewal(job, secret, grant, row, observed):
+    """Read only the suffix after the durable SQLite checkpoint.
+
+    Observe time before scanning. A later heartbeat can be processed on the
+    next pass, but cannot repair an expired interval retroactively.
+    """
+    prior = json.loads(row["beat"]) if row["beat"] else None
+    expiry = row["expires"]
+    previous = prior["at"] if prior else None
+    index = prior["index"] + 1 if prior else 0
+    limit = 2 + 3 * (grant["stop"] - row["started"]) // grant["lease_ns"]
+    while index < limit:
+        path = job / "beats" / str(index)
+        if not path.exists():
+            break
+        item = receive(path, secret, timestamp=True)
+        fields(
+            item,
+            token=grant["token"],
+            generation=grant["generation"],
+            index=index,
+            previous=previous,
+        )
+        at = item["at"]
+        require(type(at) is int and (previous or row["started"]) <= at, "invalid pulse")
+        if max(at, item["written_ns"]) > min(expiry, observed):
+            break
+        expiry = min(grant["stop"], at + grant["lease_ns"])
+        prior = {"index": index, "at": at}
+        previous = at
+        index += 1
+    return prior, expiry

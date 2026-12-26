@@ -37,7 +37,27 @@ def assess(store):
         store.namespace == "production" and store.branch == "primary",
         "assessment scope",
     )
-    with store.writer("assessment"), store.cost("diagnostic assessment"):
+    import fcntl
+
+    with (
+        (store.root / "evidence/import.lock").open("a") as source_lock,
+        store.writer("assessment"),
+        store.cost("diagnostic assessment"),
+    ):
+        fcntl.flock(source_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(
+            not (store.root / "evidence/pending-import.json").exists(),
+            "unfinished source import",
+        )
+        require(
+            not (store.root / "evidence/pending-refresh.json").exists(),
+            "unfinished member refresh",
+        )
+        history = publication.fingerprints(publication.history_files(store.root))
+        require(
+            store.once("history", lambda: history) == history,
+            "changed historical edition",
+        )
         clock = store.clock()
         study = read_design()
         units = plan(study)
@@ -63,11 +83,23 @@ def assess(store):
             "clock": clock,
             "edition": json.loads((folder / "edition.json").read_bytes()),
         }
+        require(
+            report["edition"]["history"] == history,
+            "historical edition changed during assessment",
+        )
         store.put("assessment", report)
         return digest(report)
 
 
 def qualify(store, cpus, model=None):
+    if store.namespace == "production" and store.branch == "primary":
+        from ..fleet.deadline import guarded, preparation
+
+        return guarded(lambda: _qualify(store, cpus, model), *preparation(store.root))
+    return _qualify(store, cpus, model)
+
+
+def _qualify(store, cpus, model):
     store.clock()
     generated = store.namespace == "development"
     # Inject equal readings only for exercising the development harness.
@@ -163,6 +195,11 @@ def review_inputs(store, model, *, stratum=None):
         "preparation": digest(manifest),
         "assessment": evidence,
         "isolation": isolation,
+        **(
+            {"publication": store.get("restored")["inventory"]["publication"]}
+            if isolation
+            else {}
+        ),
         "trace": trace,
         "model": model,
         "stratum": q["stratum"],
@@ -191,7 +228,9 @@ def release(store, model, *, stratum=None, decision=None):
         store.clock()
         scope = review_inputs(store, model, stratum=stratum)
         at = time_ns()
-        _decision(store, scope, decision, at, live=False)
+        approval = _decision(store, scope, decision, at, live=False)
+        if approval is not None:
+            fields(approval, purpose="release")
         record = {"scope": scope, "at": at, "decision": decision}
         key = digest(record)
         store.put("releases/" + key, record)
@@ -281,6 +320,7 @@ def grant(store, key, seal, decision, at, *, live):
     if store.branch == "primary":
         from ..fleet.graph import compile_plan, reason
 
+        fields(proof, purpose="wave")
         cut = proof["cut"]
         require(
             key not in cut["done"] and cut["assessment"] == scope["assessment"],
@@ -290,14 +330,19 @@ def grant(store, key, seal, decision, at, *, live):
         windows = [
             slot["until_ns"]
             for name, slot in proof["slots"].items()
-            if slot["boot"] == scope["host"]
+            if proof["wave"].get(name, {}).get("key") == key
+            and proof["scopes"].get(name) == scope
+            and slot["boot"] == scope["host"]
             and slot["runtime"] == scope["runtime"]
             and slot.get("releases", {}).get(task["member"]) == seal
             and slot.get("stratum") == scope["stratum"]
             and cut["running"].get(key, name) == name
             and not reason(task, slot, at)
         ]
-        require(windows, "no compatible approved host")
+        require(len(windows) == 1, "no compatible approved host")
+        deadline = min(
+            deadline, next(v["stop"] for v in proof["wave"].values() if v["key"] == key)
+        )
     else:
         isolation = store.get("isolation")
         require(
@@ -306,12 +351,22 @@ def grant(store, key, seal, decision, at, *, live):
             and proof["overheads"]["independent"]["pending"] > 0,
             "physical recovery unbudgeted",
         )
-        windows = [isolation["expires_ns"]]
+        fields(proof, purpose="independent")
+        require(
+            proof["cut"]["assessment"] == scope["assessment"],
+            "changed independent assessment",
+        )
+        windows = [isolation["expires_ns"], proof["stop_ns"]]
     if "bounded" in proof:
         require(key in proof["bounded"]["keys"], "unapproved initial observation")
         deadline = min(deadline, proof["bounded"]["stop_ns"])
-    else:
-        residual(at, deadline, proof["remaining_ns"], proof["reserve_ns"])
+    elif store.branch == "primary":
+        residual(
+            at,
+            min(COURSE_END, scope["clock"]["deadline_ns"]),
+            proof["remaining_ns"],
+            proof["reserve_ns"],
+        )
     deadline = min(deadline, min(windows))
     require(at + proof["reserve_ns"] < deadline, "host closing")
     return {

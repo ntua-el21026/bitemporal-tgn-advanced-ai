@@ -3,7 +3,9 @@
 import fcntl
 import hmac
 import json
+import os
 import secrets
+import stat
 import time
 import zlib
 from contextlib import contextmanager
@@ -14,7 +16,7 @@ from pathlib import Path
 from ..admission import _implementation
 from ..design import read_design, require
 from ..evidence import unique
-from ..journal import Journal, atomic, private_dir
+from ..journal import Journal, atomic, physical, private_dir
 from ..lineage import digest
 from ..readback import canonical
 
@@ -88,16 +90,48 @@ class Store:
         identity = ["N04-v1", self.namespace, self.branch, self.version, key]
         return self.journal.sign(canonical(identity) + b"\n" + data)
 
+    def staging(self, key, nonce=None):
+        # The staging directory is a sibling of the entire signed tree.
+        # Authenticate the whole alias name, not merely a filename pattern.
+        if nonce is None:
+            nonce = secrets.token_hex(16)
+        tag = self.journal.sign(
+            canonical(["installation-v1", self.namespace, self.branch, key, nonce])
+        ).hex()
+        return self.base.parent / (".install-" + self.branch) / (nonce + "." + tag)
+
+    def verify_links(self, key):
+        """The only lawful second link is our own interrupted installation."""
+        path = self.base / key
+        current = path.lstat()
+        require(stat.S_ISREG(current.st_mode), "unexpected transfer type")
+        if current.st_nlink == 1:
+            return
+        stage = self.staging(key)
+        require(
+            current.st_nlink == 2 and stage.parent.resolve() == physical(stage.parent),
+            "unexpected object links",
+        )
+        for candidate in stage.parent.iterdir():
+            entry = candidate.lstat()
+            if stat.S_ISREG(entry.st_mode) and os.path.samestat(entry, current):
+                nonce = candidate.name.partition(".")[0]
+                if len(nonce) == 32 and candidate == self.staging(key, nonce):
+                    return
+        raise ValueError("unrecognized object alias")
+
     def put(self, key, value, *, binary=False):
         data = value if binary else zlib.compress(canonical(value), 1)
         pin = self._sign(key, data)
-        atomic(self.base / key, pin + data, new=True)
+        atomic(self.base / key, pin + data, new=True, staging=self.staging(key))
         return pin.hex()
 
     def get(self, key, *, binary=False, raw=False):
         path = self.base / key
         require(
-            not path.is_symlink() and path.resolve().is_relative_to(self.base),
+            path.is_relative_to(self.base)
+            and not path.is_symlink()
+            and path.resolve() == physical(path),
             "object path",
         )
         data = path.read_bytes()

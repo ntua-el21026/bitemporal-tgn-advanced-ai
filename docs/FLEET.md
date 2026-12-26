@@ -1,6 +1,6 @@
 # Controlled execution of Part A
 
-[Protocol](PROTOCOL.md) · [Execution constraints](EXECUTION.md) · [Reproduction and recovery](REPRODUCTION.md)
+[Protocol](PROTOCOL.md) · [Execution constraints](EXECUTION.md) · [Reproduction and recovery](REPRODUCTION.md) · [Publication and interruption](PUBLICATION.md)
 
 Use `python -m aai.fleet` from the course checkout in Bash on Linux. Its default operation reads the design. The interface coordinates the [diagnostic worker](../src/aai/worker.py) and [matched timing commands](../src/aai/recovery/commands.py). Scheduling, placement, and accounting adapt Michail Athanasios Peppas's Part A v1.3 methods. No other repository supplies runtime code.
 
@@ -42,6 +42,13 @@ python -m aai.fleet reduce "${dev[@]}" --output "$RUN/controller/tables/second"
 
 Inspect `observations.json` in the exercise directory and `tables/n04/coverage.csv` in its controller root. Reopen an existing private edition with `aai.recovery.report.open_report(folder, development=True, store=store)` and the matching development `Store`. Regenerate the reviewed public notebook independently with `python -m aai.report --only 04 --review "$VIEW"`. Canonical notebooks retain no execution outputs.
 
+For a smaller, isolated test of external review, use an empty directory on one eligible local CPU. The simulator creates a temporary signing key for development only. It submits two separate requests, restarts the controller, and checks delivery, acceptance, and the namespace boundary. Inspect `timeline.json`. The signed development statements have no production authority.
+
+```bash
+SIM="$(mktemp -d "$PRIVATE/decisions.XXXXXXXX")"
+python -m aai.fleet.review simulate --private "$SIM"
+```
+
 ## Future controlled operations
 
 All remaining operations require separate authorization. Preserve the suspended parent, operator holds, and upstream seal. Do not infer access, funding, or capacity from an old roster. Confirm current access, read-only media, quotas, free resources, and effective shutdown protections externally before activation. No paid fallback, retired resources, laptop workers, or GPU measurement path is available. Oracle is restricted to controller duties. Only eligible, independently reviewed Google CPU placements can supply production slots. This interface neither provisions machines nor starts a remote service.
@@ -57,7 +64,9 @@ All remaining operations require separate authorization. Preserve the suspended 
 
 The independent reviewer provisions a pinned public key at `$PRIVATE/fleet/reviewer.pem`. Keep the signing key outside the system. For each statement supply the exact JSON file and a detached signature of its bytes with the same basename and suffix `.sig`. The reader uses OpenSSL `pkeyutl -verify -pubin -rawin`. Use a compatible signing scheme. Content identifiers use [canonical JSON](../src/aai/lineage.py). Keep decisions immutable and replace current pointers atomically. Use integers for Unix nanoseconds, elapsed nanoseconds, bytes, and bytes per second.
 
-The signed `activation.json` binds `namespace=production`, `stage=preparation`, the offline `plan` and `code` digests, `approved=true`, `paid=false`, `stops_verified=true`, and the approved interval from `from_ns` to `until_ns`. Obtain activation only after the external prerequisites pass. Start once immediately before the first study-specific preparation. The 120 elapsed hours include all waiting, outages, failures, retries, reductions, protection, and independent recovery. The separate course deadline is the end of January 10, 2027, Europe/Athens. The earlier limit governs.
+The signed `activation.json` binds `namespace=production`, `stage=preparation`, the offline `plan` and `code` digests, `approved=true`, `paid=false`, `stops_verified=true`, the start interval `[from_ns, until_ns)`, the continuing preparation cutoff `prepare_until_ns` at or after `until_ns`, and a positive shutdown margin `close_ns`. Obtain activation only after the external prerequisites pass. Start once immediately before the first study-specific preparation. The 120 elapsed hours include all waiting, outages, failures, retries, reductions, protection, and independent recovery. The separate course deadline is the end of January 10, 2027, Europe/Athens. The earlier limit governs. Activation pins the permit to the original clock. A later preparation cutoff permits continued preparation only within that clock. Budget for later admission, sizing, enrollment, and timing qualification when selecting the cutoff. The controller cannot renew it.
+
+The capacity summary shows the planning margin for the separate 72 hours of Part B, subtracting 192 hours from the time between the actual or proposed Part A start and January 11 at 00:00 in Athens. Starting on January 3 at 00:00 would leave no margin for earlier completion if both parts consumed their full allowances. This calculation grants no authority for Part B.
 
 ```bash
 real=(--production --private "$PRIVATE")
@@ -66,14 +75,14 @@ python -m aai.fleet stage "${real[@]}" --activate --source "$SOURCE" --priority 
 python -m aai.fleet stage "${real[@]}" --activate --source "$SOURCE" --priority 1
 ```
 
-Use a read-only object root with `<first two digest characters>/<digest>` paths. Priority 0 addresses M2/MOOC 27611, followed by remaining diagnostic dependencies at priority 1. Repeat the same priority after interruption. Check the returned failures and private `evidence/retrieval-plan.json`. A signed intent preserves affected dependencies across an interrupted refresh. Copies are length- and SHA-256-checked before installation. Only completed, accepted source records qualify. Preserve all suspension receipts. Never replace an unavailable predictor with another seed. Priority 2 covers additional F04 records only. Schedule it separately under the same clock, without delaying eligible diagnosis, and resolve the intended N02 edition before sealing the assessment.
+Use a read-only object root with `<first two digest characters>/<digest>` paths. The initial order is 11 M2/MOOC 27611 objects at priority 0, then 221 additional diagnostic objects at priority 1. Repeat the same priority after interruption. Check the returned failures and private `evidence/retrieval-plan.json`. A signed intent preserves affected dependencies across an interrupted refresh. Copies are length- and SHA-256-checked before installation. Only completed, accepted source records qualify. Preserve all suspension receipts. Never replace an unavailable predictor with another seed. Priority 2 covers 394 additional F04-only objects. Schedule it separately under the same clock, without delaying eligible diagnosis, and resolve the intended N02 edition before sealing the assessment.
 
 ```bash
 python -m aai.fleet stage "${real[@]}" --activate --source "$SOURCE" --priority 2
 python -m aai.admission --private "$PRIVATE" --role diagnosis --member collegemsg/M1/27611 --qualify
 ```
 
-Repeat admission for each designated member on the corresponding qualified runtime. No recalculation of historical training is part of admission. The controller's offline reader uses the signed, model-free projection. A compatible worker installs the transferred member and can retain one verified immutable predictor across grants.
+Repeat admission for each designated member on the corresponding qualified runtime. No recalculation of historical training is part of admission. The assessment takes the same exclusive lock as both import routes. Finish any pending import or member refresh first. Once assessment begins, the historical fingerprints are fixed. The controller's offline reader uses the signed, model-free projection. A compatible worker installs the transferred member and can retain one verified immutable predictor across grants.
 
 ### Placement and decisions
 
@@ -82,9 +91,11 @@ The signed `lanes.json` contains exactly `namespace`, `code`, and `slots`. Key s
 | Slot fields | Required evidence |
 |---|---|
 | `root`, `provider`, `boot`, `role`, `cpu`, `core`, `threads` | Mounted absolute path, `google`, observed boot digest, `cpu`, allowed CPU index, distinct physical core identity, one math thread |
-| `protected`, `held`, `paid`, `until_ns`, `lease_ns` | Effective external stop, no hold, no charge, absolute host cutoff and positive renewal interval |
+| `protected`, `held`, `paid`, `until_ns`, `lease_ns` | Effective external stop, no hold, no charge, absolute host cutoff and renewal interval of at least one second |
 | `runtime`, `members`, `stratum`, `releases` | Digest of the admission's runtime object, map from member to that same digest, qualified stratum or null, map from recovery member to immutable release identity |
-| `memory`, `scratch`, `bandwidth`, `profiles` | Simultaneous partition limits and map keyed by exact task profile. Each workload needs its own resource requirements in the same units. Optional positive `chunk` limits untimed progress to complete decisions per grant. |
+| `memory`, `scratch`, `bandwidth` | Simultaneous partition limits in bytes, bytes, and bytes per second. An optional positive `chunk` limits sequential diagnostic progress to complete decisions per grant. |
+| `envelopes` | Map by exact task profile with `trial` digest, required `memory`, `scratch`, `bandwidth`, and `worker` and `controller` maps. Each map gives positive `retained` and `temporary` byte bounds per grant. Worker bounds must fit the scratch partition. |
+| `profiles` | Map of measured durations by task profile. Leave it empty before the first observations. |
 | `trial` | Shared per boot. Record `namespace`, `boot`, `start_ns`, `end_ns`, `width`, `combined_peak_bytes`, measured budgets for `memory`, `scratch`, and `bandwidth`, and `limits` for the same three resources. Include resident states, detached twins, expanded readback, transfer, and temporary files. |
 
 Collect combined resource and durable-close observations within the active preparation authorization before the first scientific grant. Use a bounded qualification on the actual placement. Provision no capacity from generated observations. Obtain the boot digest from `aai.recovery.host._boot()` and the runtime digest from `aai.lineage.digest(decision["runtime"])`. Keep the admission, worker, and recovered runtime identical.
@@ -101,21 +112,89 @@ python -m aai.fleet cut "${real[@]}"
 python -m aai.fleet capacity --private "$PRIVATE" --input "$MEASUREMENTS"
 ```
 
-A cut lists accepted work, active reservations, remaining children, assessment, failed obligations, replacement seals, qualified strata, and digests of observations and capacity. Supply the returned `cut`, `cut_id`, and `code` to the independent reviewer. A signed dispatch statement lives at `fleet/decisions/<digest>.json` with its corresponding signature. It contains the following fields.
+### Independent decisions
 
-* `namespace=production`, `approved=true`, `units=ns`, `code`, `plan`, `cut`, `cut_id`, `slots` from the configuration, `scope`, `issued_ns`, `expires_ns`, `reserve_ns`, and `overheads`. Diagnosis scope contains the original `clock` object, `namespace=production`, `stage=diagnosis`, `stratum=diagnosis`, and `version` equal to the fleet code digest. For recovery use the exact scope returned by the [recovery interface](REPRODUCTION.md#controlled-recovery-after-authorization).
-* For a bounded first observation include `bounded` with an explicit array of registered `keys` and an absolute `stop_ns` within the approval window. Allow at most one assignment per slot and per distinct profile, with all prerequisites complete. Include measured concurrent capacity and a measured close interval. Leave `fit` and `remaining_ns` unset. A finite authorization applies only to its specified work. It makes no claim about full feasibility. Retain reusable results once in their registered positions.
-* For a full decision include `remaining_ns` from the three scenarios calculated by [the budget reader](../src/aai/fleet/budget.py). Each workload profile includes its name in `profile`, `namespace`, `boot`, `runtime`, `start_ns`, `end_ns`, `elapsed_ns`, `groups`, `bytes`, `peak_bytes`, and `slower_ppm` above 1,000,000. Use the actual count of registered task positions, the applicable `audits`, and `a_applications` including the private replay for every A profile and matched block. The `ns` map partitions the interval into startup, transfer, live, cold, audit, journal, and verification. Attribute each nanosecond once. Document measurement boundaries, route equivalence, and uncertainty in the controlled record. Keep phase attribution separate from the scientific service clock.
-* The `overheads` map covers preparation, qualification, assessment, sizing, reference, protection, independent, reduction, and close. Each entry supplies `namespace`, `phase`, measured `start_ns`, `end_ns`, `observed_ns`, remaining count `pending`, and `slower_ppm`. A zero pending count requires `completed` with phase and completion time `at`. Keep at least one close interval pending. Set `reserve_ns` to the measured close interval. The capacity command accepts an unsigned calculation for inspection only.
+The [review interface](../src/aai/fleet/review.py) exchanges files. The independent reviewer alone controls the signing key. Keep it off both controller and workers. A release qualifies scientific inputs. A wave assigns specific work. A restored exercise uses separate authority. All three are signed over the exact bytes stored in `fleet/decisions/<digest>.json` with a sibling `.sig`. Retain the public key and every referenced decision, even after expiry.
 
-The signed `fleet/current.json` contains a positive, strictly increasing `sequence`, current `cut_id`, and `decisions` mapping diagnosis or each stratum identity to its decision digest. Reprice at completion, interruption, or a change in rates, capacity, or eligibility. Withdraw invalid capacity immediately. The controller checks the current cut before placement and the signed pointer again at issue. A changed cut requires a new decision. An existing matched block keeps its historical grant through all four arms. Retain older signatures and releases for later readback.
+Run the dispatcher under an explicit supervision limit. Read `fleet/pending.json` on the controller. An example pointer has the form `{"sequence":7,"request":"<digest>"}`. Supply the immutable `fleet/requests/<digest>.json` and corresponding evidence to the reviewer through the approved private channel. The request contains the clock, phase, complete cut, plan, code, qualified slots, proposed lane-to-key map, and any recovery scopes. The cut includes remaining positions, active reservations, costs, assessment, authenticated completion identities, eligible minimal positions, disturbances, and outstanding failures. The sequence and request digest prevent an older response from advancing a new cut. The database is authoritative if publication of the pointer is interrupted.
 
-Only isolated variable work scales with the remaining child count. In-flight reservations retain their full charge until a verified commit. Five repeats, the A profile, and their audits alone require at least 42,855,900 event applications. The break-even rate of about 99.2 per second assumes zero time for all other work. The forecast schedules dependencies, assessment, reference creation, and exclusive boots. It reprices under slower service and the most consequential single boot loss. Missing compatibility, missing phase coverage, or an infeasible scenario withholds full dispatch. A planning estimate conveys no empirical result.
+On the reviewer's separate system set `REQUEST` to that file and prepare `TERMS`. Select a nonempty subset of proposed pairs. The following schematic example shows one finite observation. Replace the bracketed strings with actual identities and integer fields from the controlled review. The relative sizes are illustrative. No field supplies a default budget.
+
+```json
+{
+  "purpose": "wave", "approved": true, "units": "ns",
+  "issued_ns": "<I>", "expires_ns": "<I + 90000000000>",
+  "reserve_ns": 1000000000,
+  "overheads": {
+    "close": {
+      "namespace": "production", "phase": "close", "pending": 1,
+      "start_ns": "<C>", "end_ns": "<C + 1000000000>",
+      "observed_ns": 1000000000, "slower_ppm": 1200000
+    }
+  },
+  "bounded": {"keys": ["<key>"], "stop_ns": "<I + 60000000000>"},
+  "wave": {
+    "lane_a": {"key": "<key>", "work_ns": 60000000000,
+               "stop": "<I + 60000000000>", "collection_ns": 10000000000}
+  },
+  "storage": {
+    "controller": {"initial": "<bytes>", "protected": "<bytes>", "limit": "<bytes>"},
+    "<boot>": {"initial": "<bytes>", "protected": "<bytes>", "limit": "<bytes>"}
+  }
+}
+```
+
+```bash
+# Reviewer only, with the identical reviewed checkout
+python -m aai.fleet.review prepare --request "$REQUEST" --terms "$TERMS" --response "$RESPONSE"
+# Inspect the unsigned response, measurements and scope before signing
+openssl pkeyutl -sign -rawin -inkey "$EXTERNAL_KEY" -in "$RESPONSE" -out "$SIG"
+# Controller only, after receiving the two public response files privately
+python -m aai.fleet.review deliver --private "$PRIVATE" --response "$RESPONSE" --signature "$SIG"
+```
+
+Delivery authenticates the bytes before installing the decision and publishing `fleet/responses/<request>.json` with `{"identity":"<decision digest>"}`. Repeating the same delivery is safe. The controller checks the signed statement against the original request, recomputes the permitted wave, and checks current authority again after each transfer. Only the wave's own reservations may be added to the priced cut. An active block keeps its original grant. A free compatible lane may receive a new independently approved wave alongside an active block on another boot. A reviewer's delay is charged on the original clock. A stable request stays open through its stated window even with zero active workers.
+
+A bounded wave permits one key per slot and per distinct profile. Include measured resources, durable close, and a justified finite reservation covering delivery, startup, work, verification, and shutdown. Require `stop = issued_ns + work_ns`, with every stop at or before `bounded.stop_ns` and that limit at or before expiry. Stagger the separate collection windows so they do not overlap one another or existing collections. Allow a further close reserve before the host and study limits. A finite grant supplies no forecast. It cannot change a scientific position or authorize another trial of an accepted outcome.
+
+The design has 1,342 N03 units and 5,522 physical assignments. The latter include 31,680 isolated children in 4,290 batches with a common predecessor. N04 adds 88 assignments covering 208 process positions and 192 initial private audits inside their assignments. With one grant per assignment, one grant per review, and no interruption, expect 5,610 **wave responses** in addition to activation, configuration, releases, and detached decisions. Concurrent waves can reduce this count. Chunks, expired responses, interruptions, and lawful replacements can increase it. Independent review capacity and response times remain external inputs.
+
+### Resource and duration evidence
+
+1. **Qualify capacity.** Measure concurrent resource envelopes and durable shutdown on the approved placement within preparation authority. Include disjoint CPU and memory partitions. Start with empty duration maps. Use only a bounded grant for an unmeasured route. Retain each first lawful observation at its registered position.
+2. **Estimate one phase.** Remove `bounded` and specify `horizon=diagnosis` or, after complete assessment, `horizon=recovery` in the terms. The former prices remaining diagnosis through its handoff. The latter covers the remaining recovery assignments. Both reserve close. Supply measured durations and applicable overheads. The reviewer command derives `remaining_ns` for expected, slower-host, and worst single-boot-loss schedules. Phase coverage cannot establish completion of Part A.
+3. **Assess all remaining work.** Use `horizon=complete` only after the N03 assessment and with every remaining obligation priced. Use `python -m aai.fleet capacity --private "$PRIVATE" --input "$MEASUREMENTS"` for unsigned inspection. Supply the full response shape, including the cut and scope. For a planning snapshot without new grants, omit `wave` and `bounded`. Such a snapshot cannot be issued. The dispatch reader always requires an exact wave. Missing evidence withholds a decision.
+4. **Update the evidence.** Incorporate lawful observations in a newly signed configuration. Preserve the trial and physical partition of an active owner. A changed cut, cost, qualification, or configuration requires a fresh review. Recheck deadlines against time already consumed. A reference has one initial writer. A profile requires an eligible minimal observation of the same policy and stratum.
+
+A duration observation in `profiles` records `namespace`, `boot`, `runtime`, `trial` (the trial digest), `profile`, `start_ns`, `end_ns`, `elapsed_ns`, `groups`, `bytes`, `peak_bytes`, and a conservative `slower_ppm` above 1,000,000. Partition elapsed time once in `ns` among `startup`, `transfer`, `live`, `cold`, `audit`, `journal`, and `verification`. Record `audits` and actual `a_applications` including replay verification where applicable. Keep this accounting separate from the scientific service clocks. For unlike segments of a route use `{"segments":{"<digest of ordered group list>":<observation>}}`. Include exact `positions` for isolated children and partial paths. Keep predecessor depths distinct. Never prorate a short batch, transfer, or clean block to a different workload.
+
+Each overhead uses the close example's fields. `pending` is a remaining count. Zero requires `completed` with the phase and its completion time `at`. The measured `approval` entry has one pending response per future grant. Use actual receipt delays, including review and coordination. The close measurement sets `reserve_ns` and must cover the activation reserve. Both require observations. Other pending entries may instead supply an approved, enforceable upper bound with a `bound` evidence digest and positive `limit_ns` equal to the charged `observed_ns`. A bound is a spending limit, never evidence of completion or an observed rate. Keep a phase blocked without an enforceable limit or relevant measurement.
+
+| Overhead | First source of evidence |
+|---|---|
+| Preparation and qualification | Elapsed staging, member admission, host trials, and preflight within preparation authority |
+| Assessment | Actual reduction of the complete N03 register before recovery release |
+| Sizing and reference | Registered sizing passes and the first authorized reference writer, charging shared work only once |
+| Protection | Verified copy and readback costs or an independently enforced finite custody window |
+| Independent | Separate media, restoration, qualification, M1 diagnostic execution, R08/1 and comparison under detached limits |
+| Reduction | Final controlled reduction with a finite supervision cutoff, including verification and durable export |
+
+The [scheduler](../src/aai/fleet/budget.py) serializes controller operations, allows overlap with worker computation, and bills every additional segment. It reports limiting work, pending routes, controller demand, and known work lost on a boot. Removing a boot removes all its partitions. An interrupted diagnostic segment may continue only after fencing and authentication. Loss of a reserved timing boot leaves disposition unknown. This also applies to a proposed timing reservation in a priced wave. If that loss prevents a complete forecast, only a separately authorized finite observation can proceed within its own scope. Neither an unmeasured scenario nor a failed placement search proves infeasibility. A known missing required outcome prevents complete coverage. A qualifying disturbance may permit a separately authorized whole-block replacement under the identical release. Loss of contact, intrinsic failure, or missing closure alone cannot do so.
+
+The lower bound of 42,855,900 Policy A event applications includes profiles and audits. Even the implied 99.2 applications per second uses the entire 120 hours for that work alone. Neither this bound nor a generated schedule establishes a production duration.
+
+### Physical storage
+
+Use `python -m aai.fleet storage --private "$ROOT"` locally on each quiescent root. For several roots sharing a volume use `aai.fleet.storage.inventory` with a label-to-path mapping in one call. The count uses allocated 512-byte blocks, including directories, and counts each device and inode once. Keep disjoint roots for separate boots. Record initial, overlapping, and retained snapshots. Reserve retained space for every file that can persist after successful publication. An interrupted or excluded grant also retains its full temporary charge. Include partial transfers and installation debris, journals, historical score operands, access and message records, decisions, checkpoints, and protected copies. Never probe a timing host inside its reservation.
+
+Use a fixed initial allocation per volume and separately reserve growth outside assignments in `protected`. Include review history, releases, metadata and protection. Add completed retention and simultaneous worker and controller temporary and retained bounds for all open and proposed grants. Compare the resulting peak with each physical limit before issue. Include space for allocation rounding, filesystem metadata, and external snapshots in the margin. Keep charges until references and retention obligations close. No automatic reclamation occurs. Only an independently verified disposable copy with no outstanding use may be removed.
 
 ### Dispatch, inspection, and closure
 
+Choose `UNTIL_NS` strictly before the study deadline less the shutdown reserve. The dispatcher ends its wait early by the smaller of one reserve and a quarter of its remaining session. Allow enough time for every collection to finish before that boundary. The outer Linux supervisor enforces the explicit stop and allows time for durable shutdown. Set earlier `--until-ns` limits for staging, enrollment, import, assessment, recovery, retirement, and reduction when those operations have narrower budgets. The preparation limit continues to apply. Keep the original deadline if supervision restarts.
+
 ```bash
-python -m aai.fleet dispatch "${real[@]}"
+python -m aai.fleet dispatch "${real[@]}" --until-ns "$UNTIL_NS"
 # Separate controller session
 python -m aai.fleet status "${real[@]}"
 python -m aai.fleet pause "${real[@]}"
@@ -126,6 +205,8 @@ python -m aai.fleet status "${real[@]}"
 
 The controller matches ready work to certified partitions. It favors scarce routes, waiting work, long paths, and resident members. A single writer prepares the first reference per schedule. Complete parent, successor, and terminal evidence precedes isolated children. State-bearing units continue only from authenticated group boundaries. An expired generation cannot supersede a later result. The application stores attempts, transfer and readback costs, wait reasons, and exclusions in `fleet/control.sqlite`. Summed attempt durations can overlap. Use the original elapsed clock for budget accounting.
 
+When `status` shows a pending review, check its sequence, remaining window, and elapsed wait. The dispatcher watches local responses and notices, with backoff capped at five seconds. Missing or expired authority prevents new grants. Invalid evidence requires correction. Inspect `wait`, `handoffs`, `withheld`, and `latest`. At the explicit wait deadline, resume supervision within the original limits or preserve unresolved work. See the [failure states and recovery procedure](PUBLICATION.md) before intervening.
+
 Pause fences grants while allowing heartbeats and publication. Keep the dispatcher running through drain. After an interruption repeat recovery while live owners remain. Check the original database and receipts before resuming. A failed gate preserves the affected scope in status, events, or the private withholding ledger. Resolve the cause and obtain current authority. Never retry an intrinsic failure as an infrastructure interruption. The [recovery protocol](RECOVERY.md) allows up to two whole-block replacements for a qualifying disturbance under identical conditions. An unclosed block remains excluded.
 
 A worker's internal closure commits local scientific evidence. The external receipt must reach its final name within the reservation. Recovery uses the signed worker time and the later of the file modification and identity change times on the published inode. A timely receipt survives a lost notice. An absent, late, or fenced receipt cannot authorize a timing. This check depends on coherent POSIX publication metadata and synchronized clocks across the participating machines. A placement must demonstrate those properties before measurements.
@@ -135,7 +216,7 @@ The controller can verify a proposal while publication is pending. A signed disp
 ```bash
 # Once paused, if further work is authorized
 python -m aai.fleet resume "${real[@]}"
-python -m aai.fleet dispatch "${real[@]}"
+python -m aai.fleet dispatch "${real[@]}" --until-ns "$UNTIL_NS"
 # After all diagnostic obligations pass, with the dispatcher stopped
 python -m aai.fleet assess "${real[@]}"
 ```

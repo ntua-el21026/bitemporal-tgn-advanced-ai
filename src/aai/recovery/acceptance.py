@@ -213,7 +213,14 @@ def resolve(store, path, number, key, rows, proposal):
                 r["publication"] = "provisional"
             return True
         return _final(store, path, number, key, stamp, rows)
-    except (ValueError, TypeError, KeyError, OSError, IndexError, sqlite3.Error):
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        FileNotFoundError,
+        IndexError,
+        sqlite3.Error,
+    ):
         for r in rows:
             r.update(
                 publication="excluded_or_pending",

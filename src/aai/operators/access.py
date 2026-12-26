@@ -44,15 +44,19 @@ def neighborhood(op, owner):
     return [(op.ordinals[i - 1], u) for i, u in op._incidences[owner]]
 
 
-def components(op, owners=None):
+def components(op, owners=None, *, incidence=None):
     """Align the logical neighborhood, never compare a raw local slot across executions."""
     owners = set(range(op.nodes)) if owners is None else set(owners)
     global_row = {"cursor": len(op.events)}
-    rows = {str(n): {"incidence": []} for n in sorted(owners)}
-    for e in op.events.values():
-        for owner in (e.src, e.dst):
-            if owner in owners:
-                rows[str(owner)]["incidence"].append(e.eid)
+    if incidence is None:
+        # Direct definition for standalone observations and independent checks.
+        incidence = {n: [] for n in owners}
+        for e in op.events.values():
+            for owner in (e.src, e.dst):
+                if owner in owners:
+                    incidence[owner].append(e.eid)
+    require(incidence.keys() == owners, "incomplete incidence observation")
+    rows = {str(n): {"incidence": incidence[n]} for n in sorted(owners)}
     rows["-1"] = global_row
     if isinstance(op, JodieOperator):
         global_row.update(

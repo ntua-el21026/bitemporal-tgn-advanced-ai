@@ -266,6 +266,8 @@ def trace_scope(store):
         "version": store.version,
         "isolation": isolation,
         "restored": digest(restored),
+        "assessment": digest(store.get("assessment")),
+        "publication": inventory["publication"],
         "case": key,
         "host": host._boot(),
         "runtime": source["decision"]["runtime"],
@@ -278,10 +280,32 @@ def trace_scope(store):
 def trace(root, *, decision):
     """Run M1 only. The new authenticated trace stays on the independent branch."""
     store = Store(root, "production", exercise=True)
+    from ..fleet.deadline import guarded
+
+    # Establish the outer deadline before opening restored inputs.
+    pins(decision)
+    scope = budget.approved(root / "fleet", "decisions/" + decision)["scope"]
+    proof = budget.verify(root, scope, decision, time_ns(), live=True)
+    fields(proof, purpose="independent")
+    clock = store.clock()
+    fields(scope, branch="independent", clock=clock, unit=workload.exercise()[0])
+    close = min(
+        proof["stop_ns"], store.get("isolation")["expires_ns"], budget.COURSE_END
+    )
+    stop = close - proof["reserve_ns"]
+    return guarded(lambda: _trace(store, decision, stop), stop, close)
+
+
+def _trace(store, decision, stop):
+    root = store.root
     with host.shared(root), store.writer("trace"), store.cost("restored trace"):
         scope = trace_scope(store)
         issued = time_ns()
         proof = budget.verify(root, scope, decision, issued, live=True)
+        require(
+            proof["cut"]["assessment"] == digest(store.get("assessment")),
+            "different detached assessment",
+        )
         require(
             proof["overheads"]["independent"]["pending"] > 0,
             "physical recovery unbudgeted",
@@ -294,6 +318,7 @@ def trace(root, *, decision):
         worker = Worker(read_design(), case, _journal(store, isolation))
         target = worker.units[scope["unit"]]
         for key in (*target.parents, target.key):
+            require(time_ns() < stop, "late independent operation")
             worker.execute(worker.units[key])
         diagnosis = _diagnosis(worker)
         expected = store.get("restored")["inventory"]
@@ -309,6 +334,7 @@ def trace(root, *, decision):
                 "issued": issued,
                 "diagnosis": diagnosis,
                 "completed_ns": time_ns(),
+                "cutoff_ns": stop,
             },
         )
 
@@ -318,7 +344,17 @@ def _restored_trace(store):
     row = store.get("trace")
     scope = trace_scope(store)
     fields(row, scope=scope)
-    budget.verify(store.root, scope, row["decision"], row["issued"], live=False)
+    proof = budget.verify(store.root, scope, row["decision"], row["issued"], live=False)
+    require(
+        row["issued"]
+        <= row["completed_ns"]
+        < row["cutoff_ns"]
+        == min(
+            proof["stop_ns"], store.get("isolation")["expires_ns"], budget.COURSE_END
+        )
+        - proof["reserve_ns"],
+        "late restored trace",
+    )
     case = open_case(store.root, _DIAGNOSTIC)
     reader = Worker(
         read_design(), case, _journal(store, scope["isolation"]), readonly=True

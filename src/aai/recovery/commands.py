@@ -404,6 +404,11 @@ def _answers(store, w, slot, budget, prefix, ticket, row, source):
         row["profile"] = measured["profile"]
 
 
+READ_ERROR = tuple(error for error in INVALID if error is not OSError) + (
+    FileNotFoundError,
+)
+
+
 def _progress(store, w, slot, budget, prefix, ticket, row, source):
     """Recover authenticated progress separately from the launch verdict."""
     from .chunks import interrupted_rows
@@ -422,7 +427,7 @@ def _progress(store, w, slot, budget, prefix, ticket, row, source):
             )
             row.update(served_exact=True, verified_exact=True)
             return
-        except INVALID:
+        except READ_ERROR:
             pass
     if row["audit"] or slot.role == "native":
         return
@@ -452,7 +457,7 @@ def _progress(store, w, slot, budget, prefix, ticket, row, source):
                 row[field] = max(row[field] or 0, n)
             if closed and n == row["offered"] and name == "answers":
                 row["served_exact"] = True
-        except INVALID:
+        except READ_ERROR:
             # Only the already authenticated prefix establishes progress.
             continue
 
@@ -486,7 +491,7 @@ def _records(store, key, slots, cache, proposal):
             source = store.get("references/" + w.schedule)
         else:
             source = None
-    except INVALID as exc:
+    except READ_ERROR as exc:
         scope_error = "input_or_release_" + type(exc).__name__
 
     prior = None
@@ -542,7 +547,7 @@ def _records(store, key, slots, cache, proposal):
                     if disturbed and slots[0].block:
                         prior = seal
                     block_error = "external_" + "_".join(decision["reasons"])
-            except INVALID as exc:
+            except READ_ERROR as exc:
                 block_error = "unclosed_or_invalid_block_" + type(exc).__name__
         rows = []
         last = 0
@@ -690,7 +695,7 @@ def _records(store, key, slots, cache, proposal):
                         and row["service_ns"] <= launch["elapsed_ns"],
                         "resource support",
                     )
-            except INVALID as exc:
+            except READ_ERROR as exc:
                 _failure(
                     row,
                     (

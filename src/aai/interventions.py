@@ -425,6 +425,12 @@ def _verify_path(path, tail, layout, events):
             "changed intervention random stream or update",
         )
         _verify_update(step, e, events)
+        # In these bipartite streams the opposite store must be empty.
+        require(
+            e.src != e.dst
+            and all(r["origin"] == "incoming" for r in step["message_inputs"]),
+            "unexpected retained role in a bipartite intervention",
+        )
         for owner, value in step["before"].items():
             if owner in previous:
                 require(previous[owner] == value, "broken update continuation")
@@ -512,6 +518,8 @@ def _access_summary(data, base, branch):
     ):
         witness = data[key]
         row[prefix + "_read"] = witness["fields"] if witness else []
+        for field in ("position", "read_owners", "affected_owners"):
+            row[prefix + "_" + field] = witness[field] if witness else None
         row[prefix + ("_read_after" if prefix == "first" else "_after")] = (
             witness["after"] if witness else None
         )

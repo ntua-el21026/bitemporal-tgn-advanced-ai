@@ -60,6 +60,12 @@ Every clean timing and detailed profile requires a private verification traversa
 
 A same-path optimization requires exact discrete and numerical agreement, including continuation. Apply the registered numerical band only to comparisons for which it is defined. Never infer equivalence from similar timings, identical MRR, or matching final rank alone.
 
+### Live state and bounded reuse
+
+Before repair, verify the prepared state against the ingress observation. After repair, bind the complete owner and ordered effective suffix. The same owner serves the whole group. Its live state and policy snapshot must still match after the last answer. Between these observations only read-only projections, timing, and guarded scores intervene. Each query retains independent pre- and post-score checks of live words, storage ranges, write versions, and random generators. A detached audit also checks the untouched owner against the scorer.
+
+Each service process may encode a literal prefix of its own warm rows after the clock starts. At most 350,000 rows and 64 MiB of encoded words qualify for reuse. Comparison keys and private containers use additional memory. Every witness rereads the physical order, endpoints, clocks, and typed feature words, including signed zeros. It hashes the corresponding literal bytes again. A mismatch requires direct encoding. The remaining rows always use direct encoding. Each witness reconstructs the loader or role history independently and checks live storage. The separate chronological reference uses the direct history encoder throughout. No process receives another policy's answers.
+
 ## 5. Matched timing design
 
 A block contains the four policies for one schedule and repetition. Reserve the same isolated host and device for every arm of the block. Freeze CPU affinity, thread count, runtime, memory ceilings, storage medium, cache policy, and synchronization. Use a fresh process, private state, and an independent verifier for every slot. Do not run competing transfers, compilation, profiling, or other work on that host.

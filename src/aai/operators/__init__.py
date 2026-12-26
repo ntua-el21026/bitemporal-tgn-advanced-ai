@@ -225,6 +225,12 @@ class Frozen:
         require(pin == self.identity() == child.identity(), "detached owner changed")
         return child
 
+    def _traced_components(self, owners):
+        """Collect physical incidences during the independent live index scan."""
+        incidence = {n: [] for n in owners}
+        self._checked(witness(self.op, incidence=incidence))
+        return access.components(self.op, owners, incidence=incidence)
+
     @torch.no_grad()
     def step(self, event, trace=False):
         _cpu()
@@ -237,9 +243,8 @@ class Frozen:
         )
         read = access.dependencies(self.op, event=e)
         if trace:
-            self.identity()
             owners = set(read["reads"]) | set(read["writes"])
-            read.update(before=access.components(self.op, owners), rng_before=self._rng)
+            read.update(before=self._traced_components(owners), rng_before=self._rng)
         if isinstance(self.op, JodieOperator):
             self.op.observe(e, smoothness=False)
         elif trace and isinstance(self.op, TemporalGraphOperator):
@@ -249,8 +254,7 @@ class Frozen:
         else:
             self.op.observe(e)
         if trace:
-            self.identity()
-            after = access.components(self.op, owners)
+            after = self._traced_components(owners)
             evicted = {}
             for owner, row in after.items():
                 old = Counter(read["before"][owner].get("neighbors", ()))

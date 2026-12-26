@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import asdict
 from hashlib import sha256
+from itertools import islice
 from time import perf_counter_ns
 
 from ..design import require
@@ -44,8 +45,12 @@ def _ledger(op, w, positions):
     require(
         len(op.events) == len(w.case.op.events) + len(positions), "frozen history size"
     )
-    ids = list(op.events)[len(w.case.op.events) :]
-    actual = [effective(op.events[i]) for i in ids]
+    # The live witness checks every warm row. Only the ordered suffix is
+    # needed here, and a dict values view can be read from its trailing end.
+    actual = [
+        effective(e) for e in islice(reversed(op.events.values()), len(positions))
+    ]
+    actual.reverse()
     require(digest(actual) == prefix(w.events, positions), "ordered effective inputs")
 
 
@@ -67,9 +72,7 @@ def _outcome(q, scores):
     }
 
 
-def _answers(op, queries, detached=False):
-    pin = op.identity()
-    scorer = op.fork() if detached else op
+def _score_rows(scorer, queries):
     rows = []
     for q in queries:
         scores, access = scorer.score(q.input)
@@ -82,7 +85,17 @@ def _answers(op, queries, detached=False):
                 "outcome": _outcome(q, scores),
             }
         )
-    require(pin == scorer.identity() == op.identity(), "detached score mutation")
+    return rows
+
+
+def _answers(op, queries, detached=False):
+    """Cold or detached check, independent of the outer service bracket."""
+    pin = op.identity()
+    scorer = op.fork() if detached else op
+    rows = _score_rows(scorer, queries)
+    require(pin == scorer.identity(), "score mutation")
+    if detached:
+        require(pin == op.identity(), "detached score mutation")
     return rows
 
 
@@ -346,7 +359,14 @@ class Execution:
         state = _stamp(fx.op, self.w, p.committed)
         before = p.snapshot()
         with _clock(fx.profile, "score"):
-            answers = _answers(fx.op, group.queries, self.mode == "audit")
+            # For a single owner, _stamp and the check immediately below
+            # already enclose only read-only projections and scoring. Each
+            # score also has its own before/after storage and RNG guards.
+            answers = (
+                _answers(fx.op, group.queries, detached=True)
+                if self.mode == "audit"
+                else _score_rows(fx.op, group.queries)
+            )
         require(
             before == p.snapshot() and state["live"] == fx.op.identity(),
             "changed scored state",
@@ -421,11 +441,16 @@ def run(
     _initial(w)
     require(not (audit and profile), "audit/profile conflation")
     config = rules(w, policy, pool_bytes)
+    from ..operators.live import session
+
     if started:
         started()
-    return Execution(w, config, audit=audit, profile=profile).complete(
-        finished, progress
-    )
+    # Charge all preparation of literal words and private forks to service.
+    # The independent cold reference never enters this context.
+    with session(w.case.op.op, None, warm=True, fork=True, recovery=True):
+        return Execution(w, config, audit=audit, profile=profile).complete(
+            finished, progress
+        )
 
 
 def _sizing(w, stride, budget):
