@@ -8,7 +8,7 @@ from ..lineage import digest, fields, pins
 from ..plan import plan
 from ..sealed import open_case
 from ..worker import Worker
-from . import host, inputs, service
+from . import host, inputs
 
 
 def _controls(store, model):
@@ -177,14 +177,7 @@ def review_inputs(store, model, *, stratum=None):
         isolation = authorize(store)
         trace = _restored_trace(store)
     case = inputs.projection(store, model)
-    manifest = inputs.ready(store, case)
-    calendars = inputs.schedules(case)
-    sizing = store.get(f"inputs/{model}/sizing")
-    require(
-        service.verify_size(calendars, sizing) == manifest["pool_bytes"]
-        and {w.schedule: w.key for w in calendars} == manifest["keys"],
-        "sizing or schedule coverage",
-    )
+    manifest = inputs.validate_prepared(store, case)
     evidence = None
     if store.namespace == "production":
         assessment = store.get("assessment")

@@ -10,13 +10,14 @@ from pathlib import Path
 
 from .. import admission, campaign, sealed
 from ..design import require
-from ..evidence import current_summary, read
+from ..evidence import read, source
 from ..journal import Journal, encode, private_dir
 from ..lineage import digest, fields, pins
 from ..readback import authenticated
 from ..recovery import host, inputs
 from ..recovery.store import Store
 from ..retrieval import member
+from ..sources import FREEZE
 from . import budget, capsule, deadline, transport
 
 
@@ -198,11 +199,20 @@ def _warm(src, dst, model, initial):
     dst.verify_links(warm)
 
 
-def _accept(src, dst, ident, role, scope, ticket):
+def _datasets(root):
+    """Read the frozen bindings once per return under the input edition lock."""
+    inventory = read(root / "evidence/inventory.json")
+    fields(inventory, freeze=FREEZE)
+    return read(Path(inventory["freeze_directory"]) / "freeze.json", FREEZE)["datasets"]
+
+
+def _accept(src, dst, ident, role, scope, ticket, dataset):
     """Publish the decision last so an interrupted copy is never schedulable."""
     a, b = src.journal, dst.journal
     path = admission.decision_path(src.root, ident, role)
     decision = read(path)
+    stream, local = source(None, dst.root / "sources", ident[0], dataset)
+    require(local, "prepared database unavailable on controller")
     fields(
         decision,
         schema="aai-admission-v1",
@@ -211,7 +221,9 @@ def _accept(src, dst, ident, role, scope, ticket):
         role=role,
         clock=scope["clock"],
         code=admission._implementation(),
-        source_summary=digest(current_summary(dst.root / "sources", ident[0])),
+        freeze=FREEZE,
+        database=dataset["processed_sha256"],
+        source_summary=digest(stream.source),
     )
     require(digest(decision["runtime"]) in scope["runtimes"], "preparation runtime")
     key = digest(decision)
@@ -230,7 +242,7 @@ def _accept(src, dst, ident, role, scope, ticket):
             "recovery assessment",
         )
         case = inputs.projection(src, model)
-        inputs.ready(src, case)
+        inputs.validate_prepared(src, case)
         _warm(src, dst, model, case.initial)
         for name in ("projection", "sizing", "ready"):
             transport.tree(src, dst, f"inputs/{model}/{name}")
@@ -304,9 +316,10 @@ def exchange(root, scope, role, members):
                 and campaign.require_clock(remote) == scope["clock"],
                 "changed preparation binding",
             )
+            datasets = _datasets(root)
             return {
                 "/".join(map(str, ident)): _accept(
-                    peer, primary, ident, role, scope, ticket
+                    peer, primary, ident, role, scope, ticket, datasets[ident[0]]
                 )
                 for ident in members
             }

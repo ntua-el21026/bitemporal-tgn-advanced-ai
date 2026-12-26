@@ -205,7 +205,7 @@ def _prepare(store, model):
         return manifest
 
 
-def ready(store, case):
+def _ready_records(store, case):
     model = case.model
     sizing = store.get(f"inputs/{model}/sizing")
     manifest = store.get(f"inputs/{model}/ready")
@@ -217,4 +217,22 @@ def ready(store, case):
         pool_bytes=2 * sizing["d_bytes"],
     )
     require(sizing["pool_bytes"] == manifest["pool_bytes"] > 0, "invalid sizing")
+    return manifest, sizing
+
+
+def ready(store, case):
+    return _ready_records(store, case)[0]
+
+
+def validate_prepared(store, case):
+    """Check all schedule and sizing operands before import and again at release."""
+    from . import service
+
+    manifest, sizing = _ready_records(store, case)
+    calendars = schedules(case)
+    require(
+        service.verify_size(calendars, sizing) == manifest["pool_bytes"]
+        and {w.schedule: w.key for w in calendars} == manifest["keys"],
+        "sizing or schedule coverage",
+    )
     return manifest

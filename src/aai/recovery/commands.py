@@ -359,6 +359,18 @@ def _semantic(result):
     )
 
 
+def _obligation(store, prefix, slot, ticket):
+    """The child issues a distinct audit identity only after installing its answers."""
+    identity = store.get(prefix + "/obligation")
+    fields(identity, key=slot.audit, ticket=digest(ticket))
+    attempt = identity["attempt"]
+    require(
+        isinstance(attempt, str) and attempt.strip() and attempt != ticket["attempt"],
+        "invalid audit attempt",
+    )
+    return identity
+
+
 def _answers(store, w, slot, budget, prefix, ticket, row, source):
     evidence = store.get(prefix + "/answers")
     fields(evidence, ticket=digest(ticket))
@@ -380,9 +392,8 @@ def _answers(store, w, slot, budget, prefix, ticket, row, source):
         "measurement scope",
     )
     row["service_ns"] = timing["service_ns"]
-    row["audit_attempted"] = store.has(prefix + "/obligation")
-    identity = store.get(prefix + "/obligation")
-    fields(identity, key=slot.audit, ticket=digest(ticket))
+    identity = _obligation(store, prefix, slot, ticket)
+    row["audit_attempted"] = True
     audit = store.get(prefix + "/audit")
     fields(audit, identity=identity)
     exposure = {}
@@ -437,7 +448,7 @@ def _progress(store, w, slot, budget, prefix, ticket, row, source):
                     if k in ("audit_id", "served", "verified", "audit", "audit_served")
                 }
             )
-            row.update(served_exact=True, verified_exact=True)
+            row.update(started=True, served_exact=True, verified_exact=True)
             return
         except READ_ERROR:
             pass
@@ -463,8 +474,10 @@ def _progress(store, w, slot, budget, prefix, ticket, row, source):
             n = 0
             for i, group in enumerate(groups):
                 g = w.groups[i]
-                require(group["tick"] == g.tick, "foreign answer group")
+                fields(group, tick=g.tick)
                 service._check_answers(g, group["answers"])
+                # Unclosed chunks are authenticated under this single-use position.
+                row["started"] = True
                 n += len(g.queries)
                 row[field] = max(row[field] or 0, n)
             if closed and n == row["offered"] and name == "answers":
@@ -715,13 +728,17 @@ def _records(store, key, slots, cache, proposal, committed):
                     )
                     _check_time(w, ticket["at"])
                 authenticated = True
-                if store.has(prefix + "/started"):
+                marker = store.has(prefix + "/started")
+                if marker:
                     fields(store.get(prefix + "/started"), ticket=digest(ticket))
                     row["started"] = True
                 if slot.audit and store.has(prefix + "/obligation"):
-                    obligation = store.get(prefix + "/obligation")
-                    fields(obligation, key=slot.audit, ticket=digest(ticket))
-                    row.update(audit_attempted=True, audit_id=obligation["attempt"])
+                    obligation = _obligation(store, prefix, slot, ticket)
+                    row.update(
+                        started=True,
+                        audit_attempted=True,
+                        audit_id=obligation["attempt"],
+                    )
                 if not context:
                     continue
                 receipt = store.get(prefix + "/receipt")
@@ -778,7 +795,7 @@ def _records(store, key, slots, cache, proposal, committed):
                 fields(launch, context=q["context"])
                 fields(receipt, stratum=q["stratum"])
                 require(
-                    row["started"] and store.has(prefix + "/started"),
+                    marker and store.has(prefix + "/started"),
                     "missing child start",
                 )
                 row.update(
