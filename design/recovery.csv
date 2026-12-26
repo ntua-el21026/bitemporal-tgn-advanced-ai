@@ -1,0 +1,9 @@
+schedule,dataset,model,intensity,spacing,quarter_units,delay_ticks,horizon_events,groups,queries,positions,order_1,order_2,order_3,order_4,order_5
+R01,collegemsg,M1,lower,4d,16,67,2048,1236,1245,125745,ABDC,BCAD,CDBA,DACB,DCAB
+R02,collegemsg,M1,lower,d,4,67,2048,1706,1715,173215,BCAD,CDBA,DACB,ABDC,ACBD
+R03,collegemsg,M1,higher,4d,16,306,2048,643,645,65145,CDBA,DACB,ABDC,BCAD,ACBD
+R04,collegemsg,M1,higher,d,4,306,2048,1202,1205,121705,DACB,ABDC,BCAD,CDBA,DCBA
+R05,mooc,M2,lower,4d,16,8000000,2048,275,307,29779,ABDC,BCAD,CDBA,DACB,ADCB
+R06,mooc,M2,lower,d,4,8000000,2048,852,973,94381,BCAD,CDBA,DACB,ABDC,CBAD
+R07,mooc,M2,higher,4d,16,36000000,2048,62,66,6402,CDBA,DACB,ABDC,BCAD,BDAC
+R08,mooc,M2,higher,d,4,36000000,2048,244,275,26675,DACB,ABDC,BCAD,CDBA,DABC

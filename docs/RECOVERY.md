@@ -1,0 +1,81 @@
+# Exact recovery and measurement
+
+[Research protocol](PROTOCOL.md) · [Registered schedules and order](../design/recovery.csv) · [Execution requirements](EXECUTION.md)
+
+## 1. Scientific contract
+
+RQ4 compares four policies that must return a chronological answer at every required decision. The reference starts from the same warm state and processes every event in the available history $A_r$ in canonical order. At service time, all available and historically admissible events must have entered the state. Preserve the request's original decision tick even if computation finishes later.
+
+Match the predictor, initial state, physical stream, availability assignments, evaluation cutoff, candidate IDs, ordering, chunks, mask, precision, and random state. Require one durable answer per offered query. A policy that skips queries or produces an incorrect answer remains in the outcome record and loses eligibility for exact-policy cost comparisons.
+
+## 2. Workload
+
+Use TGN on CollegeMsg and JODIE on MOOC with training seed 27611, arrival seed 7611, and node-correlated delay. Both routes use CPU replay. Cross lower and higher intensity with nominal spacing $4d$ and $d$. These choices define eight schedules. Each has four policies and five independent process repetitions. The repeated measurements quantify system variability for one fixed predictor and arrival mapping per case.
+
+End the physical input at the complete test group containing event 2,048. For both streams that group ends exactly at event 2,048. Let $T$ be its tick. For each group at tick $t$, assign the integer bucket
+
+$$
+j=\left\lfloor\frac{4(T-t)}{bd}\right\rfloor,\qquad b\in\{16,4\}.
+$$
+
+Within each occupied bucket retain the latest group, then process retained groups in chronological order. Preserve every intervening interaction. Check nesting, terminal identity, and common-cut inputs. Record empty buckets and actual gaps. Since $d$ changes with intensity, the two intensities need not have the same questions.
+
+| ID | Model and stream | Intensity | Spacing | Groups | Offered queries |
+|---|---|---|---|---:|---:|
+| R01 | TGN · CollegeMsg | Lower | 4d | 1,236 | 1,245 |
+| R02 | TGN · CollegeMsg | Lower | d | 1,706 | 1,715 |
+| R03 | TGN · CollegeMsg | Higher | 4d | 643 | 645 |
+| R04 | TGN · CollegeMsg | Higher | d | 1,202 | 1,205 |
+| R05 | JODIE · MOOC | Lower | 4d | 275 | 307 |
+| R06 | JODIE · MOOC | Lower | d | 852 | 973 |
+| R07 | JODIE · MOOC | Higher | 4d | 62 | 66 |
+| R08 | JODIE · MOOC | Higher | d | 244 | 275 |
+
+Each row describes one schedule before policy and repetition expansion. The schedules share events. The sum of 6,431 offered queries across schedules includes repeated requests. The diagnostic calendar in N03 is a different design.
+
+## 3. Policies
+
+| Label | Policy | Required operations |
+|---|---|---|
+| A | Full replay | At each request group restore the private initial state and apply the entire lawful canonical suffix. No training or validation replay occurs inside this baseline. |
+| B | Checkpoint and suffix replay | Admit eligible events immediately. At a retroactive insertion invalidate incompatible snapshots, restore the longest valid retained prefix or the initial state, and replay the missing suffix. |
+| C | Query-time repair | Keep the last canonical state and pending IDs. At a request append the sorted delta if the committed prefix survives. Otherwise restore the initial state and replay the union. |
+| D | Bounded buffer | Buffer up to 32 events with a one-second expiry. Flush before overflow, at expiry, and before scoring. A change to committed history requires exact reconstruction from the initial state. |
+
+Policy B takes a checkpoint at the completion of an admission batch crossing a multiple of 1,024 distinct admissions. Repeated applications do not advance the stride. Respect a score boundary that splits an availability batch. Inspect actual ordered IDs, effective features, clocks, and state. A matching length and last event cannot certify a prefix. Invalidation starts at the first discrepancy. Retain at most two entries with first-in, first-out eviction.
+
+Before comparative timing, size the representation on the higher-intensity, spacing-$d$ stream for each route. Use an untimed pass over the baseline and the sizing strides of 64, 128, and 256 admissions. Let $D_{\mathrm{bytes}}$ be the maximum size of one complete encoded entry, including decoding dependencies. Fix the two-slot pool at $2D_{\mathrm{bytes}}$. Check sufficiency on all selected schedules. The three sizing strides do not enter the policy comparison. Reserve separate temporary space for construction. Record oversized attempts without retaining the entry, actual peak occupancy, evictions, invalidations, and marginal and total bytes.
+
+Policy D expires the oldest buffered event before an arrival at the same tick. Flush the pending batch in canonical order before admitting a new event into a full buffer. Express expiry in the original integer scale. Logical waiting never induces an artificial wall-clock sleep. In all four policies the terminal boundary is immediately after the final score, with no trailing cleanup counted as recovery.
+
+## 4. Correctness criteria
+
+For every request, independently reconstruct the available history and compare live state before a round trip can rebuild a defective index. Check model-specific fields, queues, insertion ordinals, clocks, reads, random generators, and candidate-level scores and ties. Distinguish the canonical model state from policy bookkeeping, whose contents vary by policy. Check the latter against its own transition rules.
+
+Every clean timing and detailed profile requires a private verification traversal. Verify every answer and the next legal transition where one exists. Use cold checks at the midpoint and terminal. For a new continuous schedule the midpoint is the last tick of the first ceiling-half of complete time-eligible groups. Use isolated copies for extra observations. Keep the final score boundary unchanged. Cold references cannot inherit a potentially corrupted mutable owner.
+
+A same-path optimization requires exact discrete and numerical agreement, including continuation. Apply the registered numerical band only to comparisons for which it is defined. Never infer equivalence from similar timings, identical MRR, or matching final rank alone.
+
+## 5. Matched timing design
+
+A block contains the four policies for one schedule and repetition. Reserve the same isolated host and device for every arm of the block. Freeze CPU affinity, thread count, runtime, memory ceilings, storage medium, cache policy, and synchronization. Use a fresh process, private state, and an independent verifier for every slot. Do not run competing transfers, compilation, profiling, or other work on that host.
+
+The [order table](../design/recovery.csv) fixes the realized order to attempt. Rotate the four sequences ABDC, BCAD, CDBA, and DACB by the zero-based schedule index for repetitions one through four. For the fifth, sort the policy configuration IDs by the SHA-256 digest of compact UTF-8 JSON `["AAI-A-1.0",schedule_id,5,"minimal",configuration_id]`, then by ID. The [register](../design/part-a.json) gives the configuration names. Preserve attempted and actual positions.
+
+Use fixed read-only file preparation, a disposable warmup on disjoint data, restored random state, and a fresh ready initial state. Retain the first service observation. Calibrate an outcome-independent timing sentinel with 15 pre/post pairs per host class. For each position separately, use positive finite median $m$ and median absolute deviation $MAD$ with band half-width
+
+$$
+\max(0.05m,\ 5\cdot1.4826\cdot MAD).
+$$
+
+Record sentinel readings before and after each block, affinity, clock behavior, throttling, foreign load, and swapping. External disturbance, failed synchronization, or a failed sentinel invalidates the block. Preserve it and allow at most two whole-block replacements under the same conditions. Intrinsic slowness, resource exhaustion, numerical failure, or a policy crash is an outcome. No duration-based trimming is allowed.
+
+## 6. Costs and reporting
+
+Use a synchronized monotonic clock from ready private $S_0$ through completion of the last required score. Include admission, policy-specific preparation, indexing, copying, transfers, checkpoint creation and restoration, live checks, repairs, and scoring. Record launch, initial installation, independent references, private audits, detailed profiling, and total process time separately. Never sum nested clocks or use cached answers to serve a timed request.
+
+Measure total applications, applications after restoration, true reapplications of previously processed events, bytes retained and transferred, peak memory, and elapsed seconds per schedule and per offered query. Separate logical waiting from computational latency. Count initial processing after a restore separately from repeated work.
+
+For each eligible block $j$ and policy $p$, report $T_{p,j}-T_{A,j}$ in seconds. Within the same schedule and timing stratum, report speedup as $\sum_j T_{A,j}/\sum_j T_{p,j}$ on common valid pairs with a positive denominator. Show raw paired observations, count, median, spread, failures, and coverage. Compare storage and time jointly only within the same resource envelope. The two routes cannot isolate model effects, and changes of spacing or intensity also change the workload.
+
+The main inventory contains 160 clean timings, 32 separate profiles, and 16 untimed comparisons (one native and one diagnostic per schedule). The 192 private audits belong to the timed and profiled slots. They provide no extra timing replicates. Additional calibration, recovery, and retry work counts toward elapsed time.

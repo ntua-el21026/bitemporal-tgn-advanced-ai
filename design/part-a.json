@@ -1,0 +1,297 @@
+{
+  "id": "AAI-A-1.0",
+  "issued": "2026-12-26",
+  "timezone": "Europe/Athens",
+  "methodological_basis": "Part A v1.3, 2026-12-21",
+  "scope": "Course study, RQ1 through RQ4",
+  "stage": "design",
+  "files": {
+    "cohort": "cohort.csv",
+    "original": "primary.csv",
+    "extension": "college-extension.csv",
+    "recovery": "recovery.csv"
+  },
+  "cohort": {
+    "models": {
+      "M0": "GRU reference",
+      "M1": "TGN",
+      "M2": "JODIE",
+      "M3": "DyRep",
+      "M4": "TGAT",
+      "M5": "DyGFormer"
+    },
+    "training_seeds": [
+      27611,
+      27612,
+      27613,
+      27614,
+      27615
+    ],
+    "inventory": {
+      "model_dataset_cells": 36,
+      "eligible_pairs": 32,
+      "complete_targets": 150,
+      "complete_pairs": 28,
+      "baseline_predictors": 140,
+      "diagnostic_pairs": 10,
+      "diagnostic_predictors": 50
+    },
+    "new_training": false
+  },
+  "streams": {
+    "collegemsg": {
+      "train": 41884,
+      "validation": 8975,
+      "test": 8976,
+      "test_groups": 8832,
+      "ticks_per_second": 1,
+      "t0": 1082040961,
+      "L": 1341,
+      "lower": {
+        "p": [
+          1,
+          8
+        ],
+        "d": 67
+      },
+      "higher": {
+        "p": [
+          5,
+          16
+        ],
+        "d": 306
+      },
+      "primary_cap": 4488,
+      "through_event": 4488,
+      "midpoint_group": 2194,
+      "original_groups": 5,
+      "offered_queries": 5
+    },
+    "mooc": {
+      "train": 288224,
+      "validation": 61762,
+      "test": 61763,
+      "test_groups": 50455,
+      "ticks_per_second": 1000000,
+      "t0": 0,
+      "L": 153000000,
+      "lower": {
+        "p": [
+          1,
+          9
+        ],
+        "d": 8000000
+      },
+      "higher": {
+        "p": [
+          5,
+          18
+        ],
+        "d": 36000000
+      },
+      "primary_cap": 30882,
+      "through_event": 30882,
+      "midpoint_group": 13031,
+      "original_groups": 31,
+      "offered_queries": 43
+    },
+    "wikipedia": {
+      "train": 110231,
+      "validation": 23620,
+      "test": 23623,
+      "test_groups": 22973,
+      "ticks_per_second": 1000000,
+      "t0": 0,
+      "L": 534000000,
+      "lower": {
+        "p": [
+          1,
+          8
+        ],
+        "d": 27000000
+      },
+      "higher": {
+        "p": [
+          5,
+          16
+        ],
+        "d": 132000000
+      },
+      "primary_cap": 11812,
+      "through_event": 11811,
+      "midpoint_group": 5726,
+      "original_groups": 12,
+      "offered_queries": 13
+    }
+  },
+  "evaluation": {
+    "history": "t < r",
+    "availability": "a <= r",
+    "terminal": "post_score_no_drain",
+    "candidate_key": "development-query-v1",
+    "max_negatives": 100,
+    "chunk_size": 32,
+    "absolute_tolerance": 0.00001,
+    "relative_tolerance": 0.0001,
+    "relative_norm_floor": 1e-12,
+    "tie_rule": "exact_midrank"
+  },
+  "diagnosis": {
+    "arrival_seeds": [
+      7611,
+      7612,
+      7613,
+      7614,
+      7615
+    ],
+    "regimes": [
+      "independent/lower",
+      "independent/higher",
+      "node-correlated/lower",
+      "node-correlated/higher"
+    ],
+    "baseline_controls": [
+      "no_delay",
+      "tie_only"
+    ],
+    "tie_seed": 7611,
+    "unique_primary_mappings": 60,
+    "primary_cells": 40,
+    "primary_conditions": 1000,
+    "primary_offered_queries": 18800,
+    "controls": 100,
+    "special_cases": {
+      "training_seed": 27611,
+      "arrival_seed": 7611,
+      "one_factor": {
+        "models": [
+          "M1"
+        ],
+        "datasets": [
+          "mooc",
+          "wikipedia"
+        ],
+        "regime": "node-correlated/lower",
+        "variants": [
+          "p/2",
+          "p*2",
+          "d/2",
+          "d*2",
+          "L/2",
+          "L*2",
+          "within_window_shuffle"
+        ],
+        "count": 14
+      },
+      "intervention": {
+        "models": [
+          "M1"
+        ],
+        "datasets": [
+          "mooc",
+          "wikipedia"
+        ],
+        "regime": "node-correlated/higher",
+        "continuation_events": 8,
+        "count": 2
+      },
+      "catalog": {
+        "models": [
+          "M1",
+          "M2",
+          "M3"
+        ],
+        "datasets": [
+          "mooc",
+          "wikipedia"
+        ],
+        "regime": "node-correlated/lower",
+        "request_groups": [
+          "first",
+          "last"
+        ],
+        "count": 6
+      }
+    },
+    "extension": {
+      "dataset": "collegemsg",
+      "model": "M1",
+      "frame_groups": 8832,
+      "certainty": 6,
+      "residual_per_stratum": [
+        1103,
+        1103,
+        1103,
+        1102,
+        1104,
+        1104,
+        1104,
+        1103
+      ],
+      "draw_per_stratum": 32,
+      "window_width": 8,
+      "window_only": 31,
+      "union_groups": 293,
+      "union_queries": 423,
+      "isolated_children_per_parent": 288,
+      "isolated_rows": 110,
+      "dense_rows": 110
+    },
+    "planning_rows": 1342
+  },
+  "analysis": {
+    "unit": "predictor_seed_x_arrival_seed",
+    "trace_grid": [
+      5,
+      5
+    ],
+    "bootstrap_draws": 2000,
+    "bootstrap_seed": 27611,
+    "max_time_blocks": 8,
+    "percentiles": [
+      2.5,
+      97.5
+    ],
+    "primary_p_values": false
+  },
+  "recovery": {
+    "training_seed": 27611,
+    "arrival_seed": 7611,
+    "family": "node-correlated",
+    "horizon_first_complete_at_or_above": 2048,
+    "spacing_quarter_units": [
+      16,
+      4
+    ],
+    "policies": {
+      "A": "full/base",
+      "B": "checkpoint/1024_2_2",
+      "C": "query/base",
+      "D": "buffer/32_1"
+    },
+    "checkpoint": {
+      "stride_events": 1024,
+      "slots": 2,
+      "byte_multiplier": 2,
+      "eviction": "FIFO"
+    },
+    "buffer": {
+      "events": 32,
+      "expiry_seconds": 1
+    },
+    "schedules": 8,
+    "repetitions": 5,
+    "clean_timings": 160,
+    "profiles": 32,
+    "untimed": 16,
+    "private_audits": 192,
+    "process_slots": 208,
+    "calibration_pairs": 15,
+    "mad_scale": 1.4826,
+    "multiplier": 5,
+    "min_relative_band": 0.05,
+    "disturbance_replacements": 2
+  },
+  "planning_units": 1550,
+  "elapsed_budget_hours": 120
+}
