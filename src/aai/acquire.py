@@ -14,8 +14,7 @@ from .outcomes import Warmup, checked, context, reduce_probe
 from .temporal import _draw
 
 
-def _score(op, layout):
-    pin = op.identity()
+def _score(op, layout, pin):
     scores, access = [], []
     for q in layout:
         values, trace = op.score(q.input)
@@ -45,14 +44,20 @@ def cold(case, events):
 
 def observe(events, layout, op, reads, writes, *, twin=None):
     state = op.live()
-    scores, access = _score(op, layout)
+    pin = op.identity()
+    scores, access = _score(op, layout, pin)
     if twin is not None:
+        # The detached scorer has just been checked against the live twin.
+        # Keep the independent prediction and both post-score owner checks.
+        scorer, twin_pin = twin.fork_with_identity()
         require(
-            twin.identity() == op.identity()
-            and digest(_score(twin.fork(), layout)) == digest((scores, access))
-            and twin.identity() == op.identity(),
+            twin_pin == op.identity() == pin
+            and digest(_score(scorer, layout, twin_pin)) == digest((scores, access))
+            and twin.identity() == op.identity() == pin,
             "detached prediction or live state",
         )
+    else:
+        require(op.identity() == pin, "changed observation")
     current = Counter(str(i) for row in access for i in row["reads"])
     return {
         "history": words(events),
@@ -64,7 +69,7 @@ def observe(events, layout, op, reads, writes, *, twin=None):
         "current": sorted(map(int, current)),
         "read_counts": dict(reads + current),
         "write_counts": dict(writes),
-        "pin": op.identity(),
+        "pin": pin,
     }
 
 

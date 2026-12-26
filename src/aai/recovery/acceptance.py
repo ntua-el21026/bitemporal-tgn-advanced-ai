@@ -86,17 +86,149 @@ def _read(store, db, token):
     return record
 
 
-def cut(store):
+def cut(store, *, registry=None):
     """Bind reported eligibility to a stable set of committed dispositions."""
     with closing(_connect(store)) as db:
         rows = []
+        generations = {}
         for r in db.execute("""
             select t.id,t.state,t.generation,a.token,hex(p.signature)
               from tasks t left join attempts a on t.id=a.id
               left join recovery_publications p on p.token=a.token
               where t.id like 'R%' order by t.id,a.generation"""):
-            rows.append([list(r), _record(db, r["token"]) if r["token"] else None])
+            record = _record(db, r["token"]) if r["token"] else None
+            if registry is not None:
+                key = r["id"]
+                require(key in registry, "unregistered recovery assignment")
+                previous = generations.get(key, 0)
+                generation = record["generation"] if record else 0
+                require(
+                    generation == previous + int(record is not None),
+                    "missing controller generation",
+                )
+                generations[key] = generation
+            rows.append([list(r), record])
+        if registry is not None:
+            require(
+                all(generations[r[0]] == r[2] for r, _ in rows)
+                and (
+                    store.namespace == "development"
+                    or generations.keys() == registry.keys()
+                ),
+                "incomplete recovery assignment inventory",
+            )
         return digest(rows)
+
+
+def report_cut(store):
+    """Include physical bracket and slot inventory in private report freshness."""
+    from .commands import batches
+
+    inventory = []
+    root = store.base / "attempts"
+    registry = batches()
+    for key in registry:
+        for path in sorted((root / key).glob("*")):
+            if path.is_dir():
+                inventory.append(
+                    [
+                        str(path.relative_to(root)),
+                        sorted(
+                            (str(p.relative_to(path)), p.stat().st_size)
+                            for pattern in ("*", "*/*")
+                            for p in path.glob(pattern)
+                            if p.is_file()
+                        ),
+                    ]
+                )
+    return digest([cut(store, registry=registry), inventory])
+
+
+def accounting(rows):
+    """Retain independently signed progress even if the worker tree is later lost."""
+    fields = (
+        "status",
+        "started",
+        "offered",
+        "served",
+        "served_exact",
+        "verified",
+        "verified_exact",
+        "audit_attempted",
+        "audit_served",
+        "audit",
+    )
+    return {r["slot"]: {k: r[k] for k in fields} for r in rows}
+
+
+def inventory(store, registry):
+    """Reverse join from every committed controller map, before visiting directories."""
+    if store.branch != "primary" or (
+        store.namespace == "development"
+        and not (store.root / "fleet/control.sqlite").is_file()
+    ):
+        return {}
+    result = {}
+    seen = set()
+    with closing(_connect(store)) as db:
+        require(
+            not db.execute("""
+            select 1 from recovery_publications p
+            left join attempts a on a.token=p.token left join tasks t on t.id=a.id
+            where t.id is null or a.ended is null limit 1""").fetchone(),
+            "orphan recovery publication",
+        )
+        for key, token in db.execute("""
+            select id,token from attempts where id like 'R%' and ended is not null
+            order by id,generation"""):
+            if key not in registry:
+                continue
+            record = _read(store, db, token)
+            output = record["output"]
+            if output is None:
+                # A fenced assignment alone proves neither ticketing nor execution.
+                require(
+                    record["status"] not in ("accepted", "disturbed"),
+                    "missing publication map",
+                )
+                continue
+            grants = record["grant"]
+            fields(
+                grants,
+                namespace=store.namespace,
+                token=token,
+                generation=record["generation"],
+                lane=record["lane"],
+            )
+            slots = [slot.key for slot in registry[key]]
+            fields(grants["task"], key=key, groups=slots, exclusive=True)
+            attempts = output["attempts"]
+            ids = set(attempts.values())
+            eligible = set(output["eligible"])
+            excluded = set(output["excluded"])
+            blocks = result.setdefault(key, {})
+            number = output.get("number", len(blocks))
+            require(
+                record["status"] in ("accepted", "disturbed")
+                and type(number) is int
+                and number == len(blocks) < min(3, record["generation"])
+                and (not number or blocks[number - 1]["status"] == "disturbed")
+                and set(slots) == set(attempts) == eligible | excluded
+                and eligible.isdisjoint(excluded)
+                and len(eligible) == len(output["eligible"])
+                and (record["status"] != "disturbed" or not eligible)
+                and len(ids) == len(slots)
+                and all(ids)
+                and seen.isdisjoint(ids)
+                and (
+                    "accounting" not in output
+                    or set(output["accounting"]) == set(slots)
+                ),
+                "inconsistent signed recovery inventory",
+            )
+            blocks[number] = record
+            seen.update(ids)
+    return result
 
 
 def _check(store, path, number, key, grant, receipt):

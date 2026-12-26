@@ -88,14 +88,11 @@ def _score_rows(scorer, queries):
     return rows
 
 
-def _answers(op, queries, detached=False):
-    """Cold or detached check, independent of the outer service bracket."""
+def _answers(op, queries):
+    """Cold scoring remains independent of the service bracket."""
     pin = op.identity()
-    scorer = op.fork() if detached else op
-    rows = _score_rows(scorer, queries)
-    require(pin == scorer.identity(), "score mutation")
-    if detached:
-        require(pin == op.identity(), "detached score mutation")
+    rows = _score_rows(op, queries)
+    require(pin == op.identity(), "score mutation")
     return rows
 
 
@@ -183,11 +180,15 @@ def _clock(parts, field):
 _STEP = struct.Struct(">I32s")
 
 
-def positions(trace):
+def _words(trace):
     """Read each lossless (position, access digest) word without a Python pair list."""
     raw = b64decode(trace, validate=True)
     require(len(raw) % _STEP.size == 0, "truncated application record")
-    return [i for i, _ in _STEP.iter_unpack(raw)]
+    return _STEP.iter_unpack(raw)
+
+
+def positions(trace):
+    return [i for i, _ in _words(trace)]
 
 
 class Runtime:
@@ -337,14 +338,15 @@ class Execution:
         if self.mode == "audit" and self.midpoint is None and r > self.w.midpoint:
             self.midpoint = _midpoint(p)
         p.ingress(r)
-        self.prepared = {"policy": p.snapshot(), "state": self.effects.op.identity()}
+        snapshot = p.snapshot()
         if self.mode == "audit":
-            # Observe backlog on a discarded copy, without a repair or score.
-            detached = self.effects.op.fork()
-            require(
-                detached.identity() == self.prepared["state"], "pre-repair isolation"
-            )
+            # The fork checks the live source before and after detachment,
+            # disjoint storage and the child's identity before its first read.
+            detached, pin = self.effects.op.fork_with_identity()
             _ledger(detached, self.w, p.committed)
+        else:
+            pin = self.effects.op.identity()
+        self.prepared = {"policy": snapshot, "state": pin}
 
     def serve(self, finished=None):
         require(self.prepared is not None, "missing ingress")
@@ -362,11 +364,14 @@ class Execution:
             # For a single owner, _stamp and the check immediately below
             # already enclose only read-only projections and scoring. Each
             # score also has its own before/after storage and RNG guards.
-            answers = (
-                _answers(fx.op, group.queries, detached=True)
-                if self.mode == "audit"
-                else _score_rows(fx.op, group.queries)
-            )
+            if self.mode == "audit":
+                scorer, pin = fx.op.fork_with_identity()
+                require(pin == state["live"], "changed audit source")
+                answers = _score_rows(scorer, group.queries)
+                require(pin == scorer.identity(), "detached score mutation")
+                del scorer
+            else:
+                answers = _score_rows(fx.op, group.queries)
         require(
             before == p.snapshot() and state["live"] == fx.op.identity(),
             "changed scored state",
@@ -625,9 +630,9 @@ def verify(w, policy, pool_bytes, measured, audit, reference, *, exposure=None):
         )
     else:
         require(measured["profile"] is None, "profile in minimal timing")
-    from .ledger import Ledger
+    from .ledger import Access, Ledger
 
-    ledger = Ledger(w, config)
+    ledger = Ledger(w, config, access=Access(w))
     p = Policy(w, config, _Readback())
     midpoint = False
     for g, row, rep, ref in zip(
@@ -644,19 +649,17 @@ def verify(w, policy, pool_bytes, measured, audit, reference, *, exposure=None):
             "pre-repair backlog",
         )
         p.repair()
-        observed_steps = positions(row["steps"])
         require(
             row["tick"] == ref["tick"] == g.tick
             and row["index"] == ref["index"] == g.index
             and p.committed == ref["positions"] == _history(w, g.tick)
-            and p.effects.steps == observed_steps
             and digest(p.actions) == digest(row["actions"])
             and digest(row["state"]) == digest(ref["state"])
             and digest(row["answers"]) == digest(ref["answers"]),
             "incorrect service",
         )
         eligible = _check_answers(g, row["answers"])
-        ledger.check(g, row, observed_steps, eligible)
+        ledger.check(g, row, p.effects.steps, eligible, words=_words(row["steps"]))
         p.finish(eligible)
         require(digest(p.snapshot()) == digest(row["post"]), "post-score accounting")
     terminal = {

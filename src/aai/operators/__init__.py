@@ -216,14 +216,17 @@ class Frozen:
         self.identity()
         return access.components(self.op)
 
-    @torch.no_grad()
     def fork(self):
+        return self.fork_with_identity()[0]
+
+    @torch.no_grad()
+    def fork_with_identity(self):
         """Check storage ranges and mutable ownership on both sides of detachment."""
         pin = self.identity()
         child = deepcopy(self, fork_memo(self.op))
         disjoint(self.op, child.op)
         require(pin == self.identity() == child.identity(), "detached owner changed")
-        return child
+        return child, pin
 
     def _traced_components(self, owners):
         """Collect physical incidences during the independent live index scan."""

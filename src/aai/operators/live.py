@@ -277,6 +277,8 @@ def session(op, metrics, *, warm, fork, recovery=False):
             part = tuple(islice(source, min(limit - len(rows), 64)))
             if not part or any(
                 type(e) is not Event
+                or type(e.tick) is not int
+                or type(e.available) is not int
                 or type(e.feature) is not tuple
                 or len(e.feature) != op.width
                 or any(type(v) is not float for v in e.feature)
@@ -294,7 +296,10 @@ def session(op, metrics, *, warm, fork, recovery=False):
             )
     if metrics is not None:
         metrics["warm_bytes"] = max(metrics["warm_bytes"], used)
-    token = _SESSION.set((tuple(rows), tuple(blocks), fork, metrics, pack))
+    # Like the literal bytes, the maxima belong to the immutable comparison
+    # keys. They apply only once every live tick has matched in order.
+    maxima = (max(r[3] for r in rows), max(r[4] for r in rows)) if rows else None
+    token = _SESSION.set((tuple(rows), tuple(blocks), fork, metrics, pack, maxima))
     try:
         yield
     finally:
@@ -340,37 +345,41 @@ def _live_history(op):
     current = _SESSION.get()
     if not current or not current[0]:
         return _direct_history(op)
-    warm, blocks, _, metrics, pack = current
+    warm, blocks, _, metrics, pack, maxima = current
     source = iter(op.events.items())
-    extrema = None
-    for key in warm:
+    for event_id, src, dst, tick, available, feature in warm:
         eid, e = next(source, (None, None))
         if (
             type(eid) is not int
             or type(e) is not Event
-            or eid != key[0]
+            or eid != event_id
             or type(e.eid) is not int
+            or e.eid != event_id
             or type(e.src) is not int
+            or e.src != src
             or type(e.dst) is not int
+            or e.dst != dst
             or type(e.tick) is not int
+            or e.tick != tick
             or type(e.available) is not int
-            or (e.eid, e.src, e.dst, e.tick, e.available) != key[:5]
+            or e.available != available
             or type(e.feature) is not tuple
-            or len(e.feature) * 8 != len(key[5])
-            or any(type(v) is not float for v in e.feature)
-            or pack(*e.feature) != key[5]
+            or len(e.feature) * 8 != len(feature)
         ):
             return _direct_history(op)
-        extrema = (
-            (e.tick, e.available)
-            if extrema is None
-            else (max(extrema[0], e.tick), max(extrema[1], e.available))
-        )
+        for value in e.feature:
+            if type(value) is not float:
+                return _direct_history(op)
+        if pack(*e.feature) != feature:
+            return _direct_history(op)
+    latest_tick, latest_available = maxima
     tail = []
     for eid, e in source:
         require(type(eid) is int and eid == e.eid, "Live event owner differs")
         tail.append(e.row())
-        extrema = (max(extrema[0], e.tick), max(extrema[1], e.available))
+        latest_tick = max(latest_tick, e.tick)
+        latest_available = max(latest_available, e.available)
+    extrema = latest_tick, latest_available
     if metrics is not None:
         metrics["warm_rows_checked"] += len(warm)
     return history_fingerprint(len(op.events), blocks, tail, extrema), extrema

@@ -25,6 +25,40 @@ def _invalid(row, reason):
     row["reason"] = row["reason"] or reason
 
 
+def _progress(row, slot):
+    """Combine two views of the same attempt without double counting requests."""
+    signed = row["disposition"]
+    if not signed:
+        return
+    n = row["offered"]
+    if signed.get("offered") is not None:
+        require(n == signed["offered"], "contradictory offer count")
+    complete = signed["qualified"] and _integer(n)
+    for field in ("served", "verified", "audit_served"):
+        if field == "audit_served" and not slot.audit:
+            continue
+        prior = n if complete else signed.get(field)
+        if prior is None:
+            continue
+        observed = row[field]
+        exact = "audit" if field == "audit_served" else field + "_exact"
+        prior_exact = complete or signed.get(exact) is True
+        require(
+            _integer(prior)
+            and (n is None or prior <= n)
+            and (
+                observed is None
+                or (
+                    (not row[exact] or observed >= prior)
+                    and (not prior_exact or observed <= prior)
+                )
+            ),
+            "contradictory recovery progress",
+        )
+        row[field] = max(observed or 0, prior)
+        row[exact] = row[exact] or prior_exact
+
+
 def _row(slot, raw=None):
     """Retain the upstream verdict as a necessary condition, never a sufficient one."""
     r = raw or {}
@@ -65,6 +99,7 @@ def _row(slot, raw=None):
         served_exact=r.get("served_exact", r.get("status") == "complete"),
         verified=r.get("verified"),
         verified_exact=r.get("verified_exact", r.get("status") == "complete"),
+        disposition=r.get("disposition") or {},
         checkpoint=r.get("checkpoint") or {},
         counts=r.get("counts") or {},
         process_ns=(r.get("launch") or {}).get("elapsed_ns"),
@@ -79,6 +114,8 @@ def _row(slot, raw=None):
     if not raw:
         _invalid(row, "missing")
         return row
+    if _lost(row):
+        _invalid(row, "evidence_lost")
     if row["publication"] not in (None, "accepted", "standalone"):
         _invalid(row, "controller_disposition")
     if row["status"] != "complete" or not row["eligible"] or row["reason"]:
@@ -114,6 +151,8 @@ def _row(slot, raw=None):
             _invalid(row, "invalid_work_count")
     elif slot.role == "diagnostic" and row["verified"] != row["served"]:
         _invalid(row, "incomplete_diagnostic")
+    # Scientific eligibility has already been decided from today's raw evidence.
+    _progress(row, slot)
     return row
 
 
@@ -220,6 +259,24 @@ def _totals(records, audit=False):
     return totals
 
 
+def _lost(row):
+    return row["status"] == "evidence_lost"
+
+
+def _failed(row, *, audit=False):
+    if _lost(row):
+        # A missing file does not establish a policy or audit failure.
+        proof = row["disposition"]
+        return (
+            proof.get("audit_attempted") is True and proof.get("audit") is False
+            if audit
+            else proof.get("status") == "failed"
+        )
+    return (
+        not row["audit"] if audit else row["status"] not in ("complete", "unsupported")
+    )
+
+
 def _coverage(rows):
     observed = [r for r in rows if r["attempt"]]
     return {
@@ -235,7 +292,7 @@ def _coverage(rows):
             bool(r["offered"]) and r["verified"] == r["offered"] for r in observed
         ),
         "eligible": sum(r["eligible"] for r in observed),
-        "failed": sum(r["status"] not in ("complete", "unsupported") for r in observed),
+        "failed": sum(_failed(r) for r in observed),
         "missing": len(rows) - len(observed),
         "undefined": sum(not r["eligible"] for r in observed),
         "reasons": dict(Counter(r["reason"] for r in rows if not r["eligible"])),
@@ -246,7 +303,8 @@ def _coverage(rows):
 def _audits(rows):
     attempts = [r for r in rows if r["audit_attempted"]]
     passed = sum(r["audit"] for r in attempts)
-    failed = len(attempts) - passed
+    failed = sum(_failed(r, audit=True) for r in attempts)
+    lost = len(attempts) - passed - failed
     absent = len(rows) - len(attempts)
     eligible = sum(r["audit"] and r["eligible"] for r in attempts)
     return {
@@ -266,6 +324,7 @@ def _audits(rows):
         "reasons": {
             "missing": absent,
             "audit_failure": failed,
+            **({"evidence_lost": lost} if lost else {}),
             "ineligible_parent": passed - eligible,
         },
         **_totals(attempts, audit=True),
@@ -279,6 +338,7 @@ def _public(r):
         if k
         not in (
             "timing",
+            "disposition",
             "counts",
             "gaps",
             "calendar",
@@ -501,11 +561,17 @@ def reduce_attempts(attempts, study=None):
         metrics["attempt_count"] = len(attempts)
         metrics["disturbed_attempts"] = sum(r["disturbed"] for r in attempts)
         metrics["failed_attempts"] = sum(
-            not r["audit"]
-            if role == "audit"
-            else r["status"] not in ("complete", "unsupported")
-            for r in attempts
+            _failed(r, audit=role == "audit") for r in attempts
         )
+        if any(_lost(r) for r in records):
+            metrics["lost_attempts"] = sum(_lost(r) for r in attempts)
+            metrics["lost"] = sum(
+                _lost(r)
+                for r in rows
+                if role in ("total", r["role"])
+                or role == "audit"
+                and r["audit_attempted"]
+            )
     pairs = []
     resources = {}
     for group in blocks(study).values():
@@ -521,7 +587,7 @@ def reduce_attempts(attempts, study=None):
     return {
         "coverage": coverage,
         "slots": [_public(r) for r in rows],
-        "attempts": [_public(r) for r in records],
+        "attempts": [_public(r) | {"disposition": r["disposition"]} for r in records],
         "pairs": [pair for pair, _, _ in pairs],
         "summary": list(_summaries(pairs)),
         "resources": list(resources.values()),

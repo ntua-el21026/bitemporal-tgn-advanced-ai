@@ -110,6 +110,12 @@ These intervals describe sensitivity under the stated resampling scheme. Five se
 
 ## 6. Isolated requests and finite-population estimation
 
+Control support follows the predictor and the observation calendar. Each delayed primary trajectory requires the verified chronological and tie controls for its predictor. Each dense estimate additionally requires both complete dense controls for that predictor. A failure at a later common historical decision invalidates the continuous control. Each isolated comparison requires both corresponding isolated controls at that group. The five original answers retain their original control scope. The same controls apply across arrival seeds and delay regimes. An observed tie effect is a valid outcome.
+
+Retain verified observations while a control is pending or after a failure. Exclude their contributions from estimates and calendar effects. Count them separately from unobserved visits. Where both reasons apply, failure takes precedence. Bound omitted terms only from identified mass. Withhold the affected point, resampling, and design variance until every weighted contribution in its domain is supported. A window-only comparison has no survey weight.
+
+For descriptive calendar comparisons, count available visits with verified responses on both paths. A defined mark also requires control support and the plotted operands, including an observed gap for the gap analysis. At a supported visit, compare the complete post-ingestion sequences of physical event IDs. Membership is fixed by availability at the shared cutoff. An additional request can change insertion order by giving deferred events precedence over later arrivals. Record how often order actually changes. Agreement without reordering cannot establish robustness to an order change.
+
 The target is the response if a group were the next request after its authentic parent. Include the five actual original answers, the terminal certainty group, and 256 sampled groups. The 31 window-only groups contribute local descriptions. Each certainty group has $\pi_g=1$. A random group in stratum $h$ has $\pi_g=32/N_h$, where $N_h$ is the residual stratum size. Retain all overlapping window labels without duplicating observations.
 
 For seed pair $c$, let $Y_{cg}$ be the weighted sum of signed differences in group $g$ and $X_{cg}$ the eligible weight. For RQ1 use the affected-node count and the catalog count. The estimator is

@@ -5,7 +5,7 @@ ratio uses its own eligible denominator. Arms, checkpoints and paired
 contrasts share draws. Selection probabilities apply only to next requests.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from fractions import Fraction
 from functools import lru_cache
 from itertools import pairwise, product
@@ -275,6 +275,35 @@ def crossed(
     )
 
 
+def control_issue(controls, member, schedule, group):
+    """Both registered checks must clear the same calendar and predictor."""
+    scope = controls[member][schedule]
+    pair = scope[group] if schedule == "isolated" else scope
+    require(set(pair) == {"no_delay", "tie_only"}, "control scope")
+    if "failed" in pair.values():
+        return "control_failed"
+    if "pending" in pair.values():
+        return "control_pending"
+    require(set(pair.values()) == {"verified"}, "unknown control disposition")
+    return None
+
+
+def _hold(rows, blocked, key):
+    """Exclude outcomes only after checking layout and mass on every observation."""
+    for group in blocked.get(key, ()):
+        rows.pop(group)
+
+
+def _explain(out, missing, blocked, key):
+    held = blocked.get(key, {})
+    counts = Counter(held[i] for i in missing if i in held)
+    if counts:
+        reason = "control_failed" if counts["control_failed"] else "control_pending"
+        out["grid"][-1].update(reason=reason, withheld=dict(counts))
+        if out["reason"] != "control_failed":
+            out["reason"] = reason
+
+
 def _crossed(
     cells,
     endpoint="state",
@@ -284,6 +313,7 @@ def _crossed(
     eligible_mass=None,
     resample=True,
     catalog=None,
+    blocked=None,
 ):
     """One model, stream, schedule and regime. For RQ2 supply the independent comparison."""
     series, support, nodes = _prepare(
@@ -300,6 +330,8 @@ def _crossed(
         )
     matrix = []
     for key, rows in series.items():
+        if blocked:
+            _hold(rows, blocked, key)
         missing = [g for g in groups if g not in rows]
         ordered = [rows[g] for g in groups if g in rows]
         y, x = (fsum(v[i] for v in ordered) for i in (0, 1))
@@ -342,6 +374,8 @@ def _crossed(
                 "bounds": bounds,
             }
         )
+        if blocked:
+            _explain(out, missing, blocked, key)
     if len(matrix) == len(GRID):
         if endpoint in PARTITION:
             out.update(
@@ -477,6 +511,7 @@ def _isolated(
     known_denominator=None,
     resample=True,
     catalog=None,
+    blocked=None,
 ):
     """All three domains. Only certainty and sample positions carry survey weights."""
     ext = study.spec["diagnosis"]["extension"]
@@ -519,6 +554,9 @@ def _isolated(
         )
     stop = max(primary) + 1
     frame = ext["frame_groups"]
+    if blocked:
+        for key, rows in series.items():
+            _hold(rows, blocked, key)
     estimates = {}
     for domain, lo, hi in (
         ("full", 0, frame),
@@ -571,6 +609,8 @@ def _isolated(
                     "bounds": _missing(y, mass, denominator, endpoint),
                 }
             )
+            if blocked:
+                _explain(out, missing, blocked, key)
         if all(r["reason"] is None for r in out["grid"]):
             ratios, totals, var = _survey(records, design, residual, known)
             for record, (y, x), ratio in zip(out["grid"], totals, ratios, strict=True):
@@ -586,12 +626,12 @@ def _isolated(
     return estimates
 
 
-def grids(study, series, sources=()):
+def grids(study, series, sources=(), *, controls=None):
     checked = _validated(series)
-    yield from _grids(study, checked, sources, resample=True)
+    yield from _grids(study, checked, sources, resample=True, controls=controls)
 
 
-def _grids(study, series, sources, *, resample):
+def _grids(study, series, sources, *, resample, controls=None):
     """Read verified post-score summaries keyed by plan.Unit. Exclude controls and auxiliaries."""
     if not series and study.spec.get("id") != "AAI-A-1.0":
         return
@@ -626,6 +666,7 @@ def _grids(study, series, sources, *, resample):
                 require(actors == targets, "inconsistent shared roles")
             catalogs[ds] = targets if ds == "collegemsg" else actors + targets
     registry = defaultdict(dict)
+    blocked = defaultdict(dict)
     for unit, groups in series.items():
         if (
             unit.family not in ("original", "isolated", "dense")
@@ -644,6 +685,21 @@ def _grids(study, series, sources, *, resample):
             "misfiled diagnostic group",
         )
         cell[key] = groups
+        if spec.get("id") == "AAI-A-1.0":
+            require(controls is not None, "missing diagnostic controls")
+        if controls is not None:
+            holds = {
+                g["group"]: reason
+                for g in groups
+                if (
+                    reason := control_issue(
+                        controls, unit.member, unit.schedule, g["group"]
+                    )
+                )
+            }
+            if holds:
+                require(unit.schedule != "original", "unverified primary parent")
+                blocked[unit.regime, unit.schedule][key] = holds
     for ds, model in sorted({(d, m) for d, m, _ in study.roster("diagnosis")}):
         original = {
             r["group_index"]: r["queries"] for r in study.primary if r["dataset"] == ds
@@ -704,11 +760,16 @@ def _grids(study, series, sources, *, resample):
                         endpoint,
                         expected=union,
                         eligible_mass=union if mass else None,
+                        blocked=blocked[regime, "dense"],
                         **policy_args,
                     )
                 )
                 for domain, estimate in _isolated(
-                    combined, study, endpoint, **policy_args
+                    combined,
+                    study,
+                    endpoint,
+                    blocked=blocked[regime, "isolated"],
+                    **policy_args,
                 ).items():
                     yield label | {"schedule": "isolated", "domain": domain} | estimate
 
@@ -768,7 +829,7 @@ def _check_interval(sample, lo, hi):
     )
 
 
-def reconcile(study, units, tables, fragments, rows, sources):
+def reconcile(study, units, tables, fragments, rows, sources, *, controls=None):
     """Check all coordinates, paired ratios, bounds and support without resampling."""
     require(not tables.keys() & fragments.keys(), "overlapping evidence")
     records, catalogs = {}, {}
@@ -785,7 +846,7 @@ def reconcile(study, units, tables, fragments, rows, sources):
             records[u] = _released(u, t, catalogs, complete=key in tables)
         else:
             check_record(t, complete=key in tables)
-    expected = _grids(study, records, sources, resample=False)
+    expected = _grids(study, records, sources, resample=False, controls=controls)
     for actual, ref in zip(rows, expected, strict=True):
         checked = actual.copy()
         if ref["seed_only"] is not None:

@@ -262,34 +262,73 @@ def seed_summaries(study: Study, index):
         }
 
 
-def selection_checks(rows, index):
+def selection_checks(rows, index, *, splits=None, recipes=None):
+    """Check all published histories. The split and recipe fix the absolute step scale."""
+    require((splits is None) == (recipes is None), "incomplete step evidence")
+    if splits is not None:
+        parts = {(r["dataset"], r["split"]): r for r in splits}
+        routes = {(r["dataset"], r["model"]): r for r in recipes}
+        require(
+            len(parts) == len(splits) and len(routes) == len(recipes),
+            "selection metadata",
+        )
+
     by_key = {}
     for row in rows:
         key = row["dataset"], row["model"], int(row["seed"])
+        den = float(row["denominator"])
         require(
             key in index
-            and float(row["denominator"]) > 0
+            and 0 < den < math.inf
+            and (den * (2 if key[0] == "highschool2013" else 1)).is_integer()
             and 0 < float(row["mrr"]) <= 1
             and math.isclose(
-                float(row["weighted_sum"]) / float(row["denominator"]),
-                float(row["mrr"]),
-                rel_tol=1e-14,
-            ),
+                float(row["weighted_sum"]) / den, float(row["mrr"]), rel_tol=1e-14
+            )
+            and str(row["selected"]) in ("0", "1"),
             (key, "validation MRR"),
         )
         by_key.setdefault(key, []).append(row)
+    require(
+        set(by_key) == {k for k, r in index.items() if r.get("selected_epoch")},
+        "recorded checkpoint histories",
+    )
+    strides = {}
     for key, epochs in by_key.items():
-        selected = [e for e in epochs if e["selected"] == "1"]
+        d, m, _ = key
         r = index[key]
+        steps = strides.setdefault((d, m), int(epochs[0]["step"]))
+        if splits is not None:
+            prefix = int(routes[d, m]["pca_groups"])
+            groups = int(parts[d, "train"]["groups"]) - prefix
+            require(
+                (prefix > 0 if (d, m) == ("wikipedia", "M0") else prefix == 0)
+                and groups > 0
+                and steps == (groups + 3) // 4
+                and float(r["validation_denominator"])
+                <= int(parts[d, "validation"]["events"]),
+                (key, "recorded checkpoint support"),
+            )
+        # Patience one fixes the first stopping epoch, even if a later score
+        # would exceed every earlier value. A tie ends the sequence too.
+        scores = [float(e["mrr"]) for e in epochs]
+        winner = next(
+            (i for i, (a, b) in enumerate(itertools.pairwise(scores), 1) if b <= a),
+            len(scores),
+        )
         require(
-            len(selected) == 1
-            and [int(e["epoch"]) for e in epochs] == list(range(1, len(epochs) + 1))
-            and len(epochs) == min(10, int(r["selected_epoch"]) + 1)
-            and all(e["denominator"] == r["validation_denominator"] for e in epochs)
-            and selected[0] == max(epochs, key=lambda e: float(e["mrr"]))
-            and selected[0]["epoch"] == r["selected_epoch"]
-            and selected[0]["mrr"] == r["validation_mrr"]
-            and selected[0]["denominator"] == r["validation_denominator"],
+            1 <= winner <= 10
+            and len(epochs) == min(winner + 1, 10)
+            and steps > 0
+            and all(
+                int(e["epoch"]) == i
+                and int(e["step"]) == i * steps
+                and int(e["selected"]) == (i == winner)
+                and float(e["denominator"]) == float(r["validation_denominator"])
+                for i, e in enumerate(epochs, 1)
+            )
+            and winner == int(r["selected_epoch"])
+            and scores[winner - 1] == float(r["validation_mrr"]),
             (key, "recorded checkpoint"),
         )
     return by_key

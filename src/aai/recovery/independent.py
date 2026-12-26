@@ -163,7 +163,7 @@ def _diagnosis(worker):
     )
 
 
-def _comparison(store):
+def _comparison(store, *, release=None, decision=None):
     rows = [r for r in commands.verify(store, _BLOCK) if r["eligible"]]
     require(
         len(rows) == 4
@@ -172,6 +172,9 @@ def _comparison(store):
         and all(r["audit"] for r in rows),
         "missing or ineligible preselected comparison",
     )
+    if store.branch == "independent":
+        for row in rows:
+            fields(row, release=release, decision=decision, publication="independent")
     return {r["slot"]: r["semantic"] for r in rows}
 
 
@@ -372,6 +375,23 @@ def _restored_trace(store):
 def run(root, *, release, decision):
     """Run the separately authorized M2 block against the restored evidence."""
     store = Store(root, "production", exercise=True)
+    from ..fleet.deadline import guarded
+
+    grant = gates.grant(store, _BLOCK, release, decision, time_ns(), live=True)
+    close = grant["deadline_ns"]
+    stop = close - grant["reserve_ns"]
+    return guarded(
+        lambda: _exercise(store, release, decision, stop), stop, close, sessions=True
+    )
+
+
+def _exercise(store, release, decision, stop):
+    def current():
+        grant = gates.grant(store, _BLOCK, release, decision, time_ns(), live=True)
+        require(grant["deadline_ns"] - grant["reserve_ns"] == stop, "changed cutoff")
+
+    root = store.root
+    current()
     with store.writer("exercise"), store.cost("physical recovery"):
         with host.shared(root):
             isolation = authorize(store)
@@ -381,24 +401,63 @@ def run(root, *, release, decision):
             gates.check(
                 store, case, inputs.ready(store, case), active=True, release=release
             )
-            require(not store.has("outcome"), "exercise already complete")
+            require(
+                not store.has("outcome") and not store.has("completion"),
+                "exercise outcome already recorded",
+            )
         again = commands.execute(store, _BLOCK, release=release, decision=decision)
         if again:
             return {"status": "disturbed", "replacement_requires_new_grant": True}
         with host.shared(root):
-            comparison = _comparison(store)
+            current()
+            comparison = _comparison(store, release=release, decision=decision)
             require(
                 comparison == receipt["inventory"]["comparison"]
                 and isolation == authorize(store),
                 "policy recovery or isolation differs",
             )
-            return store.put(
-                "outcome",
-                {
-                    "restored": digest(receipt),
-                    "trace": trace_id,
-                    "release": release,
-                    "comparison": comparison,
-                    "completed_ns": time_ns(),
-                },
+            current()
+            payload = {
+                "restored": digest(receipt),
+                "trace": trace_id,
+                "release": release,
+                "decision": decision,
+                "comparison": comparison,
+                "completed_ns": time_ns(),
+                "cutoff_ns": stop,
+            }
+            pin = store.put("outcome", payload)
+            # Only attest durability after both file and directory synchronization.
+            current()
+            store.put(
+                "completion", {"outcome": digest(payload), "durable_ns": time_ns()}
             )
+            completed(store)
+            return pin
+
+
+def completed(store):
+    """Read an independent comparison. An outcome alone is partial evidence."""
+    require(store.branch == "independent", "not a detached comparison")
+    receipt = store.get("completion")
+    payload = store.get("outcome")
+    fields(receipt, outcome=digest(payload))
+    grant = gates.grant(
+        store,
+        _BLOCK,
+        payload["release"],
+        payload["decision"],
+        receipt["durable_ns"],
+        live=False,
+    )
+    stop = grant["deadline_ns"] - grant["reserve_ns"]
+    require(
+        stop == payload["cutoff_ns"]
+        and payload["completed_ns"] <= receipt["durable_ns"] < stop
+        and all(
+            (store.base / key).stat().st_ctime_ns < stop
+            for key in ("outcome", "completion")
+        ),
+        "late detached receipt",
+    )
+    return payload

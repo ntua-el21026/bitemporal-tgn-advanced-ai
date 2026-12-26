@@ -345,6 +345,9 @@ def grant(store, key, seal, decision, at, *, live):
         )
     else:
         isolation = store.get("isolation")
+        fields(scope, branch="independent", model="M2", namespace=store.namespace)
+        if live:
+            fields(scope, clock=store.clock(), host=host._boot(), version=store.version)
         require(
             key == "R08/1"
             and digest(isolation) == scope["isolation"]
@@ -356,7 +359,7 @@ def grant(store, key, seal, decision, at, *, live):
             proof["cut"]["assessment"] == scope["assessment"],
             "changed independent assessment",
         )
-        windows = [isolation["expires_ns"], proof["stop_ns"]]
+        windows = [isolation["expires_ns"], proof["expires_ns"], proof["stop_ns"]]
     if "bounded" in proof:
         require(key in proof["bounded"]["keys"], "unapproved initial observation")
         deadline = min(deadline, proof["bounded"]["stop_ns"])

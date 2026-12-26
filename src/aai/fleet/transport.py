@@ -19,7 +19,7 @@ from ..journal import Journal, atomic, encode, physical, pin, sync_directory
 from ..lineage import fields, pins
 from ..plan import plan
 from ..readback import canonical
-from ..recovery import commands, host, inputs
+from ..recovery import acceptance, commands, host, inputs
 from ..recovery.store import Store
 
 _meters = ContextVar("transfer_meter", default=None)
@@ -460,6 +460,8 @@ def recovery(root, job, grant, namespace, receipt):
     return (
         count,
         {
+            "number": index,
+            "accounting": acceptance.accounting(last),
             "attempts": {r["slot"]: r["attempt"] for r in last},
             "block": last[0]["block_id"],
             "reservation": last[0]["reservation"],

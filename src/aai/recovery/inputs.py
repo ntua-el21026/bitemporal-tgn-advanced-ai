@@ -10,6 +10,7 @@ from ..evidence import read
 from ..lineage import digest, fields
 from ..readback import Event
 from . import workload
+from .ledger import warm_roles
 
 ROUTES = {"M1": ("collegemsg", "M1", 27611), "M2": ("mooc", "M2", 27611)}
 
@@ -47,6 +48,7 @@ def _materialize(store, case):
         "config": case.op.op.config,
         "initial": sha256(blob).hexdigest(),
         "events": [asdict(e) for e in case.events[:2049]],
+        "warm_roles": warm_roles(case),
         "bounds": [asdict(e) for e in (case.warmup[0], case.warmup[-1])],
     }
 
@@ -78,6 +80,7 @@ def projection(store, model):
         catalog=tuple(row["catalog"]),
         nodes=row["nodes"],
         warmup=tuple(map(_event, row["bounds"])),
+        warm_roles=row["warm_roles"],
         events=tuple(map(_event, row["events"])),
         config=row["config"],
         initial=row["initial"],

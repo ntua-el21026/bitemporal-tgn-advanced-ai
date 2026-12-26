@@ -86,6 +86,59 @@ def compile_plan(development=False):
     return graph
 
 
+def _isolated_floor(graph, study, units):
+    """Minimum applications from group indices and the largest legal delay."""
+    parts, depths = Counter(), Counter()
+    for task in graph.values():
+        if task["family"] != "isolated":
+            continue
+        u = units[task["unit"]]
+        stream = study.spec["streams"][u.dataset]
+        require(u.dataset == "collegemsg", "isolated calendar")
+        d = (
+            0
+            if u.regime in study.spec["diagnosis"]["baseline_controls"]
+            else stream[u.regime.split("/")[-1]]["d"]
+        )
+        parent = graph[u.parents[0]]["groups"]
+        children = task["groups"]
+        r = children[-1]
+        cut = bisect_left(parent, r)
+        p = parent[cut - 1] if cut else 0
+        h = parent[cut] if cut < len(parent) else 0
+        charge = {
+            "canonical": 2 * r + 3 * max(0, r - d) + max(0, p - d),
+            "successor_CA": max(0, h - d),
+            "insertions": 2 * sum(max(0, j - p - d) for j in children),
+            "continuations": 2 * len(children) * max(0, h - p - d),
+        }
+        parts.update(charge)
+        depths[str(d)] += sum(charge.values())
+    return {
+        "by_role": dict(parts),
+        "by_delay_ticks": dict(depths),
+        "total": parts.total(),
+    }
+
+
+def _witness_floor(study):
+    """Group and query checks only. The cold oracle and setup are additional."""
+    result = {}
+    for mode, copies, per_group in (
+        ("minimal", 20, 5),
+        ("profile", 4, 5),
+        ("audit", 24, 11),
+    ):
+        calls = visits = 0
+        for row in study.recovery:
+            stream = study.spec["streams"][row["dataset"]]
+            n = copies * (per_group * row["groups"] + 2 * row["queries"])
+            calls += n
+            visits += n * (stream["train"] + stream["validation"])
+        result[mode] = {"calls": calls, "warm_entry_visits": visits}
+    return result
+
+
 def structural():
     graph = compile_plan()
     study = read_design()
@@ -124,7 +177,13 @@ def structural():
                 == tuple(positions(study, unit, False)),
                 "lost or duplicated child",
             )
+    isolated = _isolated_floor(graph, study, units)
+    combined = isolated["total"] + 12 * lower
     return workload.inventory(study) | {
+        "isolated_application_floor": isolated,
+        "isolated_and_A_application_floor": combined,
+        "isolated_and_A_minimum_per_second_if_alone": combined / (120 * 3600),
+        "recovery_witness_floor": _witness_floor(study),
         "n03_assignments": len(groups),
         "n04_assignments": len(recovery),
         "n03": 1342,

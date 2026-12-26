@@ -43,13 +43,6 @@ def _save(scope, owner, inputs, reads, writes):
     )
 
 
-def _common(previous, incoming):
-    return next(
-        (i for i, (a, b) in enumerate(zip(previous, incoming, strict=False)) if a != b),
-        min(len(previous), len(incoming)),
-    )
-
-
 class Prefixes:
     """Bounded, process-local capability. No persistent hit or saved answer."""
 
@@ -120,9 +113,9 @@ class Prefixes:
         selected = None
         for saved in old:
             saved.check(scope)
-            first = _common(saved.inputs, inputs)
-            if first == len(saved.inputs):
-                if selected is None or first > len(selected.inputs):
+            size = len(saved.inputs)
+            if size <= len(inputs) and inputs[:size] == saved.inputs:
+                if selected is None or size > len(selected.inputs):
                     selected = saved
             else:
                 m[role + "_incompatible"] += 1

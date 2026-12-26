@@ -11,6 +11,7 @@ from .exposure import controls
 from .figures import BLUE, GOLD, INK, PALE, RULE, TEAL, _legend, _sheet
 from .publication import Edition, open_edition
 from .report import exhibit, note, table, withdraw
+from .statistics import control_issue
 
 
 def sequence():
@@ -145,7 +146,7 @@ _DOMAINS = (
 _STYLES = ((BLUE, "o"), (GOLD, "D"), (TEAL, "^"), ("#663B82", "s"), ("#333333", "X"))
 
 
-def _panel(title, subtitle, panels, dev):
+def _panel(title, subtitle, panels, dev, *, planned=None):
     observed = []
     for x, y, rows in panels:
         labels = {t for a, b, t in rows if a is not None and b is not None}
@@ -213,7 +214,12 @@ def _panel(title, subtitle, panels, dev):
             for label in ax.get_xticklabels():
                 label.set_rotation(32)
                 label.set_horizontalalignment("right")
-        ax.set_title(f"{n:,} of {len(rows):,} defined", loc="left", color=INK, size=10)
+        count = (
+            f"{n:,} of {len(rows):,} defined"
+            if planned is None
+            else f"{len(rows):,} of {planned:,} available · {n:,} defined"
+        )
+        ax.set_title(count, loc="left", color=INK, size=10)
         if "Δ" in yl or "minus" in yl:
             ax.axhline(0, color=INK, lw=0.8, ls="--")
     for ax in axes[len(observed) :]:
@@ -714,7 +720,7 @@ def _panels(tables, fragments=None):
     )
 
 
-def _calendar(study, tables, fragments, *, development=False):
+def _calendar(study, tables, fragments, *, development=False, checks=None):
     """Join verified positions only. Missing children never occupy a calendar row."""
     require(not tables.keys() & fragments.keys(), "duplicate calendar evidence")
     extension = (
@@ -795,8 +801,24 @@ def _calendar(study, tables, fragments, *, development=False):
                 and (development or reg["queries"] == g["offered"]),
                 "calendar support",
             )
+            issue = None
+            if checks is not None and p["family"] == "original":
+                member = f"{p['dataset']}/{p['model']}/{p['training_seed']}"
+                issues = {control_issue(checks, member, "dense", i)}
+                if i not in primary:
+                    issues.add(control_issue(checks, member, "isolated", i))
+                issue = (
+                    "control_failed"
+                    if "control_failed" in issues
+                    else "control_pending"
+                    if "control_pending" in issues
+                    else None
+                )
             yield {
                 "condition": key,
+                "offered": g["offered"],
+                "withheld": issue,
+                "insertion_changed": g.get("insertion_changed") if not issue else None,
                 "family": p["family"],
                 "group": i,
                 "domain": "Original horizon" if i <= max(primary) else "Tail",
@@ -807,8 +829,10 @@ def _calendar(study, tables, fragments, *, development=False):
                 "weight": g["weight"],
                 "dense_gap": g["gap_seconds"],
                 "reference_gap": ref["gap_seconds"],
-                "effect": g["delta"] - ref["delta"] if g["weight"] else None,
-                "state": g["state"] - ref["state"],
+                "effect": g["delta"] - ref["delta"]
+                if g["weight"] and not issue
+                else None,
+                "state": g["state"] - ref["state"] if not issue else None,
             }
 
 
@@ -821,6 +845,7 @@ def schedules(edition, study):
         edition.tables,
         edition.fragments,
         development=edition.namespace == "development",
+        checks=edition.controls,
     )
 
 
@@ -831,6 +856,10 @@ def _calendar_table(rows, study):
         ("Original horizon" if r["group_index"] <= stop else "Tail", r["role"])
         for r in study.extension
     )
+    offered = Counter()
+    for r in study.extension:
+        domain = "Original horizon" if r["group_index"] <= stop else "Tail"
+        offered[domain, r["role"]] += r["queries"]
     design = study.spec["diagnosis"]
     n = len(study.spec["cohort"]["training_seeds"])
     arms = (
@@ -842,7 +871,7 @@ def _calendar_table(rows, study):
         observed = [r[k] for r in items if r[k] is not None]
         return f"{min(observed):g} to {max(observed):g}" if observed else "—"
 
-    data = []
+    data, exposure = [], []
     for family, paths in arms:
         for (domain, role), count in counts.items():
             subset = [
@@ -850,33 +879,65 @@ def _calendar_table(rows, study):
                 for r in rows
                 if (r["family"], r["domain"], r["role"]) == (family, domain, role)
             ]
+            identity = [
+                "Delayed" if family == "original" else "Controls",
+                domain,
+                role.replace("_", " ").title(),
+            ]
+            order = [
+                r["insertion_changed"]
+                for r in subset
+                if r["insertion_changed"] is not None
+            ]
             data.append(
-                [
-                    "Delayed" if family == "original" else "Controls",
-                    domain,
-                    role.replace("_", " ").title(),
-                    "Original" if role == "original" else "Isolated",
+                identity
+                + [
                     f"{len(subset):,} / {paths * count:,}",
-                    f"{sum(r['weight'] for r in subset):,}" if subset else "—",
-                    gaps(subset, "reference_gap"),
-                    gaps(subset, "dense_gap"),
-                    sum(bool(r["window"]) for r in subset),
+                    f"{sum(r['effect'] is not None for r in subset):,}",
+                    f"{sum(r['state'] is not None and r['dense_gap'] is not None for r in subset):,}",
+                    f"{sum(r['offered'] for r in subset):,} / {offered[domain, role] * paths:,}",
+                    sum(r["withheld"] == "control_pending" for r in subset),
+                    sum(r["withheld"] == "control_failed" for r in subset),
                 ]
             )
+            if subset:
+                exposure.append(
+                    identity
+                    + [
+                        f"{sum(order):,} / {len(order):,}" if order else "—",
+                        f"{sum(r['weight'] for r in subset):,}",
+                        gaps(subset, "reference_gap"),
+                        gaps(subset, "dense_gap"),
+                        sum(bool(r["window"]) for r in subset),
+                    ]
+                )
+    columns = ["Paths", "Domain", "Role"]
     table(
-        [
-            "Paths",
-            "Domain",
-            "Role",
-            "Reference",
-            "Matched / planned",
+        columns
+        + [
+            "Available / planned",
+            "ΔMRR defined",
+            "State vs. gap defined",
+            "Offered / planned",
+            "Pending",
+            "Failed",
+        ],
+        data,
+        "All registered paths. Available visits have two verified responses. Offered counts queries at those visits. "
+        "The last two columns count visits withheld for controls. A failure takes precedence.",
+    )
+    table(
+        columns
+        + [
+            "Order changed / checked",
             "Weight",
             "Reference gaps (s)",
             "Dense gaps (s)",
             "In window",
         ],
-        data,
-        "Matched visits include verified fragments. Weight counts eligible queries. Window visits remain in their assigned role.",
+        exposure,
+        "Insertion order compares the complete processed sequence at supported visits. Weight counts eligible queries "
+        "at available visits. Window membership preserves the sampling role.",
     )
 
 
@@ -892,7 +953,21 @@ def figures(edition, study):
             yield name, fig, caption
     data = list(schedules(edition, study))
     if data:
-        subtitle = "Dense minus original or isolated at matched visits. Dotted lines mark windows. Dashes mark sample overlap."
+        paths = {
+            t["parents"][0]
+            for t in (tables | edition.fragments).values()
+            if t["family"] in ("isolated", "dense")
+        }
+        n = len(paths)
+        represented = sum(r["offered"] for r in data)
+        planned = n * (24 if dev else len(study.extension))
+        offered = n * sum(r["queries"] for r in study.extension)
+        queries = (
+            f"{represented:,} offered queries represented"
+            if dev
+            else f"{represented:,} of {offered:,} offered queries represented"
+        )
+        subtitle = f"Dense minus original or isolated · {n:,} observed path{'s' if n != 1 else ''} · {queries}"
 
         def tag(r):
             return (
@@ -917,6 +992,7 @@ def figures(edition, study):
                 ),
             ],
             dev,
+            planned=planned,
         )
         if fig is not None:
             ax = fig.axes[0]
@@ -969,6 +1045,33 @@ def render(edition, study, folder):
         "academic release only",
     )
     _export(figures(edition, study), folder)
+    if unverified := [v for v in edition.progress.values() if "ledger" in v]:
+        table(
+            [
+                "Unverified units",
+                "Group files",
+                "Known starts",
+                "Known failures",
+                "Missing commits",
+                "Units with unknown starts",
+            ],
+            [
+                [
+                    len(unverified),
+                    sum(
+                        r["acquired"]
+                        for r in edition.plan
+                        if r["disposition"] == "unverified"
+                    ),
+                    *(
+                        sum(v[k] for v in unverified if v[k] is not None)
+                        for k in ("starts", "failures", "lost")
+                    ),
+                    sum(v["starts"] is None for v in unverified),
+                ]
+            ],
+            "Predictor admission could not be verified. Ledger counts are lower bounds. No group in these units supplies an outcome.",
+        )
     if edition.fragments:
         table(
             [
@@ -1028,6 +1131,15 @@ def render(edition, study, folder):
                 else " to ".join(map(fmt, row["interval"]))
             )
 
+        def reason(row):
+            counts = Counter(v["reason"] for v in row["grid"])
+            issues = [
+                f"{counts[k]} {k.removeprefix('control_')}"
+                for k in ("control_failed", "control_pending")
+                if counts[k]
+            ]
+            return " · ".join(issues) or row["reason"].replace("_", " ").capitalize()
+
         for schedule in ("original", "isolated", "dense"):
             table(
                 [
@@ -1067,6 +1179,7 @@ def render(edition, study, folder):
                     "Endpoint",
                     "Domain",
                     "Complete / 25",
+                    "Reason",
                     "Missing mass",
                     "Mean bounds",
                 ],
@@ -1077,6 +1190,7 @@ def render(edition, study, folder):
                         r["endpoint"],
                         r.get("domain") or "—",
                         sum(v["reason"] is None for v in r["grid"]),
+                        reason(r),
                         fmt(sum(v["missing_mass"] for v in r["grid"]))
                         if r["bounds"]
                         else "Unknown",
@@ -1088,7 +1202,8 @@ def render(edition, study, folder):
                     if r["schedule"] == schedule and r["point"] is None
                 ],
                 schedule.title()
-                + " · incomplete cells. Missing mass sums across seed pairs. Bounds apply to the mean.",
+                + " · incomplete cells. Control failures and pending checks count seed pairs, with failures first. "
+                "Missing mass sums across seed pairs. Bounds apply to the mean.",
             )
 
 
@@ -1108,7 +1223,9 @@ def coverage(edition):
         subset = [r for r in edition.plan if r["family"] == family]
         c = Counter(r["disposition"] for r in subset)
         reason = (
-            "No admitted predictor"
+            "Unverified progress"
+            if c["unverified"]
+            else "No admitted predictor"
             if not any(r["admitted"] for r in edition.members)
             else (
                 "Incomplete observations"
@@ -1123,7 +1240,7 @@ def coverage(edition):
             counts[family],
             sum(r["acquired"] > 0 for r in subset),
             c["valid"],
-            c["failed"],
+            c["failed"] + c["unverified"],
             c["missing"] + c["partial"],
             c["undefined"] + c["absent"],
             reason,

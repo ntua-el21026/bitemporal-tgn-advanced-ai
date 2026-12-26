@@ -14,6 +14,7 @@ from .evidence import (
     BULK,
     ERRORS,
     KEY,
+    LOCAL,
     ROLES,
     STAGES,
     SUSPENSION,
@@ -27,13 +28,14 @@ from .evidence import (
     read,
     save,
     source,
+    source_editions,
     table,
     unique,
     withheld_source,
     write_if_changed,
 )
 from .lineage import Target
-from .sources import FREEZE
+from .sources import FREEZE, _digest
 
 Member = tuple[str, str, int]
 
@@ -238,6 +240,7 @@ class Controlled:
         self.stores = Stores(tuple(stores), archive["objects"])
         self.campaign = archive["campaign"]
         self.streams = {}
+        self.heuristics = {}
 
     def task(self, stage, key, route, parents):
         name = stage + "/" + key
@@ -291,7 +294,10 @@ class Controlled:
             root = self.index.root / "sources"
             src = source(None, root, dataset, self.freeze["datasets"][dataset])
             task = self.task("heuristics", dataset, dataset, [])
-            references, *_ = auxiliary({task["id"]: task}, self.stores, {dataset: src})
+            references, _, rows, _ = auxiliary(
+                {task["id"]: task}, self.stores, {dataset: src}
+            )
+            self.heuristics[dataset] = rows
             self.streams[dataset] = (*src, references.get(dataset))
         else:
             require(
@@ -387,27 +393,56 @@ def refresh(index: Index, requested: list[Member], stores: list[Path], output: P
     )
     require(output.resolve() == index.root / "evidence/n02", "controlled tables only")
     output.mkdir(mode=0o700, exist_ok=True)
-    for path in Path("results/n02").glob("*.csv"):
-        if not (output / path.name).exists():
-            write_if_changed(output / path.name, path.read_bytes(), True)
     directory = index.root / "evidence"
+    public = Path("results/n02")
     reader = Controlled(index, stores)
-    epochs = [
-        r for r in csv_rows(output / "epochs.csv") if identity(r) not in requested
-    ]
-    missing = [
-        r for r in csv_rows(directory / "missing.csv") if identity(r) not in requested
-    ]
+    updated = set(requested)
+    epochs = []
     for ident in requested:
         target, item, _, history = reader.inspect(ident, inventory_only=True)
         index.inventory["targets"][target.identity] = item
         epochs.extend(history)
+
+    # A member refresh reissues a whole table. Check every source once, even
+    # when none of its members required payload inspection during this refresh.
+    issued = {
+        name: csv_rows(Path("results/n01") / f"{name}.csv")
+        for name in ("sources", "splits")
+    }
+    editions, problems = source_editions(
+        index.root / "sources",
+        {k[0] for k in index.ids},
+        issued,
+        datasets=reader.freeze["datasets"],
+    )
+    for ds, (stream, _, _) in reader.streams.items():
+        require(
+            ds not in editions or editions[ds] == _digest(stream.source),
+            "source changed during refresh",
+        )
+    previous = index.inventory.get("source_summaries", editions)
+    changed = {ds for ds in editions if previous.get(ds) != editions[ds]}
+    missing = []
+    for ident in sorted(index.ids):
+        ds = ident[0]
+        item = index.row(ident)
+        if ds in problems or (ds in changed and ident not in updated):
+            problem = problems.get(ds, "invalid")
+            flags = project(
+                item["observation"],
+                f"{KEY} baseline diagnosis recovery trained s0 pcore complete {LOCAL}",
+            )
+            item["observation"] = withheld_source(flags, problem)
+            item["failures"] = [f for f in item["failures"] if f[0] != "source"] + [
+                ["source", "current_summary", problem]
+            ]
+            updated.add(ident)
         for stage, name, reason in item["failures"]:
             loc = item["files"].get(stage, {}).get(name, {})
             missing.append(
                 {
                     **project(item["observation"], KEY),
-                    "role": index.dependencies(ident)[-1],
+                    "role": (index.dependencies(ident) or ["inventory"])[-1],
                     "stage": stage,
                     "item": name,
                     "reason": reason,
@@ -415,10 +450,36 @@ def refresh(index: Index, requested: list[Member], stores: list[Path], output: P
                     "bytes": loc.get("bytes"),
                 }
             )
+
+    def prior(name):
+        path = output / name
+        return csv_rows(path if path.is_file() else public / name)
+
+    epochs = [r for r in epochs if r["dataset"] in editions]
+    epochs.extend(r for r in prior("epochs.csv") if identity(r) not in updated)
+    heuristics = [
+        r
+        for r in prior("heuristics.csv")
+        if r["dataset"] in editions
+        and r["dataset"] not in changed
+        and r["dataset"] not in reader.heuristics
+    ]
+    for ds, fresh in reader.heuristics.items():
+        if ds in editions:
+            heuristics.extend(fresh)
+    index.inventory["source_summaries"] = editions
     index.inventory["stores"] = list(map(str, reader.stores.roots))
-    save(directory / "inventory.json", index.inventory)
     write_if_changed(
         directory / "missing.csv", table("missing", sorted(missing, key=identity)), True
+    )
+    for name in ("components.csv", "recipes.csv", "native.csv"):
+        if not (output / name).exists():
+            write_if_changed(output / name, (public / name).read_bytes(), True)
+    write_if_changed(
+        output / "heuristics.csv",
+        table(
+            "heuristics", sorted(heuristics, key=lambda r: (r["dataset"], r["method"]))
+        ),
     )
     rows = [index.row(k)["observation"] for k in sorted(index.ids)]
     write_if_changed(
@@ -429,6 +490,7 @@ def refresh(index: Index, requested: list[Member], stores: list[Path], output: P
     write_if_changed(
         output / "pairs.csv", table("pairs", pair_table(index.study, rows))
     )
+    save(directory / "inventory.json", index.inventory)
 
 
 def _refresh_members(root, members, stores):

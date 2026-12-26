@@ -215,6 +215,10 @@ def current_summary(sources: Path, name: str, design=Path("design")):
     index = read(sources / "index.json")
     register = source_design(design)
     fields(index, design=register["spec"]["id"], freeze_sha256=FREEZE)
+    return _summary(sources, name, index, _digest(register))
+
+
+def _summary(sources, name, index, design_pin):
     leaf = name + ".json"
     require(
         isinstance(index["sources"], list)
@@ -224,7 +228,7 @@ def current_summary(sources: Path, name: str, design=Path("design")):
         f"no current N01 success for {name}",
     )
     previous = read(sources / leaf)
-    fields(previous["identity"], freeze_sha256=FREEZE, design=_digest(register))
+    fields(previous["identity"], freeze_sha256=FREEZE, design=design_pin)
     tables = previous["tables"]
     require(
         previous["summary_sha256"] == _digest(tables)
@@ -241,6 +245,39 @@ def current_summary(sources: Path, name: str, design=Path("design")):
             "source edition",
         )
     return previous
+
+
+def source_editions(sources, names, issued, *, datasets=None):
+    """Check all reused streams against one N01 edition without opening payloads."""
+    index = read(sources / "index.json")
+    register = source_design()
+    fields(index, design=register["spec"]["id"], freeze_sha256=FREEZE)
+    design_pin = _digest(register)
+    editions, problems = {}, {}
+    for name in sorted(names):
+        try:
+            scan = _summary(sources, name, index, design_pin)
+            # A legacy inventory need not have stored per-stream commitments.
+            # In either case reconcile the actual N01 rows used in this edition.
+            for table_name in ("sources", "splits"):
+                rows = [
+                    {k: str(v) for k, v in row.items()}
+                    for row in scan["tables"][table_name]
+                ]
+                require(
+                    rows == [r for r in issued[table_name] if r["dataset"] == name],
+                    "inconsistent N01 tables",
+                )
+            if datasets is not None:
+                fields(scan["identity"], manifest=datasets[name]["manifest_sha256"])
+                Stream(name, datasets[name], scan).check_population()
+            editions[name] = _digest(scan)
+        except ERRORS as error:
+            problems[name] = (
+                "missing" if isinstance(error, FileNotFoundError) else "invalid"
+            )
+    require(index == read(sources / "index.json"), "N01 changed during assessment")
+    return editions, problems
 
 
 def source(
@@ -822,6 +859,7 @@ def report(
         "custody": SUSPENSION,
         "stores": list(map(str, stores.roots)),
         "source_indexes": str(sources.resolve()),
+        "source_summaries": {d: _digest(st.source) for d, (st, _) in streams.items()},
         "registry": str(custody.resolve()),
         "freeze_directory": str(freeze.resolve()),
         "counts": dict(Counter(t["state"] for t in tasks.values())),

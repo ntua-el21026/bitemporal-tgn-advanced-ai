@@ -6,6 +6,7 @@ import io
 import json
 import struct
 import zlib
+from array import array
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
@@ -46,15 +47,62 @@ def history_files(root=None, *, snapshot=None):
             path = folder / (name + ".csv")
             files[folder.name + "/" + path.name] = path.read_bytes()
     if root is not None:
-        from .evidence import read, table
+        from .design import read_design
+        from .evidence import METRICS, pair_table, read, source_editions, table
 
-        inventory = read(root / "evidence/inventory.json")
+        directory = root / "evidence"
+        require(
+            not (directory / "pending-import.json").exists()
+            and not (directory / "pending-refresh.json").exists(),
+            "unfinished historical assessment",
+        )
+        inventory = read(directory / "inventory.json")
         observed = [r["observation"] for r in inventory["targets"].values()]
         actual = table(
             "targets",
             sorted(observed, key=lambda r: (r["dataset"], r["model"], r["seed"])),
         )
         require(actual == files["n02/targets.csv"], "stale controlled target inventory")
+        study = read_design()
+        issued = {
+            name: history_rows(files, f"n01/{name}.csv")
+            for name in ("sources", "splits")
+        }
+        index = analysis.targets(
+            study, history_rows(files, "n02/targets.csv"), issued["sources"]
+        )
+        current, _ = source_editions(root / "sources", {k[0] for k in index}, issued)
+        # A recovered source can remain withheld until its members are reassessed.
+        editions = inventory.get("source_summaries", current)
+        require(
+            all(ds in current and current[ds] == pin for ds, pin in editions.items()),
+            "changed N01 edition",
+        )
+        for (ds, _, _), r in index.items():
+            if ds not in editions:
+                require(
+                    r["metric_status"] == r["input_status"] in {"missing", "invalid"}
+                    and not r["source_local"]
+                    and not r["selected_epoch"]
+                    and not r["validation_mrr"]
+                    and not r["validation_denominator"]
+                    and not any(r[k] for k in METRICS.split()),
+                    "stale controlled source",
+                )
+        require(
+            all(
+                r["dataset"] in editions
+                for r in history_rows(files, "n02/heuristics.csv")
+            )
+            and table("pairs", pair_table(study, observed)) == files["n02/pairs.csv"],
+            "stale historical comparison",
+        )
+        analysis.selection_checks(
+            history_rows(files, "n02/epochs.csv"),
+            index,
+            splits=issued["splits"],
+            recipes=history_rows(files, "n02/recipes.csv"),
+        )
     return files
 
 
@@ -99,6 +147,97 @@ def _unit(u, study):
     }
 
 
+def _check_progress(study, unit, row, progress, groups, development):
+    """Check surviving attempts and isolated failures separately from outcomes."""
+    disposition = row.get("disposition", "missing")
+    if disposition == "unverified":
+        require(isinstance(progress, dict), "missing unverified attempt evidence")
+        starts = progress["starts"]
+        require(
+            not row["verified"]
+            and set(progress) == {"starts", "failures", "lost", "ledger"}
+            and (
+                starts is None
+                and progress["ledger"] in ("missing", "invalid")
+                and progress["failures"] is None
+                and progress["lost"] is None
+                and (row["acquired"] or progress["ledger"] == "invalid")
+                or type(starts) is int
+                and starts > 0
+                and progress["ledger"] == "authenticated"
+                and type(progress["failures"]) is int
+                and 0 <= progress["failures"] <= starts
+                and type(progress["lost"]) is int
+                and progress["lost"] >= 0
+            ),
+            "unverified attempt evidence",
+        )
+    elif progress is not None:
+        bad = progress["failed_children"]
+        require(
+            set(progress) == {"failed_children"}
+            and unit.family == "isolated"
+            and disposition == "partial"
+            and bad
+            and sorted(set(bad)) == bad
+            and all(type(g) is int for g in bad)
+            and set(bad) <= set(positions(study, unit, development))
+            and not set(bad).intersection(g["group"] for g in groups),
+            "invalid child failure scope",
+        )
+
+
+def _controls(study, units, status, tables, fragments, evidence, development):
+    """Derive the two checks per member and calendar from reviewed units only."""
+    result = {}
+    observed = tables | fragments
+    require(set(evidence) <= units.keys(), "foreign progress record")
+    for key, unit in units.items():
+        row = status.get(key, {})
+        disposition = row.get("disposition", "missing")
+        progress = evidence.get(key, {})
+        _check_progress(
+            study,
+            unit,
+            row,
+            evidence.get(key),
+            observed.get(key, {}).get("groups", ()),
+            development,
+        )
+        if unit.family == "dense" and key in observed:
+            (parent,) = unit.parents
+            other = replace(unit, family="isolated").key
+            common = {
+                g["group"]
+                for k in (parent, other)
+                for g in observed.get(k, {}).get("groups", ())
+            }
+            for g in observed[key]["groups"]:
+                change = g["insertion_changed"]
+                require(
+                    type(change) is bool if g["group"] in common else change is None,
+                    "insertion comparison support",
+                )
+        if unit.regime not in study.spec["diagnosis"]["baseline_controls"]:
+            continue
+        scope = result.setdefault(unit.member, {}).setdefault(unit.schedule, {})
+        unresolved = "failed" if disposition in ("failed", "unverified") else "pending"
+        if unit.schedule == "isolated":
+            verified = {g["group"] for g in observed.get(key, {}).get("groups", ())}
+            failed = set(progress.get("failed_children", ()))
+            for i in positions(study, unit, development):
+                scope.setdefault(i, {})[unit.regime] = (
+                    "verified"
+                    if i in verified
+                    else "failed"
+                    if i in failed
+                    else unresolved
+                )
+        else:
+            scope[unit.regime] = "verified" if key in tables else unresolved
+    return result
+
+
 def _write(
     study,
     units,
@@ -111,7 +250,18 @@ def _write(
     *,
     root=None,
     fragments=None,
+    evidence=None,
 ):
+    evidence = evidence or {}
+    controls = _controls(
+        study,
+        units,
+        status,
+        tables,
+        fragments or {},
+        evidence,
+        namespace == "development",
+    )
     prior = history_files(root if namespace == "production" else None)
     if namespace == "production":
         from .statistics import reconcile
@@ -123,6 +273,7 @@ def _write(
             fragments or {},
             intervals,
             history_rows(prior, "n01/sources.csv"),
+            controls=controls,
         )
     elif namespace == "development":
         from .derivatives import check_displays
@@ -153,6 +304,8 @@ def _write(
     estimates = {"tables": tables, "grids": intervals}
     if fragments:
         estimates["fragments"] = fragments
+    if evidence:
+        estimates["progress"] = evidence
     files["estimates.json"] = packed(estimates)
     manifest = {
         "schema": "aai-edition-v1",
@@ -202,6 +355,8 @@ class Edition:
                         self.tables,
                         self.fragments,
                         self.grids,
+                        self.progress,
+                        self.controls,
                     ]
                 ),
             ),
@@ -257,7 +412,10 @@ def open_edition(
 
     tables = json.loads(read("estimates.json"), object_pairs_hook=unique)
     e.fragments = tables.get("fragments", {})
-    require(set(tables) <= {"tables", "grids", "fragments"}, "extra derivatives")
+    e.progress = tables.get("progress", {})
+    require(
+        set(tables) <= {"tables", "grids", "fragments", "progress"}, "extra derivatives"
+    )
     e.tables, e.grids = tables["tables"], tables["grids"]
     units = plan(study)
     approved = set()
@@ -288,7 +446,16 @@ def open_edition(
         )
         require(
             row["disposition"]
-            in {"valid", "absent", "undefined", "missing", "partial", "failed"}
+            in {
+                "valid",
+                "absent",
+                "undefined",
+                "missing",
+                "partial",
+                "failed",
+                "unverified",
+            }
+            and (row["disposition"] != "unverified" or u.member not in approved)
             and (row["verified"] == 0)
             == (u.key not in e.tables and u.key not in e.fragments)
             and (row["disposition"] != "missing" or row["acquired"] == 0),
@@ -388,6 +555,15 @@ def open_edition(
         ),
         "observations in design",
     )
+    e.controls = _controls(
+        study,
+        units,
+        {r["unit"]: r for r in e.plan},
+        e.tables,
+        e.fragments,
+        e.progress,
+        development,
+    )
     if e.namespace == "production":
         from .statistics import reconcile
 
@@ -398,6 +574,7 @@ def open_edition(
             e.fragments,
             e.grids,
             history_rows(prior, "n01/sources.csv"),
+            controls=e.controls,
         )
     else:
         from .derivatives import check_displays
@@ -406,7 +583,18 @@ def open_edition(
         check_displays(e.tables, e.fragments)
     e._seal = (
         id(e),
-        digest([e.namespace, e.members, e.plan, e.tables, e.fragments, e.grids]),
+        digest(
+            [
+                e.namespace,
+                e.members,
+                e.plan,
+                e.tables,
+                e.fragments,
+                e.grids,
+                e.progress,
+                e.controls,
+            ]
+        ),
     )
     return e
 
@@ -485,6 +673,7 @@ class _Review:
     tables: dict = field(default_factory=dict)
     fragments: dict = field(default_factory=dict)
     post: dict = field(default_factory=dict)
+    evidence: dict = field(default_factory=dict)
 
     def reject(self, u, error, child=None):
         self.withheld.add(u.key if child is None else (u.key, child))
@@ -516,7 +705,7 @@ def _reconcile(journal, unit, history, series, complete, child=None):
                 fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
 
-def _isolated(worker, u, cache, review, history, files):
+def _isolated(worker, u, cache, review, history, files, orders):
     """Each child has its own predecessor, attempt history and failure scope."""
     from . import acquire
     from .worker import Series
@@ -537,13 +726,30 @@ def _isolated(worker, u, cache, review, history, files):
             require((g in files) == (g in child.pins), "missing child commit")
         except _INVALID as exc:
             review.reject(u, exc, g)
+            review.evidence.setdefault(u.key, {"failed_children": []})[
+                "failed_children"
+            ].append(g)
             continue
+        if orders is not None and g in child.pins:
+            orders[g] = array("q", child.boundaries[g]["cursor"]["processed"])
         result.pre.extend(child.pre)
         result.post.extend(child.post)
         result.exposures.extend(child.exposures)
         result.pins.update(child.pins)
         result.attempts.update(child.attempts)
     return result
+
+
+def _compare_orders(record, series, parent, orders):
+    """Compare verified physical ID sequences at the same post-ingestion cut."""
+    for g in record["groups"]:
+        i = g["group"]
+        actual = array("q", series.boundaries[i]["cursor"]["processed"])
+        if i in parent.boundaries:
+            changed = actual != array("q", parent.boundaries[i]["cursor"]["processed"])
+        else:
+            changed = actual != orders[i] if i in orders else None
+        g["insertion_changed"] = changed
 
 
 def _review_member(worker, owned, review, *, dispatch=False):
@@ -553,6 +759,8 @@ def _review_member(worker, owned, review, *, dispatch=False):
     study, j = worker.study, worker.journal
     development = j.namespace == "development"
     cache = {}
+    # Plan order visits the isolated children immediately before their dense sibling.
+    orders = {}
     for u in owned:
         folder = j.folder(u)
         if not folder.exists():
@@ -574,7 +782,16 @@ def _review_member(worker, owned, review, *, dispatch=False):
             )
             histories = attempts(j, u)
             if u.family == "isolated":
-                series = _isolated(worker, u, cache, review, histories, files)
+                orders = {u.parents[0]: {}}
+                series = _isolated(
+                    worker,
+                    u,
+                    cache,
+                    review,
+                    histories,
+                    files,
+                    None if dispatch else orders[u.parents[0]],
+                )
             else:
                 require(set(histories) <= {None}, "unexpected child history")
                 series = worker.read(u, cache, partial=True)
@@ -593,6 +810,13 @@ def _review_member(worker, owned, review, *, dispatch=False):
                 elif series.post:
                     review.fragments[u.key] = _record(
                         series, study, u, cache, partial=True
+                    )
+                if series.post and u.family == "dense":
+                    _compare_orders(
+                        (review.tables if complete else review.fragments)[u.key],
+                        series,
+                        cache[u.parents[0]],
+                        orders.pop(u.parents[0], {}),
                     )
                 if series.post and u.family in ("original", "isolated", "dense"):
                     review.post[u] = [compact(g) for g in series.post]
@@ -616,6 +840,9 @@ def _review_member(worker, owned, review, *, dispatch=False):
             review.tables.pop(u.key, None)
             review.fragments.pop(u.key, None)
             review.post.pop(u, None)
+            review.evidence.pop(u.key, None)
+            if u.family == "isolated":
+                orders.clear()
             cache.pop(u.key, None)
 
 
@@ -649,6 +876,39 @@ def frontier(worker, keys=None, *, batch=8, limit=32):
         "status": review.status,
         "withheld": review.errors,
     }
+
+
+def _unadmitted(journal, owned, review, cause):
+    """Count surviving evidence without opening, authenticating or scoring a group."""
+    for u in owned:
+        folder = journal.folder(u)
+        if not folder.exists():
+            continue
+        paths = {p for p in folder.iterdir() if p.suffix == ".group"}
+        ledger = folder / "attempts.jsonl"
+        if not paths and not ledger.exists():
+            continue
+        entry = {"ledger": "missing", "starts": None, "failures": None, "lost": None}
+        if ledger.exists():
+            try:
+                rows = [r for h in attempts(journal, u).values() for r in h.values()]
+                require(rows, "empty attempt ledger")
+                committed = {journal.path(u, i) for r in rows for i in r["committed"]}
+                entry.update(
+                    ledger="authenticated",
+                    starts=len(rows),
+                    failures=sum(r["stage"] == "failed" for r in rows),
+                    lost=len(committed - paths),
+                )
+            except _INVALID:
+                entry["ledger"] = "invalid"
+        review.reject(u, cause)
+        review.status[u.key] = {
+            "disposition": "unverified",
+            "acquired": len(paths),
+            "verified": 0,
+        }
+        review.evidence[u.key] = entry
 
 
 def reduce_store(
@@ -699,6 +959,8 @@ def reduce_store(
         first = owned[0]
         ident = first.dataset, first.model, first.training_seed
         if not development and not decision_path(root, ident).exists():
+            if not dispatch:
+                _unadmitted(j, owned, review, "missing admission")
             continue
         try:
             if development:
@@ -710,6 +972,8 @@ def reduce_store(
                 w = Worker(study, open_case(root, ident), j, readonly=True)
         except _INVALID as exc:
             review.errors[member] = str(exc)
+            if not dispatch:
+                _unadmitted(j, owned, review, "unavailable predictor evidence")
             continue
         review.admitted.add(member)
         _review_member(w, owned, review, dispatch=dispatch)
@@ -720,7 +984,16 @@ def reduce_store(
     estimates = []
     if not development:
         sources = history_rows(history_files(root), "n01/sources.csv")
-        estimates = list(grids(study, review.post, sources))
+        controls = _controls(
+            study,
+            units,
+            review.status,
+            review.tables,
+            review.fragments,
+            review.evidence,
+            development,
+        )
+        estimates = list(grids(study, review.post, sources, controls=controls))
     _write(
         study,
         units,
@@ -732,6 +1005,7 @@ def reduce_store(
         ns,
         root=root,
         fragments=review.fragments,
+        evidence=review.evidence,
     )
     return {
         "namespace": ns,

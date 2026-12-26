@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 from time import monotonic_ns, time_ns
 
-from ..design import require
+from ..design import read_design, require
 from ..lineage import digest, fields
 from . import acceptance, gates, host, inputs, service, workload
 from .store import INVALID, Store
@@ -148,11 +148,10 @@ def child(request):
     }
 
 
-def _locations(store, key):
+def _locations(store, key, *, committed=()):
     path = store.base / "attempts" / key
-    if not path.exists():
-        return []
-    found = sorted(p.name for p in path.iterdir() if p.is_dir())
+    names = {p.name for p in path.iterdir() if p.is_dir()} if path.exists() else set()
+    found = sorted(names | {str(i) for i in committed})
     require(
         len(found) <= 3 and found == [str(i) for i in range(len(found))],
         "unexpected block attempts",
@@ -216,6 +215,11 @@ def _run(store, key, slots, scope, reservation, *, decision=None, assignment=Non
             or not slots[0].block
         ):
             return False
+        if store.branch == "independent":
+            require(
+                initial["grant"]["decision"] != decision,
+                "replacement requires a new detached authorization",
+            )
     path = f"attempts/{key}/{len(prior)}"
     idle = reservation.preflight()
     if not idle["development"] and not idle["health"]["valid"]:
@@ -312,9 +316,17 @@ def execute(store, key, *, release=None, decision=None, assignment=None):
         fields(assignment, key=key)
     slots = batches()[key]
     require(store.branch == "primary" or key == "R08/1", "exercise scope")
+    if store.branch == "independent":
+        from ..fleet.deadline import check_session_guard
+
+        grant = gates.grant(store, key, release, decision, time_ns(), live=True)
+        check_session_guard(host.cutoff(grant | {"namespace": store.namespace}))
     with store.writer(key), store.cost(key):
         with host.shared(store.root):
             scope = _scope(store, slots, True, release=release)
+            if store.branch == "independent":
+                require(grant["release"] == scope[3], "changed exercise release")
+                gates.grant(store, key, scope[3], decision, time_ns(), live=True)
             if slots[0].audit:
                 _reference(store, scope[0])
         while True:
@@ -466,8 +478,73 @@ def _failure(row, reason):
     row.update(status="failed", reason=reason, eligible=False)
 
 
-def _records(store, key, slots, cache, proposal):
-    paths = _locations(store, key)
+def _disposition(store, row, record, slot, *, ticket, present):
+    """Report published progress separately from what can be verified now."""
+    output = record["output"]
+    attempted = output["attempts"][slot.key]
+    accepted = slot.key in output["eligible"]
+    status = output.get("accounting", {}).get(slot.key, {})
+    reason = output["excluded"].get(slot.key)
+    row["generation"] = record["generation"]
+    row["disposition"] = {
+        "publication": record["status"],
+        "qualified": accepted,
+        "reason": reason,
+        "physical": present,
+        "authenticated_ticket": ticket,
+        **status,
+    }
+    if (
+        status.get("started")
+        or accepted
+        or (record["status"] == "accepted" and slot.position is not None)
+    ):
+        row["started"] = True
+    if status.get("audit_attempted") or (accepted and slot.audit):
+        row["audit_attempted"] = True
+    if "reservation" in row:
+        require(
+            row["attempt"] == attempted
+            and row["block_id"] == output["block"]
+            and row["reservation"] == output["reservation"],
+            "physical attempt contradicts signed identity",
+        )
+    else:
+        row.update(
+            attempt=attempted,
+            block_id=output["block"],
+            reservation=output["reservation"],
+        )
+    if record["status"] == "accepted" and row["actual_position"] is None:
+        # A committed bracket certifies order, even after losing one receipt.
+        row["actual_position"] = slot.position
+    if (
+        not ticket
+        or row["reason"] in ("missing_operand", "missing_audit")
+        or (
+            row["status"] == "failed"
+            and (accepted or status.get("status") == "complete")
+        )
+    ):
+        row.update(
+            status="evidence_lost", eligible=False, reason=reason or "evidence_lost"
+        )
+    if row["offered"] is None:
+        row["offered"] = status.get("offered")
+        if row["offered"] is None and store.namespace == "production":
+            row["offered"] = (
+                0
+                if slot.role == "native"
+                else next(
+                    r["queries"]
+                    for r in read_design().recovery
+                    if r["schedule"] == slot.schedule
+                )
+            )
+
+
+def _records(store, key, slots, cache, proposal, committed):
+    paths = _locations(store, key, committed=committed)
     if not paths:
         return
     scope_error = None
@@ -496,6 +573,7 @@ def _records(store, key, slots, cache, proposal):
 
     prior = None
     for number, path in enumerate(paths):
+        record = committed.get(number)
         allowed, prior = prior, None
         q = None
         grant = {}
@@ -537,11 +615,15 @@ def _records(store, key, slots, cache, proposal):
                     len(end["receipts"]) == len(slots) and begin["at"] <= end["at"],
                     "block coverage",
                 )
+                observed = {p.name for p in (store.base / path).iterdir() if p.is_dir()}
+                expected = {str(i + 1) for i in range(len(slots))}
                 require(
-                    {p.name for p in (store.base / path).iterdir() if p.is_dir()}
-                    == {str(i + 1) for i in range(len(slots))},
+                    observed == expected or record is not None and observed <= expected,
                     "slot inventory",
                 )
+                if record is not None:
+                    fields(begin, assignment=acceptance.assignment(record["grant"]))
+
                 if not decision["valid"]:
                     disturbed = not end["intrinsic"]
                     if disturbed and slots[0].block:
@@ -553,7 +635,8 @@ def _records(store, key, slots, cache, proposal):
         last = 0
         for pos, slot in enumerate(slots, 1):
             prefix = path + f"/{pos}"
-            if not store.has(prefix + "/ticket") and not (store.base / prefix).exists():
+            present = (store.base / prefix).exists()
+            if record is None and not present:
                 continue
             row = {
                 "slot": slot.key,
@@ -581,6 +664,14 @@ def _records(store, key, slots, cache, proposal):
             }
             rows.append(row)
             if scope_error or q is None:
+                if record is not None:
+                    if not scope_error:
+                        row["offered"] = (
+                            schedule["queries"] if slot.role != "native" else 0
+                        )
+                    _disposition(
+                        store, row, record, slot, ticket=False, present=present
+                    )
                 continue
             row.update(
                 release=seal,
@@ -709,6 +800,10 @@ def _records(store, key, slots, cache, proposal):
             finally:
                 if authenticated and not row["verified_exact"]:
                     _progress(store, w, slot, budget, prefix, ticket, row, source)
+                if record is not None:
+                    _disposition(
+                        store, row, record, slot, ticket=authenticated, present=present
+                    )
         if prior and any(
             r["status"] == "failed" and not (r.get("launch") or {}).get("sync_failure")
             for r in rows
@@ -757,10 +852,20 @@ def _verify(store, key, proposal):
         ] + keys
     rows = []
     cache = {}
+    inventory = (
+        acceptance.inventory(store, {name: registry[name] for name in keys})
+        if proposal is None
+        else {}
+    )
     for name in keys:
         rows.extend(
             _records(
-                store, name, registry[name], cache, proposal if name == key else None
+                store,
+                name,
+                registry[name],
+                cache,
+                proposal if name == key else None,
+                inventory.get(name, {}),
             )
         )
 

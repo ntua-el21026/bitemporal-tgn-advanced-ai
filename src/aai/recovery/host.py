@@ -711,6 +711,10 @@ def _launch(request, reservation=None):
             pass_fds=(*fds, meter),
             start_new_session=True,
         ) as proc:
+            if request.get("exercise"):
+                from ..fleet.deadline import supervise_session
+
+                supervise_session(proc.pid, stop)
             output, err, timeout = _wait(proc, payload, stop)
             meta = {
                 "pid": proc.pid,
@@ -805,7 +809,13 @@ def _child():
             "stratum": q["stratum"] if observed else None,
         }
         before = time.monotonic_ns()
-        result = child(request)
+        if request.get("exercise"):
+            from ..fleet.deadline import writes_before
+
+            with writes_before(cutoff(request)):
+                result = child(request)
+        else:
+            result = child(request)
         stop = time.monotonic_ns()
         _CHILD = None
     if observed is not None:

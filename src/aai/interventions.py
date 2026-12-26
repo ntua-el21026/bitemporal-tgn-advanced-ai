@@ -193,11 +193,9 @@ def _catalog_rows(result, frame, group, probe=None):
     return rows
 
 
-def check_catalog(result, frame, group, post_probe):
-    """Revalidate the common operational comparison before reading its companion."""
+def _original_request(frame, group, post_probe):
     require(
-        frame.unit.family == "catalog"
-        and result["trial"] == _trial(frame, group)
+        post_probe["schedule"] == "original"
         and post_probe["phase"] == "post"
         and post_probe["group"] == group
         and digest(post_probe["queries"])
@@ -208,8 +206,17 @@ def check_catalog(result, frame, group, post_probe):
             post_probe[k] == getattr(frame.unit, k)
             for k in ("dataset", "model", "training_seed", "arrival_seed", "regime")
         ),
+        "original request, cutoff or layout differs",
+    )
+
+
+def check_catalog(result, frame, group, post_probe):
+    """Revalidate the common operational comparison before reading its companion."""
+    require(
+        frame.unit.family == "catalog" and result["trial"] == _trial(frame, group),
         "catalog anchor",
     )
+    _original_request(frame, group, post_probe)
     reduce_probe(post_probe)
     rows = _catalog_rows(result, frame, group, post_probe)
     require(digest(result["rows"]) == digest(rows), "candidate reduction changed")
@@ -631,7 +638,38 @@ def _swap_rows(result, frame, group, available, positions):
     return rows
 
 
-def check_swaps(result, frame, group, available):
+def _check_baselines(result, frame, group, post_probe):
+    """Bind both windows to the verified original chronological answer.
+
+    The intermediate cuts need not end at a registered decision. Only the
+    final baseline contains the entire available history for this request.
+    """
+    _original_request(frame, group, post_probe)
+    ca = post_probe["arms"]["CA"]
+    require(
+        result["nodes"] == post_probe["nodes"]
+        and result["history"] == post_probe["history"]["A"] == ca["history"],
+        "swap history differs from parent",
+    )
+    expected = digest([ca["state"], ca["scores"], ca["access"]])
+    for pair in result["pairs"]:
+        path = pair["base"]
+        end = path["cuts"][str(len(path["trace"]))]
+        require(
+            end["pin"] == ca["pin"]
+            and digest(
+                [
+                    end["state"],
+                    [r["scores"] for r in end["answers"]],
+                    [r["access"] for r in end["answers"]],
+                ]
+            )
+            == expected,
+            "canonical swap baseline differs from parent CA",
+        )
+
+
+def check_swaps(result, frame, group, available, post_probe=None):
     positions = _selection(frame, group, available)
     if not positions:
         require(result is None, "no qualifying adjacent pairs")
@@ -641,5 +679,10 @@ def check_swaps(result, frame, group, available):
         "missing intervention",
     )
     rows = _swap_rows(result, frame, group, available, positions)
+    if post_probe is None:
+        # Standalone mechanism examples have no parent or registered estimate.
+        require(frame.dev and not frame.unit.parents, "missing original swap anchor")
+    else:
+        _check_baselines(result, frame, group, post_probe)
     require(digest(rows) == digest(result["rows"]), "intervention reduction changed")
     return rows

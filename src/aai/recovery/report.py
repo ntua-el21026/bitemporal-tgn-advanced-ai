@@ -221,6 +221,7 @@ def _project(rows):
                 "audit",
                 "audit_attempted",
                 "publication",
+                "disposition",
                 "started",
                 "audit_served",
                 "served_exact",
@@ -389,10 +390,10 @@ def issue(store, folder):
                 study, plan(study), store.root, True, predecessor, observed_only=True
             )
             edition = open_edition(study, predecessor, development=True)
-        cut = acceptance.cut(store) if store.namespace == "production" else None
+        cut = acceptance.report_cut(store) if store.namespace == "production" else None
         rows = list(_project(verify(store)))
         require(
-            cut is None or cut == acceptance.cut(store),
+            cut is None or cut == acceptance.report_cut(store),
             "concurrent recovery publication",
         )
         coverage, manifest = _write(folder, rows, edition, store.version, seal, cut)
@@ -428,7 +429,7 @@ def open_report(folder=FOLDER, *, development=False, store=None):
                 and folder.resolve().is_relative_to(store.root)
                 and store.version == manifest["producer"]
                 and store.get("reports/" + digest(manifest)) == manifest
-                and acceptance.cut(store) == manifest["publication"],
+                and acceptance.report_cut(store) == manifest["publication"],
                 "private report authority",
             )
             assessment = store.get("assessment")

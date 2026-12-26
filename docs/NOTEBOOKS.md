@@ -29,8 +29,9 @@ Explain which trained predictors can enter the study. Read completed records onl
 |---|---|---|
 | 01–04 | Six-by-six eligibility matrix, state and head definitions, training-only transforms, and restoration | S02 model components and the complete cohort table |
 | 05–08 | Chronological scoring, tie masks, model-specific objectives, candidate layouts, and native task boundaries | Evaluation contracts and distinct denominators |
-| 09–12 | Numerical class, recorded training and validation procedure, selected epoch, and warm-state lineage | Five-seed records, historical exceptions, and missing inputs |
+| 09–12 | Numerical class, cumulative optimizer steps, stopping at the first nonimproving epoch, checkpoint selection, and warm-state lineage | Five-seed records, historical exceptions, and missing inputs |
 | 13–14 | Common P-core performance, native and heuristic comparisons, and restricted study membership | F04 per-pair baseline distributions and the input index for N03 |
+| 15 | Scope of chronological agreement | Separate historical score readback and rank reconstruction from live agreement at the original no-delay decisions |
 
 **Completion criterion.** Reconcile 36 cells, four design exclusions, 32 eligible pairs, 28 complete pairs, 140 historical targets, and 50 selected diagnostic targets. Show absent cells and preserve each seed. State how many entries have passed actual input admission.
 

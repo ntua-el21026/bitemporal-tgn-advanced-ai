@@ -738,12 +738,9 @@ class Controller:
             seal = slot["releases"][t["member"]]
             require(t["prior"] in (None, seal), "changed replacement conditions")
             grant.update(stratum=slot["stratum"], release=seal)
-            if not self.dev:
-                decision = digest(doc)
-                store = Store(self.root, self.ns)
-                scope = store.get("releases/" + seal)["scope"]
+            if self.reviewed:
+                scope = gates._release(Store(self.root, self.ns), seal)["scope"]
                 require(scope == doc["scopes"][lane], "changed recovery scope")
-                grant["decision"] = decision
         else:
             w = self._reader(t)
             grant["admission"] = w.case.key

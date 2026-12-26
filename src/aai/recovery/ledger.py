@@ -6,12 +6,84 @@ of the service cursor. No policy transition or numerical operator runs here.
 
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from hashlib import sha256
 
 from ..design import require
+from ..readback import canonical
+
+
+def warm_roles(case):
+    """Last opposite endpoints for TGN roles addressable during the fixed horizon."""
+    if case.model == "M2":
+        return [], []
+    require(case.model == "M1", "unknown access semantics")
+    owners = {n for e in case.events[:2048] for n in (e.src, e.dst)}
+    src, dst = {}, {}
+    for e in case.warmup:
+        if e.src in owners:
+            src[e.src] = e.dst
+        if e.dst in owners:
+            dst[e.dst] = e.src
+    return sorted(src.items()), sorted(dst.items())
+
+
+class Access:
+    """Derive update addresses from physical endpoints, independent of Runtime."""
+
+    def __init__(self, workload):
+        case = workload.case
+        self.events = workload.events
+        self.tgn = case.model == "M1"
+        require(self.tgn or case.model == "M2", "unknown access semantics")
+        initial = case.warm_roles if hasattr(case, "warm_roles") else warm_roles(case)
+        self.source, self.destination = map(dict, initial)
+        self.cache = [None] * len(self.events)
+        self.restore([])
+
+    def restore(self, prefix):
+        self.src, self.dst = {}, {}
+        if self.tgn:
+            for i in prefix:
+                e = self.events[i]
+                self.src[e.src], self.dst[e.dst] = e.dst, e.src
+
+    def step(self, i):
+        e = self.events[i]
+        # Singleton evaluation replaces both current roles before reading.
+        source = destination = None
+        if self.tgn:
+            if e.src != e.dst:
+                source = self.src.get(e.dst, self.source.get(e.dst))
+                destination = self.dst.get(e.src, self.destination.get(e.src))
+            self.src[e.src], self.dst[e.dst] = e.dst, e.src
+        context = source, destination
+        cached = self.cache[i]
+        if cached is not None and cached[0] == context:
+            return cached[1]
+
+        endpoints = sorted({e.src, e.dst})
+        fields = {n: ["clock", "memory"] for n in endpoints}
+        if source is not None:
+            fields[e.dst].append("messages.source")
+            fields.setdefault(source, ["memory"])
+        if destination is not None:
+            fields[e.src].append("messages.destination")
+            fields.setdefault(destination, ["memory"])
+        witness = {
+            "reads": sorted(fields),
+            "writes": endpoints,
+            "components": {"-1": ["cursor"], **{str(n): v for n, v in fields.items()}},
+            "retrieved": {},
+            "lookups": [],
+        }
+        word = sha256(canonical(witness)).digest()
+        self.cache[i] = context, word
+        return word
 
 
 class Ledger:
-    def __init__(self, workload, config):
+    def __init__(self, workload, config, *, access=None):
+        self.access = access
         self.events = workload.events
         self.policy = config["policy"]
         self.config = config
@@ -68,6 +140,8 @@ class Ledger:
         self.n["s0_restores" if source == "S0" else "checkpoint_restores"] += 1
         self.n["prefix_events_reused"] += prefix
         self.n["replayed"] += len(target) - prefix
+        if self.access is not None:
+            self.access.restore(target[:prefix])
         return prefix
 
     def _apply(self, incoming):
@@ -87,6 +161,11 @@ class Ledger:
             self.committed.extend(steps)
         for i in steps:
             require(next(self.steps, None) == i, "independent application order")
+            if self.access is not None:
+                require(
+                    next(self.words, None) == (i, self.access.step(i)),
+                    "independent update access",
+                )
             eid = self.events[i].eid
             self.n["applications"] += 1
             self.n["repeats"] += int(eid in self.applied)
@@ -170,7 +249,8 @@ class Ledger:
             "independent service counters",
         )
 
-    def check(self, group, row, steps, eligible):
+    def check(self, group, row, steps, eligible, *, words=()):
+        self.words = iter(words)
         self.actions = iter(row["actions"])
         self.steps = iter(steps)
         n = self.n
@@ -215,7 +295,9 @@ class Ledger:
             self._apply(self.pending)
             self.pending = []
         require(
-            next(self.actions, None) is None and next(self.steps, None) is None,
+            next(self.actions, None) is None
+            and next(self.steps, None) is None
+            and next(self.words, None) is None,
             "unaccounted action or application",
         )
         n["groups"] += 1

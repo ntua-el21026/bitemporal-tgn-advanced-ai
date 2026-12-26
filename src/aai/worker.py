@@ -250,7 +250,12 @@ class Worker:
                     if existing is None
                     else existing[len(results)]
                 )
-                rows.extend(check_swaps(item, frame, i, available))
+                # The registered search visits original positions on its sole
+                # delayed parent. Only the successful exposure needs a probe.
+                probe = None
+                if item is not None:
+                    probe = self._parent_record(origin, parent, i)["post"]["probe"]
+                rows.extend(check_swaps(item, frame, i, available, probe))
             results.append(item)
             if u.family == "intervention" and item is not None:
                 break
