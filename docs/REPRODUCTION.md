@@ -163,15 +163,23 @@ For a focused check, select one file with `python -m unittest discover -s tests 
 
 ## Controlled recovery after authorization
 
-These are future operations within the original active clock. The current edition supplies no production inputs, qualification, exclusive reservation or execution decision. The controller and each enrolled worker use distinct private roots. The remaining examples use `PRIVATE` for the controller, `LANE` for the designated worker root and `NAME` for its enrolled identifier. Run each step in the CPU runtime of the relevant member.
+These are future operations within the original active clock. The current edition supplies no production inputs, qualification, exclusive reservation or execution decision. Use distinct private roots for the controller (`PRIVATE`), [trusted preparer](FLEET.md#trusted-cpu-preparation) (`PREP`), and each enrolled worker (`LANE`, with identifier `NAME`). Use the member’s admitted CPU runtime for preparation and worker operations. The controller verifies the resulting evidence without constructing the predictor.
 
 1. Complete diagnosis. `python -m aai.fleet assess --production --private "$PRIVATE"` performs the controlled reduction after the diagnostic register closes. It requires the complete roster, authenticated units and no withheld evidence. It binds the edition and control seals.
-2. Issue the separate recovery role in the matching runtime. For example, use `python -m aai.admission --private "$PRIVATE" --role recovery --member mooc/M2/27611 --qualify`. The other member is `collegemsg/M1/27611`. Each needs its own recovery decision.
-3. On the controller, use `prepare` to check the four schedules and size the pool. On the enrolled host, drain other work, choose the actual CPU and qualify this model for that placement. Save the returned stratum identity as `Q`. Inspect the preflight before committing resources. The launcher repeats it for each block.
+2. Rebind the preparer to transfer the authenticated assessment. On the trusted host, issue the separate recovery role and size the pool across all four schedules for the model. The two designated members are `mooc/M2/27611` and `collegemsg/M1/27611`. Each needs its own recovery decision. The controller checks the diagnostic lineage, assessment, ready state, and sizing evidence before accepting each return.
+3. On the enrolled host, drain other work, choose the actual CPU, and qualify the model for that placement. Save the stratum identity as `Q`. Inspect the preflight before committing resources. The launcher repeats it for each block.
 
 ```bash
+# Controller after assessment
 real=(--production --private "$PRIVATE")
-python -m aai.recovery prepare "${real[@]}" --model M2
+python -m aai.fleet.preparation bind "${real[@]}"
+
+# Trusted preparer
+python -m aai.admission --private "$PREP" --role recovery --member mooc/M2/27611 --qualify
+python -m aai.recovery prepare --production --private "$PREP" --model M2
+
+# Controller
+python -m aai.fleet.preparation accept "${real[@]}" --role recovery --member mooc/M2/27611
 
 # Enrolled host
 worker=(--production --private "$LANE" --model M2)

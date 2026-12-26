@@ -390,7 +390,11 @@ def issue(store, folder):
                 study, plan(study), store.root, True, predecessor, observed_only=True
             )
             edition = open_edition(study, predecessor, development=True)
-        cut = acceptance.report_cut(store) if store.namespace == "production" else None
+        bound = (
+            store.namespace == "production"
+            or (store.root / "fleet/control.sqlite").is_file()
+        )
+        cut = acceptance.report_cut(store) if bound else None
         rows = list(_project(verify(store)))
         require(
             cut is None or cut == acceptance.report_cut(store),
@@ -419,19 +423,22 @@ def open_report(folder=FOLDER, *, development=False, store=None):
     else:
         require(not folder.resolve().is_relative_to(Path.cwd()), "private report")
         expected = None
-        if development:
-            require(namespace == "development", "report namespace")
-        else:
+        require(
+            namespace == ("development" if development else "production"),
+            "report namespace",
+        )
+        if not development or "publication" in manifest:
             require(
                 store is not None
                 and store.branch == "primary"
-                and namespace == store.namespace == "production"
+                and namespace == store.namespace
                 and folder.resolve().is_relative_to(store.root)
                 and store.version == manifest["producer"]
                 and store.get("reports/" + digest(manifest)) == manifest
                 and acceptance.report_cut(store) == manifest["publication"],
                 "private report authority",
             )
+        if not development:
             assessment = store.get("assessment")
             require(digest(assessment) == manifest["assessment"], "assessment changed")
             expected = assessment["edition"]

@@ -520,6 +520,7 @@ def _disposition(store, row, record, slot, *, ticket, present):
         row["actual_position"] = slot.position
     if (
         not ticket
+        or row["status"] == "interrupted"
         or row["reason"] in ("missing_operand", "missing_audit")
         or (
             row["status"] == "failed"
@@ -642,8 +643,8 @@ def _records(store, key, slots, cache, proposal, committed):
                 "slot": slot.key,
                 "release": None,
                 "decision": None,
-                "attempt": digest(prefix),
-                "block_id": digest(path),
+                "attempt": None,
+                "block_id": None,
                 "block_attempt": number,
                 "attempted_position": slot.position,
                 "actual_position": None,
@@ -663,50 +664,56 @@ def _records(store, key, slots, cache, proposal, committed):
                 "disturbed": disturbed,
             }
             rows.append(row)
-            if scope_error or q is None:
-                if record is not None:
-                    if not scope_error:
-                        row["offered"] = (
-                            schedule["queries"] if slot.role != "native" else 0
-                        )
-                    _disposition(
-                        store, row, record, slot, ticket=False, present=present
-                    )
-                continue
-            row.update(
-                release=seal,
-                decision=grant.get("decision") if isinstance(grant, dict) else None,
-                grant=digest(grant),
-                host=q["context"]["boot"],
-                qualification=gates._identity(q),
-                workload=w.key,
-                stratum=q["stratum"],
-                pool_bytes=budget,
-                calendar=schedule,
-                gaps=schedule["gaps"],
-                ticks_per_second=w.ticks_per_second,
-                offered=schedule["queries"] if slot.role != "native" else 0,
-            )
+            context = not scope_error and q is not None
+            if not scope_error:
+                row["offered"] = schedule["queries"] if slot.role != "native" else 0
+            if context:
+                row.update(
+                    release=seal,
+                    decision=grant.get("decision") if isinstance(grant, dict) else None,
+                    grant=digest(grant),
+                    host=q["context"]["boot"],
+                    qualification=gates._identity(q),
+                    workload=w.key,
+                    stratum=q["stratum"],
+                    pool_bytes=budget,
+                    calendar=schedule,
+                    gaps=schedule["gaps"],
+                    ticks_per_second=w.ticks_per_second,
+                )
             authenticated = False
             try:
+                # A position can exist before the first atomic installation. Its
+                # signed ticket and start remain readable even without a bracket.
                 ticket = store.get(prefix + "/ticket")
-                row.update(
-                    attempt=ticket["attempt"],
-                    block_id=ticket["block_id"],
-                    reservation=ticket["reservation"],
-                )
                 fields(
                     ticket,
                     slot=slot.key,
                     position=slot.position,
                     configuration=slot.configuration,
-                    workload=w.key,
-                    stratum=q["stratum"],
-                    pool_bytes=budget,
-                    release=seal,
-                    grant=digest(begin["grant"]),
                 )
-                _check_time(w, ticket["at"])
+                require(
+                    all(
+                        isinstance(ticket[k], str) and ticket[k]
+                        for k in ("attempt", "block_id", "reservation")
+                    ),
+                    "missing attempt identity",
+                )
+                row.update(
+                    attempt=ticket["attempt"],
+                    block_id=ticket["block_id"],
+                    reservation=ticket["reservation"],
+                )
+                if context:
+                    fields(
+                        ticket,
+                        workload=w.key,
+                        stratum=q["stratum"],
+                        pool_bytes=budget,
+                        release=seal,
+                        grant=digest(begin["grant"]),
+                    )
+                    _check_time(w, ticket["at"])
                 authenticated = True
                 if store.has(prefix + "/started"):
                     fields(store.get(prefix + "/started"), ticket=digest(ticket))
@@ -715,6 +722,8 @@ def _records(store, key, slots, cache, proposal, committed):
                     obligation = store.get(prefix + "/obligation")
                     fields(obligation, key=slot.audit, ticket=digest(ticket))
                     row.update(audit_attempted=True, audit_id=obligation["attempt"])
+                if not context:
+                    continue
                 receipt = store.get(prefix + "/receipt")
                 fields(receipt, ticket=digest(ticket))
                 if not block_error or disturbed:
@@ -786,19 +795,34 @@ def _records(store, key, slots, cache, proposal, committed):
                         and row["service_ns"] <= launch["elapsed_ns"],
                         "resource support",
                     )
-            except READ_ERROR as exc:
-                _failure(
-                    row,
-                    (
+            except INVALID as exc:
+                if not authenticated:
+                    if record is None:
+                        row.update(
+                            status="orphan",
+                            attempt=None,
+                            block_id=None,
+                            reason="missing_ticket"
+                            if isinstance(exc, FileNotFoundError)
+                            else "invalid_ticket",
+                        )
+                    continue
+                if not isinstance(exc, READ_ERROR):
+                    raise
+                if isinstance(exc, FileNotFoundError):
+                    if str(exc.filename).endswith("/receipt") and record is None:
+                        row.update(reason="missing_receipt", status="interrupted")
+                        continue
+                    reason = (
                         "missing_audit"
                         if str(exc.filename).endswith(("/audit", "/obligation"))
                         else "missing_operand"
                     )
-                    if isinstance(exc, FileNotFoundError)
-                    else "invalid_" + type(exc).__name__,
-                )
+                else:
+                    reason = "invalid_" + type(exc).__name__
+                _failure(row, reason)
             finally:
-                if authenticated and not row["verified_exact"]:
+                if authenticated and context and not row["verified_exact"]:
                     _progress(store, w, slot, budget, prefix, ticket, row, source)
                 if record is not None:
                     _disposition(
@@ -809,7 +833,7 @@ def _records(store, key, slots, cache, proposal, committed):
             for r in rows
         ):
             prior = None
-        if len(rows) != len(slots):
+        if len(rows) != len(slots) or any(r["attempt"] is None for r in rows):
             prior = None
             for row in rows:
                 row.update(
@@ -869,10 +893,10 @@ def _verify(store, key, proposal):
             )
         )
 
-    duplicates = Counter(row["attempt"] for row in rows)
+    duplicates = Counter(row["attempt"] for row in rows if row["attempt"])
     audits = Counter(row["audit_id"] for row in rows if row.get("audit_id"))
     for row in rows:
-        if duplicates[row["attempt"]] != 1 or audits[row.get("audit_id")] > 1:
+        if duplicates[row["attempt"]] > 1 or audits[row.get("audit_id")] > 1:
             _failure(row, "duplicate_attempt_or_audit")
             row["attempt"] = digest([row["slot"], row["attempt"], row["block_attempt"]])
     for row in rows:

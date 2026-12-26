@@ -264,6 +264,8 @@ def _lost(row):
 
 
 def _failed(row, *, audit=False):
+    if row["status"] in ("interrupted", "orphan"):
+        return False
     if _lost(row):
         # A missing file does not establish a policy or audit failure.
         proof = row["disposition"]
@@ -519,12 +521,24 @@ def reduce_attempts(attempts, study=None):
     study = study or read_design()
     slots = plan(study)
     records = []
+    orphans = []
     tokens = Counter()
     for raw in attempts:
         require(
-            raw["slot"] in slots and raw["attempt"] and _integer(raw["block_attempt"]),
-            "unknown attempt",
+            raw["slot"] in slots and _integer(raw["block_attempt"]), "unknown position"
         )
+        if raw.get("status") == "orphan":
+            require(
+                raw["attempt"] is None
+                and not raw["eligible"]
+                and not raw.get("started")
+                and not raw.get("audit_attempted")
+                and not raw.get("disposition"),
+                "contradictory orphan evidence",
+            )
+            orphans.append(_row(slots[raw["slot"]], raw))
+            continue
+        require(raw["attempt"], "unknown attempt")
         tokens[raw["attempt"]] += 1
         records.append(_row(slots[raw["slot"]], raw))
     for row in records:
@@ -535,6 +549,9 @@ def reduce_attempts(attempts, study=None):
             if row["eligible"] and row["publication"] != "accepted":
                 _invalid(row, "different_publication_scope")
     selected = _choose(slots, records)
+    for residue in orphans:
+        if selected[residue["slot"]]["attempt"] is None:
+            selected[residue["slot"]] = residue
     rows = list(selected.values())
     # One physical assignment per schedule. Different hosts may form separate strata.
     signatures = defaultdict(set)
@@ -558,6 +575,10 @@ def reduce_attempts(attempts, study=None):
             for r in records
             if role in ("total", r["role"]) or role == "audit" and r["audit_attempted"]
         ]
+        if orphans:
+            metrics["orphan_positions"] = sum(
+                role in ("total", r["role"]) for r in orphans
+            )
         metrics["attempt_count"] = len(attempts)
         metrics["disturbed_attempts"] = sum(r["disturbed"] for r in attempts)
         metrics["failed_attempts"] = sum(

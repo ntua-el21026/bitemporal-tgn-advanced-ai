@@ -75,6 +75,10 @@ Visits count logical inspections, separate from event applications and disk read
 
 ## 4. Parallel execution and reuse
 
+The [placement algorithm](../src/aai/fleet/graph.py) first matches distinct ready profiles to compatible slots. Each recovery boot contributes at most one slot. Assignments awaiting the same initial reference compete for a single writer. Among compatible choices, the scheduler considers scarcity, waiting time, critical paths, and predictor locality. A second matching pass can move selected tasks to other eligible slots while retaining every selected profile. It fills the remaining capacity for priced work. The independent reviewer selects exact keys and lanes under the [applicable decision rules](FLEET.md#independent-decisions).
+
+If all isolated batches use bounded decisions, the last interval of each delayed regime alone requires at least **475 waves**. Its 146 child groups form 19 batches per trajectory. The 25 trajectories share the same profile at this depth, and a bounded wave can include that profile only once. Other profiles can run alongside it. This conditional minimum applies to waves, irrespective of how the reviewer processes requests. Priced diagnosis can place multiple instances of one profile together.
+
 - Split independent work by stream, predictor, assignment, and eligible child request. Keep a complete timestamp group together. Never split the stateful trajectory at an arbitrary row.
 - Maintain a queue of ready tasks with explicit dependencies. Assign compatible free capacity immediately, prioritize long paths with few eligible hosts, and schedule independent work while another result is being reviewed. Record why a ready task could not run.
 - Use small, bounded batches and stream sufficient statistics and lossless evaluation operands. Measure the combined memory and storage peaks of concurrent workers, including temporary copies. Increase concurrency only within the measured envelope.

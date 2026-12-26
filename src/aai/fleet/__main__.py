@@ -27,6 +27,10 @@ def enroll(root, name, dev):
     ns = "development" if dev else "production"
     fields(config, namespace=ns, code=budget.code())
     require(name.isidentifier(), "lane name")
+    if not dev:
+        from .preparation import check_lanes
+
+        check_lanes(root, config["slots"])
     slot = config["slots"][name]
     path = private_dir(Path(slot["root"]))
     require(
@@ -251,7 +255,10 @@ def operate(args, *, guarded=False):
         return enroll(root, args.lane, dev)
     if verb == "import-host":
         config = budget.approved(root / "fleet", "lanes")
+        from .preparation import check_lanes
+
         require(not dev, "production host only")
+        check_lanes(root, config["slots"])
         with transport.mounted(Path(config["slots"][args.lane]["root"]), ns) as lane:
             return transport.qualification(root, lane, ns, args.stratum)
     if verb == "cut":

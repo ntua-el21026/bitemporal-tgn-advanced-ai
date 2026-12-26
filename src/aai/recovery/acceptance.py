@@ -6,8 +6,11 @@ final SQLite row for the primary edition. A detached exercise has its own gate.
 
 import hmac
 import json
+import os
 import sqlite3
+import stat
 from contextlib import closing
+from hashlib import sha256
 
 from ..design import require
 from ..lineage import digest, fields
@@ -120,28 +123,46 @@ def cut(store, *, registry=None):
         return digest(rows)
 
 
+def _inventory(state, path, *, optional=False):
+    """Stream local identities. Keep only the names at each active directory level."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        if optional:
+            return
+        raise
+    directory = stat.S_ISDIR(info.st_mode)
+    require(directory or stat.S_ISREG(info.st_mode), "unexpected evidence type")
+    # Include the directory itself, even if a writer stopped before its first file.
+    state.update(os.fsencode(path))
+    state.update(b"\0")
+    state.update(
+        f"{info.st_dev} {info.st_ino} {info.st_mode} {info.st_size} "
+        f"{info.st_mtime_ns} {info.st_ctime_ns}\n".encode("ascii")
+    )
+    if directory:
+        for name in sorted(os.listdir(path)):
+            _inventory(state, os.path.join(path, name))
+
+
 def report_cut(store):
-    """Include physical bracket and slot inventory in private report freshness."""
+    """Bind the signed ledger and all local recovery inputs to one private edition."""
     from .commands import batches
 
-    inventory = []
-    root = store.base / "attempts"
-    registry = batches()
-    for key in registry:
-        for path in sorted((root / key).glob("*")):
-            if path.is_dir():
-                inventory.append(
-                    [
-                        str(path.relative_to(root)),
-                        sorted(
-                            (str(p.relative_to(path)), p.stat().st_size)
-                            for pattern in ("*", "*/*")
-                            for p in path.glob(pattern)
-                            if p.is_file()
-                        ),
-                    ]
-                )
-    return digest([cut(store, registry=registry), inventory])
+    state = sha256()
+    for name in (
+        "attempts",
+        "references",
+        "inputs",
+        "qualifications",
+        "releases",
+        "assessment",
+        "assessment-tables",
+    ):
+        _inventory(state, store.base / name, optional=True)
+    for name in ("admissions/recovery", "fleet/decisions", "fleet/reviewer.pem"):
+        _inventory(state, store.root / name, optional=True)
+    return digest([cut(store, registry=batches()), state.hexdigest()])
 
 
 def accounting(rows):
@@ -340,6 +361,7 @@ def resolve(store, path, number, key, rows, proposal):
             return True
         require(stamp is not None, "missing fleet binding")
         if proposal is not None:
+            require(all(r["attempt"] for r in rows), "missing authenticated attempt")
             _check(store, path, number, key, *proposal)
             for r in rows:
                 r["publication"] = "provisional"

@@ -21,7 +21,7 @@ from tempfile import NamedTemporaryFile
 from .analysis import coverage, seed_summaries
 from .design import Study, read_design, require
 from .lineage import Stream, Target, digest, fields, pins, result
-from .sources import FREEZE, _digest, _identity, source_design
+from .sources import FREEZE, _digest, _identity, _sealed, source_design
 
 # SHA-256 of the retained suspension receipt, not a local object locator.
 SUSPENSION = "f21189ce3073ddb454b14ac703e95b47bc28970dfaf37579312c9d6162832156"
@@ -247,9 +247,13 @@ def _summary(sources, name, index, design_pin):
     return previous
 
 
-def source_editions(sources, names, issued, *, datasets=None):
+def source_editions(sources, names, issued, *, datasets=None, legacy=False):
     """Check all reused streams against one N01 edition without opening payloads."""
     index = read(sources / "index.json")
+    require(
+        not legacy or (index.get("version", 1) == 1 and "summaries" not in index),
+        "unbound inventory requires its original N01 index",
+    )
     register = source_design()
     fields(index, design=register["spec"]["id"], freeze_sha256=FREEZE)
     design_pin = _digest(register)
@@ -293,20 +297,24 @@ def source(
     folder = storage / "processed" / data["dataset_variant_id"]
     path = folder / (data["processed_sha256"] + ".sqlite")
     try:
+        # A missing manifest cannot conceal a contradictory file or sidecar.
+        _sealed(path)
+        try:
+            physical = _identity(path)
+        except (FileNotFoundError, PermissionError):
+            physical = None
+        require(
+            physical is None or physical == previous["identity"]["database"],
+            "stale N01 database",
+        )
         manifest = read(folder / "manifest.json", data["manifest_sha256"])
-        require(
-            _identity(path) == previous["identity"]["database"], "stale N01 database"
-        )
+        if physical is None:
+            return stream, False
         probe(path, manifest["bytes"])
-        require(
-            not any(
-                path.with_name(path.name + s).exists()
-                for s in ("-wal", "-shm", "-journal")
-            ),
-            "source journal",
-        )
+        require(_identity(path) == physical, "projection changed during access")
+        _sealed(path)
         local = True
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         local = False
     return stream, local
 

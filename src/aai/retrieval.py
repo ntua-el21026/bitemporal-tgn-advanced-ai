@@ -7,7 +7,9 @@ import sqlite3
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
+from hashlib import file_digest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .design import Study, read_design, require
 from .evidence import (
@@ -35,7 +37,7 @@ from .evidence import (
     write_if_changed,
 )
 from .lineage import Target
-from .sources import FREEZE, _digest
+from .sources import FREEZE, _digest, _identity, _one, _sealed, source_design
 
 Member = tuple[str, str, int]
 
@@ -289,14 +291,21 @@ class Controlled:
         t["parents"] = {p: self.catalog[p]["result"] for p in parents}
         return t
 
-    def stream(self, dataset):
+    def stream(self, dataset, *, inventory_only=False):
         if dataset not in self.streams:
             root = self.index.root / "sources"
             src = source(None, root, dataset, self.freeze["datasets"][dataset])
-            task = self.task("heuristics", dataset, dataset, [])
-            references, _, rows, _ = auxiliary(
-                {task["id"]: task}, self.stores, {dataset: src}
-            )
+            try:
+                task = self.task("heuristics", dataset, dataset, [])
+                references, _, rows, _ = auxiliary(
+                    {task["id"]: task}, self.stores, {dataset: src}
+                )
+            except ERRORS:
+                if not inventory_only:
+                    raise
+                # A missing layout witness withholds the requested score and
+                # the heuristic rows. It cannot disprove the source projection.
+                references, rows = {}, []
             self.heuristics[dataset] = rows
             self.streams[dataset] = (*src, references.get(dataset))
         else:
@@ -324,7 +333,7 @@ class Controlled:
         route = self.freeze["routes"][entry["route"]]
         source_problem = None
         try:
-            stream, local, ref = self.stream(ds)
+            stream, local, ref = self.stream(ds, inventory_only=inventory_only)
         except ERRORS as error:
             if not inventory_only:
                 raise
@@ -385,6 +394,20 @@ class Controlled:
         return target, item, docs, [{**names, **e} for e in epochs]
 
 
+def _editions(index, datasets):
+    issued = {
+        name: csv_rows(Path("results/n01") / f"{name}.csv")
+        for name in ("sources", "splits")
+    }
+    return source_editions(
+        index.root / "sources",
+        {k[0] for k in index.ids},
+        issued,
+        datasets=datasets,
+        legacy="source_summaries" not in index.inventory,
+    )
+
+
 def refresh(index: Index, requested: list[Member], stores: list[Path], output: Path):
     """Refresh only named cohorts. Keep historical admission distinct from new decisions."""
     require(
@@ -398,23 +421,26 @@ def refresh(index: Index, requested: list[Member], stores: list[Path], output: P
     reader = Controlled(index, stores)
     updated = set(requested)
     epochs = []
+    conflicts = {}
+    unavailable = set()
     for ident in requested:
         target, item, _, history = reader.inspect(ident, inventory_only=True)
+        for stage, name, reason in item["failures"]:
+            if stage == "source" and name == "current_summary":
+                conflicts[ident[0]] = reason
+            elif stage == "source" and name == "prepared_projection":
+                unavailable.add(ident[0])
         index.inventory["targets"][target.identity] = item
         epochs.extend(history)
 
     # A member refresh reissues a whole table. Check every source once, even
     # when none of its members required payload inspection during this refresh.
-    issued = {
-        name: csv_rows(Path("results/n01") / f"{name}.csv")
-        for name in ("sources", "splits")
-    }
-    editions, problems = source_editions(
-        index.root / "sources",
-        {k[0] for k in index.ids},
-        issued,
-        datasets=reader.freeze["datasets"],
-    )
+    editions, problems = _editions(index, reader.freeze["datasets"])
+    # A successful index cannot undo a contradiction observed while inspecting
+    # a member, even if a journal disappears before the final metadata check.
+    for ds, reason in conflicts.items():
+        editions.pop(ds, None)
+        problems[ds] = reason
     for ds, (stream, _, _) in reader.streams.items():
         require(
             ds not in editions or editions[ds] == _digest(stream.source),
@@ -437,6 +463,14 @@ def refresh(index: Index, requested: list[Member], stores: list[Path], output: P
                 ["source", "current_summary", problem]
             ]
             updated.add(ident)
+        elif ds in unavailable and ident not in updated:
+            row = item["observation"]
+            row.update(source_local=0, accessible=0)
+            if row["input_status"] == "live_checks_pending":
+                row["input_status"] = "missing"
+            failure = ["source", "prepared_projection", "missing"]
+            if failure not in item["failures"]:
+                item["failures"].append(failure)
         for stage, name, reason in item["failures"]:
             loc = item["files"].get(stage, {}).get(name, {})
             missing.append(
@@ -493,7 +527,63 @@ def refresh(index: Index, requested: list[Member], stores: list[Path], output: P
     save(directory / "inventory.json", index.inventory)
 
 
-def _refresh_members(root, members, stores):
+def _relocation(index, name, storage):
+    """Authenticate and rescan one relocated projection before changing the working edition."""
+    folder = Path(index.inventory["freeze_directory"])
+    freeze = read(folder / "freeze.json", FREEZE)
+    previous, _ = _editions(index, freeze["datasets"])
+    old = current_summary(index.root / "sources", name)
+    require(previous.get(name) == _digest(old), "unverified source predecessor")
+    data = freeze["datasets"][name]
+    database = (
+        storage
+        / "processed"
+        / data["dataset_variant_id"]
+        / (data["processed_sha256"] + ".sqlite")
+    )
+    _sealed(database)
+    physical = _identity(database)
+    require(
+        database.resolve(strict=True) == database
+        and database.is_file()
+        and physical != old["identity"]["database"],
+        "expected a relocated regular database",
+    )
+    with database.open("rb") as f:
+        require(
+            file_digest(f, "sha256").hexdigest() == data["processed_sha256"],
+            "relocated database bytes",
+        )
+    with TemporaryDirectory(dir=index.root / "evidence") as tmp:
+        scan = _one(name, storage, folder, freeze, source_design(), Path(tmp))
+    expected = {**old, "identity": {**old["identity"], "database": physical}}
+    require(_digest(scan) == _digest(expected), "changed scientific source evidence")
+    return {"summary": scan, "previous": previous, "index": index.sources}
+
+
+def _install_relocation(index, name, change):
+    """The signed intent fences both writes and allows resuming a torn pair."""
+    from .journal import atomic, encode
+
+    sources = index.root / "sources"
+    leaf = sources / f"{name}.json"
+    previous, scan = change["previous"], change["summary"]
+    commitments = {**previous, name: _digest(scan)}
+    edition = dict(change["index"], version=2, summaries=commitments)
+    current = _digest(read(leaf))
+    require(
+        index.sources in (change["index"], edition)
+        and current in {previous[name], commitments[name]},
+        "changed source during relocation",
+    )
+    index.inventory.setdefault("source_summaries", previous)
+    if index.sources != edition:
+        atomic(sources / "index.json", encode(edition))
+    if current != commitments[name]:
+        atomic(leaf, encode(scan))
+
+
+def _refresh_members(root, members, stores, prepared_root=None):
     """Match the selective import's lock and preserve unfinished refresh intent."""
     import fcntl
 
@@ -510,13 +600,34 @@ def _refresh_members(root, members, stores):
             "historical edition fixed",
         )
         intent = directory / "pending-refresh.json"
-        body = encode([members, [str(p.resolve(strict=True)) for p in stores]])
-        signed = Journal(root, "production").sign(body) + body
+        index = Index.open(root)
+        args = [members, [str(p.resolve(strict=True)) for p in stores]]
+        journal = Journal(root, "production")
+        if prepared_root is not None:
+            require(
+                members
+                and len(set(members)) == len(members)
+                and set(members) <= index.roles["baseline"]
+                and len({m[0] for m in members}) == 1,
+                "relocate one baseline stream at a time",
+            )
+            name = members[0][0]
+            storage = prepared_root.resolve(strict=True)
+            if intent.exists():
+                raw = intent.read_bytes()
+                require(journal.sign(raw[32:]) == raw[:32], "changed refresh intent")
+                change = json.loads(raw[32:])[-1]
+            else:
+                change = _relocation(index, name, storage)
+            args.extend((str(storage), change))
+        body = encode(args)
+        signed = journal.sign(body) + body
         if intent.exists():
             require(intent.read_bytes() == signed, "different pending refresh")
         else:
             atomic(intent, signed, new=True)
-        index = Index.open(root)
+        if prepared_root is not None:
+            _install_relocation(index, name, change)
         refresh(index, members, stores, directory / "n02")
         report = plan(index, csv_rows(directory / "missing.csv"))
         save(directory / "retrieval-plan.json", report)
@@ -529,15 +640,24 @@ def main():
     parser.add_argument("--private", type=Path, required=True)
     parser.add_argument("--member", action="append", type=member, default=[])
     parser.add_argument("--store", action="append", type=Path, default=[])
+    parser.add_argument(
+        "--prepared-root",
+        type=Path,
+        help="authenticate a relocated stream under ROOT/processed and reassess named members",
+    )
     args = parser.parse_args()
-    require(not args.store or args.member, "specify members to refresh")
+    require(
+        not (args.store or args.prepared_root) or args.member,
+        "specify members to refresh",
+    )
     if args.member:
         from .fleet.deadline import guarded, preparation
         from .journal import private_dir
 
         root = private_dir(args.private)
         summary = guarded(
-            lambda: _refresh_members(root, args.member, args.store), *preparation(root)
+            lambda: _refresh_members(root, args.member, args.store, args.prepared_root),
+            *preparation(root),
         )
         print(json.dumps(summary, indent=2))
         return

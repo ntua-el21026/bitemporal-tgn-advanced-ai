@@ -268,10 +268,10 @@ def capacity(slots):
 
 
 def place(ready, free, busy, at):
-    """Maximum cardinality on certified disjoint slots. N04 occupies one whole boot.
+    """Maximize distinct bounded choices, then fill remaining compatible capacity.
 
-    The phase barrier separates shared and exclusive jobs. Equivalent child edges
-    cannot consume more than the free width in one decision.
+    N03 uses disjoint slots. N04 occupies whole boots. Neither matching grants
+    authority to run a task.
     """
     if not ready:
         return {}, dict.fromkeys(free, "dependencies or authorizations")
@@ -296,7 +296,8 @@ def place(ready, free, busy, at):
             continue
         # Before the first shared reference, all blocks of that schedule
         # need the same writer. Merge their edges, not their replicates.
-        shape = (tuple(edges), t.get("reference"))
+        # Only same-profile copies are interchangeable for bounded review.
+        shape = (tuple(edges), t.get("reference", t["profile"]))
         if seen[shape] >= len(edges):
             continue
         seen[shape] += 1
@@ -304,34 +305,62 @@ def place(ready, free, busy, at):
         for h, lane in edges.items():
             options.setdefault(group, {}).setdefault(h, (lane, t))
         tasks.setdefault(group, t)
-    match = {}
-
-    def augment(k, visited):
-        def priority(h):
-            return (
-                h in match,
-                free[options[k][h][0]].get("resident") != tasks[k]["member"],
-                h,
-            )
-
-        for h in sorted(options[k], key=priority):
-            if h in visited:
-                continue
-            visited.add(h)
-            if h not in match or augment(match[h], visited):
-                match[h] = k
-                return True
-        return False
-
-    for k in sorted(
+    order = sorted(
         options,
         key=lambda k: (
             len(options[k]),
             tasks[k].get("since", at) - tasks[k]["critical"] * 10**6,
             k,
         ),
-    ):
-        augment(k, set())
+    )
+    # Each schedule's first writer is a single choice. Its audit profiles
+    # are specific to that schedule and all share the same writer constraint.
+    profiles = {}
+    rank = {k: i for i, k in enumerate(order)}
+    for k in order:
+        t = tasks[k]
+        choices = profiles.setdefault(t.get("reference", t["profile"]), {})
+        for h, candidate in options[k].items():
+            choices.setdefault(h, candidate)
+
+    width = len(set(by_host.values()))
+    match = {}
+
+    def augment(k, visited, candidates):
+        def priority(h):
+            lane, task = candidates[k][h]
+            return (
+                h in match,
+                rank[task.get("reference", task["key"])],
+                free[lane].get("resident") != task["member"],
+                h,
+            )
+
+        for h in sorted(candidates[k], key=priority):
+            if h in visited:
+                continue
+            visited.add(h)
+            if h not in match or augment(match[h], visited, candidates):
+                match[h] = k
+                return True
+        return False
+
+    for profile in profiles:
+        if len(match) == width:
+            break
+        augment(profile, set(), profiles)
+
+    # Convert representatives back to exact tasks or first-writer groups.
+    # An augmenting path can move them but cannot remove a matched group.
+    for h, profile in match.items():
+        t = profiles[profile][h][1]
+        match[h] = t.get("reference", t["key"])
+    assigned = set(match.values())
+    for k in order:
+        if len(match) == width:
+            break
+        if k not in assigned:
+            augment(k, set(), options)
     grants = {options[k][h][0]: options[k][h][1]["key"] for h, k in match.items()}
     return grants, {
         name: dict(causes[name]) or "exclusive or all ready work placed"

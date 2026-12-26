@@ -71,7 +71,12 @@ def history_files(root=None, *, snapshot=None):
         index = analysis.targets(
             study, history_rows(files, "n02/targets.csv"), issued["sources"]
         )
-        current, _ = source_editions(root / "sources", {k[0] for k in index}, issued)
+        current, _ = source_editions(
+            root / "sources",
+            {k[0] for k in index},
+            issued,
+            legacy="source_summaries" not in inventory,
+        )
         # A recovered source can remain withheld until its members are reassessed.
         editions = inventory.get("source_summaries", current)
         require(

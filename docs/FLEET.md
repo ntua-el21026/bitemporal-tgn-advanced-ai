@@ -55,7 +55,7 @@ All remaining operations require separate authorization. Preserve the suspended 
 
 ### Storage and trust
 
-* Keep the controller's SQLite database, signing key, admission sources, reviewer files, and primary evidence on private persistent storage. Use one controller process, one trusted owner, and synchronized clocks. Workers have no login to the controller or access to the master archive.
+* Keep the controller's SQLite database, signing key, admission sources, reviewer files, and primary evidence on private persistent storage. Keep SQLite on a controller-local filesystem. Use one controller process, one trusted owner, and synchronized clocks. Workers have no login to the controller or access to the master archive.
 * Give each lane a fresh native private filesystem directory named `LANE` on its host. Export just that directory to the controller as the slot's absolute `root` through an authenticated, encrypted, access-controlled POSIX mount. The worker and controller paths may differ. Use owner-only permissions, matching owner identity, bounded failure detection, coherent reads, durable file and directory fsync, atomic same-directory rename, hard links, and flock. Fail closed if a mount disappears. Never run on an unmounted fallback directory. Keep the controller database off the export.
 * After enrollment, mount only `$PRIVATE/fleet/notices/$NAME` back at `$LANE/notice` on that worker. This return path lets a completed block wake the controller without polling the timing host. Protect every lane from all other lanes. Use a dedicated machine for timing with host-wide PID visibility, a shared boot-specific lock namespace, a known storage medium, and a dedicated cgroup. Drain competing processes, transfers, and monitoring. Review the [interference test and its limits](EXECUTION.md#recovery-ownership).
 * Each enrollment creates a lane key and a separate journal authority. The controller transfers only assigned operands, with an authenticated manifest, and reauthenticates returned records. The recipient checks dependencies, attempt identities, group chains, control evidence, and scientific operands. Trust extends to the reviewed code and the owner on each assigned host. Signatures cannot establish honest execution by a compromised worker. Preserve the evidence, decisions, keys, and database together on protected media.
@@ -79,10 +79,36 @@ Use a read-only object root with `<first two digest characters>/<digest>` paths.
 
 ```bash
 python -m aai.fleet stage "${real[@]}" --activate --source "$SOURCE" --priority 2
-python -m aai.admission --private "$PRIVATE" --role diagnosis --member collegemsg/M1/27611 --qualify
 ```
 
-Repeat admission for each designated member on the corresponding qualified runtime. Both historical Torch builds (`2.8.0+cpu` and `2.8.0+cu128`) use CPU inference here. Historical compatibility alone does not establish placement. Match the complete current runtime, including platform, at admission and capsule consumption. Count only confirmed, compatible CPU slots. Do not count the controller as a worker. No recalculation of historical training is part of admission. The assessment takes the same exclusive lock as both import routes. Finish any pending import or member refresh first. Once assessment begins, the historical fingerprints are fixed. The controller's offline reader uses the signed, model-free projection. A compatible worker installs the transferred member and can retain one verified immutable predictor across grants.
+### Trusted CPU preparation
+
+The [preparation interface](../src/aai/fleet/preparation.py) separates three responsibilities. The controller authenticates history, owns the primary journal, and verifies returned records. A dedicated, trusted Google CPU host restores the trained members, issues the admission evidence, and sizes the recovery pools. Workers receive only their assigned capsules and operands. Keep the preparer separate from all worker boots and the controller for the entire study. Its loss before late sizing can block completion. Confirm this placement and its protection before committing to the study.
+
+Create an owner-only private root `PREP` on the preparer. Export its writable handoff area to the controller as a dedicated mount with the same guarantees as a lane. The export must include the root and its journal, admissions, and fleet subdirectories. Keep the primary signing key, controller database, and worker keys off the preparer. Provide read-only, immutable views of the current `sources` and `evidence` under `PREP` and the selected historical dependencies at their recorded absolute locations. A shared prepared database must present the same path, size, timestamps, and inode on both trusted hosts. Use the [selective relocation procedure](DATA.md) on the controller before binding a changed stream. Preserve the predecessor independently. Reject inconsistent mounts or unsealed databases. Freeze the input view through acceptance. Reconcile all pending imports and refreshes before binding it again.
+
+Within the approved preparation window, obtain the actual boot identifiers from `aai.recovery.host._boot()`. For each intended CPU environment use an isolated process under the prescribed environment variables.
+
+```bash
+python -c 'from aai.recovery.host import _boot; print(_boot())'
+# Compute hosts only
+python -c 'from aai import admission, operators; from aai.lineage import digest; operators.configure_cpu(); print(digest(admission._current()))'
+```
+
+The independent reviewer supplies `fleet/preparer.json` and its detached signature on the controller. The document specifies `namespace=production`, `purpose=preparation`, `provider=google`, `role=cpu`, `approved=true`, `protected=true`, `held=false`, `paid=false`, the complete original `clock` binding the activation, controller boot digest `controller`, preparer boot digest `boot`, the controller's absolute export path `root`, the list of authorized full runtime digests `runtimes`, and the protected host cutoff `until_ns`. Keep this statement immutable through late sizing. The earlier preparation or host cutoff applies, less the original close reserve. The signed boot and root binding also fences worker enrollment.
+
+```bash
+# Controller after resolving inputs
+python -m aai.fleet.preparation bind "${real[@]}"
+# Trusted host in the corresponding CPU environment
+python -m aai.admission --private "$PREP" --role diagnosis --member collegemsg/M1/27611 --qualify
+# Controller
+python -m aai.fleet.preparation accept "${real[@]}" --role diagnosis --member collegemsg/M1/27611
+```
+
+Binding transfers the signed clock under a separate journal key and commits the compact input edition. Original scientific checks authenticate the dependencies during admission. The controller verifies the scoped receipt, witness, and capsule bytes, authenticates the transfer under its own key, and installs the decision last. Resume an interrupted acceptance with the same operands. Preserve the preparer's evidence and intermediate costs. Rebind after an input edition changes and after the complete diagnostic assessment. Finish outstanding handoffs before changing editions. Never use a worker root for admission or sizing.
+
+Repeat admission and acceptance for each designated member on the corresponding qualified runtime. Both historical Torch builds (`2.8.0+cpu` and `2.8.0+cu128`) use CPU inference here. Historical compatibility alone does not establish placement. Match the complete current runtime, including platform, at admission and capsule consumption. Count only confirmed, compatible CPU slots. Do not count the controller as a worker. No recalculation of historical training is part of admission. Only the controller can accept the prepared artifacts into the primary journal. The assessment takes the same exclusive lock as both import routes. Finish any pending import or member refresh first. Once assessment begins, the historical fingerprints are fixed. The controller's offline reader uses the signed, model-free projection. A compatible worker installs the transferred member and can retain one verified immutable predictor across grants.
 
 ### Placement and decisions
 

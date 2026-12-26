@@ -539,6 +539,15 @@ def _identity(path: Path) -> list:
     return [str(path), f.st_size, f.st_mtime_ns, f.st_ctime_ns, f.st_ino]
 
 
+def _sealed(database: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            database.with_name(database.name + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("Database has journal state")
+
+
 def _one(name, storage, freeze, register, design, private):
     binding = register["datasets"][name]
     folder = storage / "processed" / f"{name}-pcore-full-v1"
@@ -568,11 +577,7 @@ def _one(name, storage, freeze, register, design, private):
         "Wrong database identity or size",
     )
     # Frozen projections only. Refuse live or interrupted databases instead of ignoring journals.
-    for suffix in ("-wal", "-shm", "-journal"):
-        _check(
-            not database.with_name(database.name + suffix).exists(),
-            "Database has journal state",
-        )
+    _sealed(database)
     historical = schedule = None
     workload = register["workloads"][name]
     if name in FRAMES:
@@ -623,6 +628,7 @@ def _one(name, storage, freeze, register, design, private):
     _check(
         _identity(database) == identity["database"], "Projection changed during read"
     )
+    _sealed(database)
     summary = dict(
         identity=identity, summary_sha256=_digest(result["tables"]), **result
     )

@@ -154,6 +154,18 @@ def _identity(q):
     return digest({k: v for k, v in q.items() if k != "signature"})
 
 
+def _deployment(runtime, context):
+    fields(
+        context,
+        platform=runtime["platform"],
+        python=runtime["python"],
+        device=runtime["device"],
+        threads=runtime["cpu_threads"],
+    )
+    for package, version in context["runtime"].items():
+        require(runtime[package.replace("-", "_")] == version, "host numerical class")
+
+
 def review_inputs(store, model, *, stratum=None):
     """Describe the exact scope a separate capacity and scientific decision must cover."""
     isolation = None
@@ -185,11 +197,7 @@ def review_inputs(store, model, *, stratum=None):
         evidence = digest(assessment)
     q = qualification(store, model, stratum)
     require(q["clock"] == manifest["clock"], "qualification clock")
-    for package, version in q["context"]["runtime"].items():
-        require(
-            case.decision["runtime"][package.replace("-", "_")] == version,
-            "host numerical class",
-        )
+    _deployment(case.decision["runtime"], q["context"])
     return {
         "case": case.key,
         "preparation": digest(manifest),

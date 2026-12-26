@@ -159,9 +159,11 @@ def prepare(store, model):
             store.branch == "primary" and store.has("assessment"),
             "diagnostic assessment required",
         )
-        from ..fleet.deadline import guarded, preparation
+        from ..fleet.preparation import compute
 
-        return guarded(lambda: _prepare(store, model), *preparation(store.root))
+        return compute(
+            store.root, lambda: _prepare(store, model), role="recovery", sizing=True
+        )
     return _prepare(store, model)
 
 

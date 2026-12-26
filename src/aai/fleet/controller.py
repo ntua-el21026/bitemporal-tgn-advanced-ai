@@ -231,6 +231,10 @@ class Controller:
             self.stamp = stamp
             return
         slots = config["slots"]
+        if not self.dev:
+            from .preparation import check_lanes
+
+            check_lanes(self.root, slots)
         graph.capacity(slots)
         # Do not probe a timing host on restart or capacity refresh.
         paths = [Path(s["root"]) for s in slots.values()]
