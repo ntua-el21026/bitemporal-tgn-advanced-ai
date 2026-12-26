@@ -1,0 +1,4 @@
+dataset,train_groups,starts,m,p_lower,p_higher,d_lower,d_higher,L,t0,seed,panels,measured_panels,panel_status
+collegemsg,41172,257,16,1/8,5/16,67,306,1341,1082040961,7611,3,3,observed
+mooc,243909,257,18,1/9,5/18,8000000,36000000,153000000,0,7611,3,3,observed
+wikipedia,106925,257,16,1/8,5/16,27000000,132000000,534000000,0,7611,3,3,observed

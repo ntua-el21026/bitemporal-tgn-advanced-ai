@@ -1,0 +1,7 @@
+track,status,seed,queries,metric,value,best_epoch,pending_epoch
+benchtemp-tgn-mooc,completed,0,61763,benchtemp-batch-mean-ap,0.8705102486851031,7,10
+benchtemp-tgn-mooc,completed,0,61763,benchtemp-batch-mean-roc-auc,0.8790379870645169,7,10
+benchtemp-tgn-wikipedia,completed,0,23621,benchtemp-batch-mean-ap,0.9847505358063706,18,21
+benchtemp-tgn-wikipedia,completed,0,23621,benchtemp-batch-mean-roc-auc,0.9839943901370071,18,21
+wiki-v2-dygformer,pending,,,,,,
+wiki-v2-tgn,completed,1,23621,tgb-evaluator-mrr,0.33039599657058716,15,

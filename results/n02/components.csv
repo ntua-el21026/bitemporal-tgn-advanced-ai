@@ -1,0 +1,7 @@
+model,variant,store,read,head,objective
+M0,GRU,GRU bank · clocks,Temporal attention,Pair logit,BCE
+M1,TGN,Memory · messages,Graph attention,Link logit,BCE
+M2,JODIE,User / item banks,Time projection,−L2 distance,MSE + drift
+M3,DyRep,RNN · messages,Memory read,Link logit,BCE
+M4,TGAT,Ordered history,Recursive attention,Merge logit,BCE
+M5,DyGFormer,Ordered history,Paired sequences,Merge logit,BCE

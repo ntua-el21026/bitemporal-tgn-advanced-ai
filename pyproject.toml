@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aai-temporal"
+version = "0.1.0"
+description = "Bitemporal decision semantics and chronological evidence for AAI-A-1.0"
+requires-python = ">=3.12"
+
+[project.optional-dependencies]
+report = ["matplotlib>=3.8", "ipykernel>=6", "nbclient>=0.10", "nbformat>=5.10"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,8 @@
+stage,input,operation,check
+01,Release member,Retain physical rows,Stable identity
+02,Time groups,Partition and map roles,Complete boundaries
+03,Training groups,Fit features and calibrate,Training scope
+04,Selected weights,Replay train + validation,State and continuation
+05,Event suffix,Apply availability cutoff,Ordered membership
+06,Fixed requests,Score before updates,Layout and eligibility
+07,Paired operands,Aggregate valid contrasts,Support and exclusions
