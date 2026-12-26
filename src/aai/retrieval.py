@@ -369,7 +369,11 @@ def refresh(index: Index, requested: list[Member], stores: list[Path], output: P
         requested and len(set(requested)) == len(requested),
         "empty or duplicate members",
     )
-    require(output.resolve() == Path("results/n02").resolve(), "expected course tables")
+    require(output.resolve() == index.root / "evidence/n02", "controlled tables only")
+    output.mkdir(mode=0o700, exist_ok=True)
+    for path in Path("results/n02").glob("*.csv"):
+        if not (output / path.name).exists():
+            write_if_changed(output / path.name, path.read_bytes(), True)
     directory = index.root / "evidence"
     reader = Controlled(index, stores)
     epochs = [
@@ -420,7 +424,10 @@ def main():
     require(not args.store or args.member, "specify members to refresh")
     index = Index.open(args.private)
     if args.member:
-        refresh(index, args.member, args.store, Path("results/n02"))
+        from .campaign import require_clock
+
+        require_clock(index.root)
+        refresh(index, args.member, args.store, index.root / "evidence/n02")
     directory = index.root / "evidence"
     report = plan(index, csv_rows(directory / "missing.csv"))
     save(directory / "retrieval-plan.json", report)

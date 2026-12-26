@@ -271,6 +271,12 @@ def _resource(r):
         "logical_write_bytes",
         "allocator_peak_bytes",
         "network_bytes",
+        "journal_bytes",
+        "journal_ns",
+        "audit_journal_bytes",
+        "audit_journal_ns",
+        "reference_journal_bytes",
+        "reference_journal_ns",
     ):
         row[k] = r["timing"].get(k)
     if r["role"] == "profile":

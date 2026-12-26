@@ -4,7 +4,7 @@ from time import time_ns
 
 from .. import publication
 from ..design import read_design, require
-from ..lineage import digest, fields
+from ..lineage import digest, fields, pins
 from ..plan import plan
 from ..sealed import open_case
 from ..worker import Worker
@@ -73,19 +73,65 @@ def qualify(store, cpus, model=None):
     # Inject equal readings only for exercising the development harness.
     pairs = [(100, 100)] * 15 if generated else None
     with store.writer("qualification"), store.cost("qualification"):
-        q = host.qualify(store.root, store.namespace, cpus, readings=pairs)
-        store.put("host" if model is None else "host-" + model, q)
+        require(model in inputs.ROUTES, "qualification model")
+        if store.branch == "independent":
+            from .independent import authorize
+
+            require(model == "M2" and authorize(store), "restored qualification")
+        q = host.qualify(
+            store.root,
+            store.namespace,
+            cpus,
+            readings=pairs,
+            model=model,
+            branch=store.branch,
+        )
+        store.put("qualifications/" + q["stratum"], q)
     return q["stratum"]
 
 
-def review_inputs(store, model):
+def _select(store, kind, model, key):
+    # The short form exists solely for a single-route development fixture.
+    if key is None:
+        require(
+            store.namespace == "development", "explicit " + kind + " identity required"
+        )
+        found = []
+        for path in (store.base / kind).iterdir():
+            row = store.get(kind + "/" + path.name)
+            if row.get("scope", row)["model"] == model:
+                found.append(path.name)
+        require(len(found) == 1, "ambiguous or missing " + kind)
+        key = found[0]
+    pins(key)
+    return key
+
+
+def qualification(store, model, stratum):
+    key = _select(store, "qualifications", model, stratum)
+    q = store.get("qualifications/" + key)
+    fields(q, model=model, branch=store.branch)
+    require(
+        host.verify(store.root, q, store.namespace) == key, "qualification identity"
+    )
+    return q
+
+
+def _identity(q):
+    # Transport reauthenticates the envelope under each host's own key.
+    return digest({k: v for k, v in q.items() if k != "signature"})
+
+
+def review_inputs(store, model, *, stratum=None):
     """Describe the exact scope a separate capacity and scientific decision must cover."""
     isolation = None
+    trace = None
     if store.branch == "independent":
-        from .independent import authorize
+        from .independent import _restored_trace, authorize
 
         require(model == "M2", "exercise model")
         isolation = authorize(store)
+        trace = _restored_trace(store)
     case = inputs.projection(store, model)
     manifest = inputs.ready(store, case)
     calendars = inputs.schedules(case)
@@ -105,8 +151,7 @@ def review_inputs(store, model):
             "assessment controls changed",
         )
         evidence = digest(assessment)
-    q = store.get("host-" + model if store.has("host-" + model) else "host")
-    stratum = host.verify(store.root, q, store.namespace)
+    q = qualification(store, model, stratum)
     require(q["clock"] == manifest["clock"], "qualification clock")
     for package, version in q["context"]["runtime"].items():
         require(
@@ -118,51 +163,55 @@ def review_inputs(store, model):
         "preparation": digest(manifest),
         "assessment": evidence,
         "isolation": isolation,
+        "trace": trace,
         "model": model,
-        "stratum": stratum,
-        "qualification": digest(q),
+        "stratum": q["stratum"],
+        "host": q["context"]["boot"],
+        "runtime": digest(case.decision["runtime"]),
+        "namespace": store.namespace,
+        "qualification": _identity(q),
         "branch": store.branch,
         "clock": manifest["clock"],
         "version": store.version,
     }
 
 
-def feasible(clearance, scope, at):
-    """A signed decision comes from the independent execution authority."""
-    fields(clearance, scope=scope, approved=True)
-    limits = clearance["remaining_ns"]
-    require(
-        set(limits) == {"expected", "slower_host", "lost_worker"}
-        and all(type(v) is int and v > 0 for v in limits.values())
-        and all(
-            type(clearance[k]) is str and len(clearance[k]) == 64
-            for k in ("measurements", "plan")
-        )
-        and scope["clock"]["start_ns"] <= clearance["issued_ns"] <= at
-        and at + max(limits.values()) <= scope["clock"]["deadline_ns"],
-        "missing capacity evidence or insufficient elapsed budget",
-    )
+def _decision(store, scope, decision, at, *, live):
+    if decision is None:
+        require(store.namespace == "development", "external approval required")
+        return None
+    from ..fleet import budget
+
+    return budget.verify(store.root, scope, decision, at, live=live)
 
 
-def release(store, model):
-    """Validate a prior external decision. This function cannot grant approval."""
+def release(store, model, *, stratum=None, decision=None):
+    """Pin scientific and host authority. Only a separate grant permits a block."""
     with store.writer("release/" + model):
         store.clock()
-        scope = review_inputs(store, model)
-        record = {"scope": scope, "at": time_ns(), "clearance": None}
-        if store.namespace == "production":
-            decision = store.get("clearance/" + model)
-            feasible(decision, scope, record["at"])
-            record["clearance"] = digest(decision)
-        store.put("released/" + model, record)
-        return digest(record)
+        scope = review_inputs(store, model, stratum=stratum)
+        at = time_ns()
+        _decision(store, scope, decision, at, live=False)
+        record = {"scope": scope, "at": at, "decision": decision}
+        key = digest(record)
+        store.put("releases/" + key, record)
+        return key
 
 
-def check(store, case, manifest, *, active=False):
+def _release(store, key):
+    pins(key)
+    record = store.get("releases/" + key)
+    require(digest(record) == key, "foreign release")
+    return record
+
+
+def check(store, case, manifest, *, active=False, release=None):
+    """Authenticate the fixed release at its issue time, even on a later reader."""
     model = case.model
-    release_record = store.get("released/" + model)
-    scope = release_record["scope"]
-    q = store.get("host-" + model if store.has("host-" + model) else "host")
+    seal = _select(store, "releases", model, release)
+    record = _release(store, seal)
+    scope = record["scope"]
+    q = qualification(store, model, scope["stratum"])
     fields(
         scope,
         model=model,
@@ -170,30 +219,108 @@ def check(store, case, manifest, *, active=False):
         preparation=digest(manifest),
         version=store.version,
         branch=store.branch,
+        namespace=store.namespace,
         clock=manifest["clock"],
-        qualification=digest(q),
-        stratum=host.verify(store.root, q, store.namespace),
+        host=q["context"]["boot"],
+        runtime=digest(case.decision["runtime"]),
+        qualification=_identity(q),
     )
+    fields(q, clock=scope["clock"])
+    _decision(store, scope, record["decision"], record["at"], live=False)
     if store.namespace == "production":
-        decision = store.get("clearance/" + model)
         require(
-            scope["assessment"] == digest(store.get("assessment"))
-            and release_record["clearance"] == digest(decision),
-            "missing assessment or clearance",
+            scope["assessment"] == digest(store.get("assessment")), "missing assessment"
         )
-        feasible(decision, scope, time_ns() if active else release_record["at"])
         if active:
             require(scope["clock"] == store.clock(), "clock mismatch")
             if store.branch == "independent":
                 from .independent import authorize
 
                 require(
-                    model == "M2" and scope["isolation"] == authorize(store),
+                    model == "M2"
+                    and scope["isolation"] == authorize(store)
+                    and scope["trace"] == digest(store.get("trace")),
                     "exercise isolation",
                 )
     else:
+        require(scope["assessment"] is None, "namespace")
+    return q, seal
+
+
+def residual(at, deadline, remaining, reserve):
+    require(
+        set(remaining) == {"expected", "slower_host", "lost_worker"}
+        and all(type(n) is int and n > 0 for n in remaining.values())
+        and type(reserve) is int
+        and reserve > 0
+        and at + max(remaining.values()) <= deadline
+        and at + reserve < deadline,
+        "insufficient residual budget",
+    )
+
+
+def grant(store, key, seal, decision, at, *, live):
+    """Price the complete matched block once and retain the exact progress cut."""
+    if decision is None and store.namespace == "development":
+        return {
+            "release": seal,
+            "block": key,
+            "at": at,
+            "decision": None,
+            "development": True,
+            "deadline_ns": at + 300_000_000_000,
+            "reserve_ns": 1_000_000_000,
+        }
+    record = _release(store, seal)
+    require(at >= record["at"], "grant before release")
+    scope = record["scope"]
+    proof = _decision(store, scope, decision, at, live=live)
+    from ..fleet.budget import COURSE_END
+
+    deadline = min(COURSE_END, scope["clock"]["deadline_ns"])
+    if store.branch == "primary":
+        from ..fleet.graph import compile_plan, reason
+
+        cut = proof["cut"]
         require(
-            scope["assessment"] is None and release_record["clearance"] is None,
-            "namespace",
+            key not in cut["done"] and cut["assessment"] == scope["assessment"],
+            "unassessed or already complete",
         )
-    return q, digest(release_record)
+        task = compile_plan()[key]
+        windows = [
+            slot["until_ns"]
+            for name, slot in proof["slots"].items()
+            if slot["boot"] == scope["host"]
+            and slot["runtime"] == scope["runtime"]
+            and slot.get("releases", {}).get(task["member"]) == seal
+            and slot.get("stratum") == scope["stratum"]
+            and cut["running"].get(key, name) == name
+            and not reason(task, slot, at)
+        ]
+        require(windows, "no compatible approved host")
+    else:
+        isolation = store.get("isolation")
+        require(
+            key == "R08/1"
+            and digest(isolation) == scope["isolation"]
+            and proof["overheads"]["independent"]["pending"] > 0,
+            "physical recovery unbudgeted",
+        )
+        windows = [isolation["expires_ns"]]
+    if "bounded" in proof:
+        require(key in proof["bounded"]["keys"], "unapproved initial observation")
+        deadline = min(deadline, proof["bounded"]["stop_ns"])
+    else:
+        residual(at, deadline, proof["remaining_ns"], proof["reserve_ns"])
+    deadline = min(deadline, min(windows))
+    require(at + proof["reserve_ns"] < deadline, "host closing")
+    return {
+        "release": seal,
+        "block": key,
+        "at": at,
+        "decision": decision,
+        "cut": proof["cut_id"],
+        "deadline_ns": deadline,
+        "reserve_ns": proof["reserve_ns"],
+        "approval": digest(proof),
+    }

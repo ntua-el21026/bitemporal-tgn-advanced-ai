@@ -17,11 +17,11 @@ def batches():
     }
 
 
-def _scope(store, slots, active=False):
+def _scope(store, slots, active=False, *, release=None):
     model = slots[0].model
     case = inputs.projection(store, model)
     manifest = inputs.ready(store, case)
-    q, seal = gates.check(store, case, manifest, active=active)
+    q, seal = gates.check(store, case, manifest, active=active, release=release)
     w = workload.build(case, slots[0].schedule)
     require(manifest["keys"][w.schedule] == w.key, "unmatched workload")
     return w, manifest["pool_bytes"], q, seal
@@ -44,7 +44,10 @@ def _reference(store, w):
                 installed = inputs.install(store, w.case.model)
                 actual = workload.build(installed, w.schedule)
                 require(actual.key == w.key, "changed cold inputs")
-                source = service.reference(actual)
+                from .chunks import stream_to
+
+                with stream_to(store, key):
+                    source = service.reference(actual)
                 store.clock()
                 store.put(key, source)
         require(store.has(key), "missing reference")
@@ -60,6 +63,25 @@ def child(request):
     ticket = store.get(prefix + "/ticket")
     host.check_ticket(store.root, ticket)
     slot = workload.plan()[ticket["slot"]]
+    key = slot.block or slot.key
+    begin = store.get(prefix.rsplit("/", 1)[0] + "/begin")
+    fields(
+        ticket,
+        grant=digest(begin["grant"]),
+        block_id=begin["block_id"],
+        reservation=begin["pre"]["reservation"],
+        release=begin["release"],
+    )
+    fields(begin["grant"], block=key, release=ticket["release"], at=begin["at"])
+    fields(
+        request,
+        deadline_ns=begin["grant"]["deadline_ns"],
+        reserve_ns=begin["grant"]["reserve_ns"],
+    )
+    require(time_ns() < host.cutoff(request), "expired block")
+    require(
+        not store.has(prefix.rsplit("/", 1)[0] + "/unclosed"), "reconciled interruption"
+    )
     require(
         ticket["attempt"] == request["attempt"] and ticket["slot"] == request["slot"],
         "slot ticket",
@@ -67,7 +89,7 @@ def child(request):
     store.put(prefix + "/started", {"at": time_ns(), "ticket": digest(ticket)})
     case = inputs.install(store, slot.model)
     manifest = inputs.ready(store, case)
-    q, seal = gates.check(store, case, manifest, active=True)
+    q, seal = gates.check(store, case, manifest, active=True, release=ticket["release"])
     w = workload.build(case, slot.schedule)
     budget = manifest["pool_bytes"]
     fields(
@@ -75,12 +97,17 @@ def child(request):
     )
     require(w.key == manifest["keys"][w.schedule], "unprepared child")
     installation = monotonic_ns() - start
-    if slot.audit:
-        measured = host.measure(w, slot.policy, budget, profile=slot.role == "profile")
-        result = measured.pop("result")
-    else:
-        result = service.comparison(w, slot.role)
-        measured = {}
+    from .chunks import stream_to
+
+    with stream_to(store, prefix + "/answers"):
+        if slot.audit:
+            measured = host.measure(
+                w, slot.policy, budget, profile=slot.role == "profile"
+            )
+            result = measured.pop("result")
+        else:
+            result = service.comparison(w, slot.role)
+            measured = {}
     store.put(
         prefix + "/answers", {"ticket": digest(ticket), "result": result, **measured}
     )
@@ -92,7 +119,8 @@ def child(request):
         }
         store.put(prefix + "/obligation", identity)
         begin = monotonic_ns()
-        private = service.run(w, slot.policy, budget, audit=True)
+        with stream_to(store, prefix + "/audit"):
+            private = service.run(w, slot.policy, budget, audit=True)
         elapsed = monotonic_ns() - begin
         store.put(
             prefix + "/audit",
@@ -104,12 +132,14 @@ def child(request):
             w,
             slot.policy,
             budget,
-            result,
-            private,
+            store.get(prefix + "/answers")["result"],
+            store.get(prefix + "/audit")["result"],
             store.get("references/" + slot.schedule),
         )
     else:
-        service.verify_comparison(w, slot.role, result)
+        service.verify_comparison(
+            w, slot.role, store.get(prefix + "/answers")["result"]
+        )
     store.clock()
     return {
         "ticket": digest(ticket),
@@ -132,45 +162,92 @@ def _locations(store, key):
 
 def _bracket(store, path, q):
     begin = store.get(path + "/begin")
+    require(not store.has(path + "/unclosed"), "reconciled interruption")
     end = store.get(path + "/end")
     fields(end, begin=digest(begin))
     return host.check(q, begin["pre"], end["post"]), begin, end
 
 
-def _run(store, key, slots, scope, reservation):
+def _interrupt(store, path):
+    # This record is a disposition, never a substitute for a closing bracket.
+    begin = store.get(path + "/begin")
+    positions = []
+    for pos in range(1, len(begin["order"]) + 1):
+        for name in ("ticket", "started", "receipt", "obligation"):
+            ref = f"{path}/{pos}/{name}"
+            if store.has(ref):
+                positions.append([pos, name, digest(store.get(ref))])
+    return store.once(
+        path + "/unclosed",
+        lambda: {
+            "at": time_ns(),
+            "begin": digest(begin),
+            "retained": positions,
+            "status": "interrupted",
+            "eligible": False,
+        },
+    )
+
+
+def reconcile(store, key):
+    """Fence an interrupted attempt under its writer lock, also after expiry."""
+    require(key in batches(), "unknown reconciliation key")
+    with host.reserve_lock(store.root), store.writer(key):
+        paths = _locations(store, key)
+        if paths and not store.has(paths[-1] + "/end"):
+            return _interrupt(store, paths[-1])
+
+
+def _run(store, key, slots, scope, reservation, *, decision=None):
     w, budget, q, seal = scope
     prior = _locations(store, key)
     if prior:
         # Never resume a partial timing or treat an intrinsic failure as a retry.
         last = prior[-1]
-        decision, _, end = _bracket(store, last, q)
+        if not store.has(last + "/end"):
+            _interrupt(store, last)
+            return False
+        previous, initial, end = _bracket(store, last, q)
+        fields(initial, release=seal, workload=w.key)
         if (
-            decision["valid"]
+            previous["valid"]
             or end["intrinsic"]
             or len(prior) == 3
             or not slots[0].block
         ):
             return False
     path = f"attempts/{key}/{len(prior)}"
+    idle = reservation.preflight()
+    if not idle["development"] and not idle["health"]["valid"]:
+        store.put("preflight/" + reservation.token, idle)
+        raise ValueError(f"{key} preflight: " + ", ".join(idle["health"]["reasons"]))
+    at = time_ns()
+    grant = gates.grant(store, key, seal, decision, at, live=True)
     before = reservation.pre()
     block_id = secrets.token_hex(16)
     begin = {
+        "preflight": idle,
+        "grant": grant,
         "pre": before,
         "order": [s.key for s in slots],
         "block_id": block_id,
         "workload": w.key,
         "release": seal,
-        "at": time_ns(),
+        "at": at,
     }
     store.put(path + "/begin", begin)
     receipts = []
     intrinsic = False
     for pos, slot in enumerate(slots, 1):
+        if time_ns() >= host.cutoff(grant | {"namespace": store.namespace}):
+            _interrupt(store, path)
+            return False
         store.clock()
         prefix = path + f"/{pos}"
         attempt = secrets.token_hex(16)
         ticket = {
             "slot": slot.key,
+            "grant": digest(grant),
             "configuration": slot.configuration,
             "position": slot.position,
             "attempt": attempt,
@@ -190,6 +267,8 @@ def _run(store, key, slots, scope, reservation):
             "slot": slot.key,
             "path": prefix,
             "attempt": attempt,
+            "deadline_ns": grant["deadline_ns"],
+            "reserve_ns": grant["reserve_ns"],
         }
         try:
             receipt = reservation.launch(request)
@@ -222,24 +301,33 @@ def _run(store, key, slots, scope, reservation):
     )
 
 
-def execute(store, key):
+def execute(store, key, *, release=None, decision=None):
     slots = batches()[key]
     require(store.branch == "primary" or key == "R08/1", "exercise scope")
     with store.writer(key), store.cost(key):
         with host.shared(store.root):
-            scope = _scope(store, slots, True)
+            scope = _scope(store, slots, True, release=release)
             if slots[0].audit:
                 _reference(store, scope[0])
         while True:
             with host.reserve(store.root, scope[2]) as reservation:
-                again = _run(store, key, slots, scope, reservation)
-            if not again:
-                break
+                again = _run(store, key, slots, scope, reservation, decision=decision)
+            # A real replacement needs a new, current decision. No partial retry.
+            if not again or decision is not None:
+                return again
 
 
 def _semantic(result):
+    # The verified chain covers every complete group. Paths and wall times
+    # differ across independent profiles, audits and physical restorations.
     return digest(
-        [result[k] for k in ("config", "initial", "groups", "counts", "terminal")]
+        [
+            result["config"],
+            result["initial"],
+            result["groups"].record["tail"],
+            result["counts"],
+            result["terminal"],
+        ]
     )
 
 
@@ -283,6 +371,13 @@ def _answers(store, w, slot, budget, prefix, ticket, row, source):
         semantic=_semantic(measured),
         audit_ns=audit["elapsed_ns"],
     )
+    for label, item in (
+        ("", measured),
+        ("audit_", audit["result"]),
+        ("reference_", source),
+    ):
+        for field in ("journal_bytes", "journal_ns"):
+            timing[label + field] = item["groups"].record[field]
     if slot.role == "profile":
         row["profile"] = measured["profile"]
 
@@ -301,15 +396,15 @@ def _records(store, key, slots, cache):
         if model not in cache:
             case = inputs.projection(store, model)
             manifest = inputs.ready(store, case)
-            q, seal = gates.check(store, case, manifest)
             calendars = inputs.schedules(case)
             pool = service.verify_size(calendars, store.get(f"inputs/{model}/sizing"))
             require(
                 manifest["keys"] == {w.schedule: w.key for w in calendars},
                 "calendar lineage",
             )
-            cache[model] = ({w.schedule: w for w in calendars}, pool, q, seal)
-        calendars, budget, q, seal = cache[model]
+            require(pool == manifest["pool_bytes"], "sizing differs")
+            cache[model] = ({w.schedule: w for w in calendars}, pool, case, manifest)
+        calendars, budget, case, manifest = cache[model]
         w = calendars[slots[0].schedule]
         schedule = workload.metadata(w)
         if slots[0].audit:
@@ -319,17 +414,45 @@ def _records(store, key, slots, cache):
     except INVALID as exc:
         scope_error = "input_or_release_" + type(exc).__name__
 
+    prior = None
     for number, path in enumerate(paths):
+        allowed, prior = prior, None
+        q = None
+        grant = {}
         block_error = scope_error
         disturbed = False
         if not block_error:
             try:
+                begin = store.get(path + "/begin")
+                q, seal = gates.check(store, case, manifest, release=begin["release"])
+                grant = begin["grant"]
+                require(
+                    grant
+                    == gates.grant(
+                        store, key, seal, grant["decision"], begin["at"], live=False
+                    ),
+                    "grant lineage",
+                )
+                fields(
+                    begin["preflight"],
+                    stratum=q["stratum"],
+                    reservation=begin["pre"]["reservation"],
+                    development=q["injected"],
+                )
+                idle = begin["preflight"]
+                require(
+                    idle["health"] == host.idle_health(q, idle["before"], idle["after"])
+                    and (q["injected"] or idle["health"]["valid"]),
+                    "failed preflight",
+                )
+                require(not number or allowed == seal, "ineligible replacement")
                 decision, begin, end = _bracket(store, path, q)
                 fields(
                     begin, workload=w.key, release=seal, order=[s.key for s in slots]
                 )
                 _check_time(w, begin["at"])
                 _check_time(w, end["at"])
+                require(end["at"] < grant["deadline_ns"], "late block closure")
                 require(
                     len(end["receipts"]) == len(slots) and begin["at"] <= end["at"],
                     "block coverage",
@@ -341,6 +464,8 @@ def _records(store, key, slots, cache):
                 )
                 if not decision["valid"]:
                     disturbed = not end["intrinsic"]
+                    if disturbed and slots[0].block:
+                        prior = seal
                     block_error = "external_" + "_".join(decision["reasons"])
             except INVALID as exc:
                 block_error = "unclosed_or_invalid_block_" + type(exc).__name__
@@ -352,6 +477,8 @@ def _records(store, key, slots, cache):
                 continue
             row = {
                 "slot": slot.key,
+                "release": None,
+                "decision": None,
                 "attempt": digest(prefix),
                 "block_id": digest(path),
                 "block_attempt": number,
@@ -368,9 +495,14 @@ def _records(store, key, slots, cache):
                 "disturbed": disturbed,
             }
             rows.append(row)
-            if scope_error:
+            if scope_error or q is None:
                 continue
             row.update(
+                release=seal,
+                decision=grant.get("decision") if isinstance(grant, dict) else None,
+                grant=digest(grant),
+                host=q["context"]["boot"],
+                qualification=gates._identity(q),
                 workload=w.key,
                 stratum=q["stratum"],
                 pool_bytes=budget,
@@ -381,7 +513,11 @@ def _records(store, key, slots, cache):
             )
             try:
                 ticket = store.get(prefix + "/ticket")
-                row.update(attempt=ticket["attempt"], block_id=ticket["block_id"])
+                row.update(
+                    attempt=ticket["attempt"],
+                    block_id=ticket["block_id"],
+                    reservation=ticket["reservation"],
+                )
                 fields(
                     ticket,
                     slot=slot.key,
@@ -391,6 +527,7 @@ def _records(store, key, slots, cache):
                     stratum=q["stratum"],
                     pool_bytes=budget,
                     release=seal,
+                    grant=digest(begin["grant"]),
                 )
                 _check_time(w, ticket["at"])
                 receipt = store.get(prefix + "/receipt")
@@ -408,7 +545,11 @@ def _records(store, key, slots, cache):
                     )
                 launch = receipt["launch"]
                 if launch:
-                    fields(launch, reservation=ticket["reservation"])
+                    fields(
+                        launch,
+                        reservation=ticket["reservation"],
+                        cutoff_ns=grant["deadline_ns"] - grant["reserve_ns"],
+                    )
                     row.update(
                         actual_position=slot.position,
                         launch=launch,
@@ -426,7 +567,8 @@ def _records(store, key, slots, cache):
                 last = receipt["completed_ns"]
                 _check_time(w, last)
                 require(
-                    ticket["at"] <= last
+                    ticket["at"] <= last < launch["cutoff_ns"]
+                    and launch["timeout"] is False
                     and launch["returncode"] == 0
                     and launch["elapsed_ns"] > 0,
                     "launch evidence",
@@ -459,7 +601,13 @@ def _records(store, key, slots, cache):
                     if isinstance(exc, FileNotFoundError)
                     else "invalid_" + type(exc).__name__,
                 )
+        if prior and any(
+            r["status"] == "failed" and not r.get("launch", {}).get("sync_failure")
+            for r in rows
+        ):
+            prior = None
         if len(rows) != len(slots):
+            prior = None
             for row in rows:
                 row.update(
                     block_valid=False,

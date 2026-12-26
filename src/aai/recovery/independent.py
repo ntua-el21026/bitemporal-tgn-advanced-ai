@@ -16,6 +16,7 @@ from time import time_ns
 from .. import admission
 from ..design import read_design, require
 from ..evidence import read
+from ..fleet import budget, capsule
 from ..journal import Journal
 from ..lineage import digest, fields, pins
 from ..sealed import open_case
@@ -74,10 +75,15 @@ def _attestation(store):
         "production physical restoration only",
     )
     proof = store.get("isolation")
+    require(
+        proof == budget.approved(store.root / "fleet", "isolation"),
+        "missing external isolation authority",
+    )
     clock = store.clock()
     fields(
         proof,
-        schema="n04-physical-copy-v1",
+        schema="n04-physical-copy-v2",
+        branch=store.branch,
         clock=clock,
         version=store.version,
         keys=list(workload.exercise()),
@@ -106,27 +112,37 @@ def authorize(store):
     require(
         receipt["isolation"] == isolation
         and digest(inventory) == proof["manifest"]
+        and inventory["paths"] == _logical_paths(store.root)
         and inventory["code"] == sha256(Path(__file__).read_bytes()).hexdigest(),
         "unknown restore point or changed exercise implementation",
     )
+    _media(proof, _paths(store.root))
     return isolation
 
 
 def _paths(root):
     """Only restored course and inherited dependencies are eligible for readback."""
-    inventory = read(root / "evidence/inventory.json")
-    db = Path(read(root / "sources/mooc.json")["identity"]["database"][0])
-    fixed = [
+    case = digest(read(admission.decision_path(root, _DIAGNOSTIC)))
+    folder = root / "n03/production/members" / case
+    source = root / "sources/mooc.json"
+    db = Path(read(source)["identity"]["database"][0])
+    return [
         root / "n03/production",
         root / "n04/production/primary",
         root / "admissions",
-        root / "evidence",
-        root / "sources",
+        root / "fleet/decisions",
+        root / "fleet/reviewer.pem",
+        source,
         db,
-        Path(inventory["freeze_directory"]),
-        Path(inventory["registry"]),
+        folder / "manifest",
+        folder / "state",
+        folder / "events",
     ]
-    return [*fixed, *(Path(p) for p in inventory["stores"] if Path(p).exists())]
+
+
+def _logical_paths(root):
+    # The physical copy uses the same absolute names on a disconnected host.
+    return [str(p.resolve(strict=True)) for p in _paths(root)]
 
 
 def _diagnosis(worker):
@@ -181,6 +197,8 @@ def _inventory(primary, disks, target=None):
     reader = Worker(read_design(), case, primary.journal, readonly=True)
     return {
         "primary_disks": sorted(disks),
+        "paths": _logical_paths(primary.root),
+        "capsule": digest(capsule.manifest(primary.journal, case.key)),
         "code": sha256(Path(__file__).read_bytes()).hexdigest(),
         "diagnosis": _diagnosis(reader),
         "decision": case.key,
@@ -203,9 +221,10 @@ def manifest(primary):
 def prepare(root):
     """Rebind verified input copies. Neither release nor host qualification transfers."""
     store = Store(root, "production", exercise=True)
-    isolation = _attestation(store)
     with host.shared(root), store.writer("restore"), store.cost("restore"):
-        proof = store.get("isolation")
+        proof = budget.approved(root / "fleet", "isolation")
+        require(store.once("isolation", lambda: proof) == proof, "isolation conflict")
+        isolation = _attestation(store)
         _media(proof, _paths(root))
         original = Store(root, "production")
         inventory = _inventory(original, proof["primary_disks"], store)
@@ -219,49 +238,124 @@ def prepare(root):
         return digest(receipt)
 
 
-def _rerun_trace(store, isolation):
-    decision = read(admission.decision_path(store.root, _DIAGNOSTIC))
-    case = admission.consume(store.root, decision, "diagnosis")
+def _journal(store, isolation):
     journal = Journal(store.root, "production")
     journal.base = store.root / "n03-independent" / "production"
     journal.secret = journal.sign(b"independent/" + isolation.encode("ascii"))
-    worker = Worker(read_design(), case, journal)
-    target = worker.units[workload.exercise()[0]]
-    for key in (*target.parents, target.key):
-        worker.execute(worker.units[key])
-    return case.key, _diagnosis(worker)
+    return journal
 
 
-def run(root):
-    """Repeat the registered trace and block only after independent host release."""
-    store = Store(root, "production", exercise=True)
+def trace_scope(store):
+    """The diagnostic and timing routes may require different interpreters."""
     isolation = authorize(store)
-    receipt = store.get("restored")
-    expected = receipt["inventory"]
-    proof = store.get("isolation")
-    with store.writer("exercise"), store.cost("physical recovery"):
-        with host.shared(root):
-            _media(proof, _paths(root))
-            case = inputs.projection(store, "M2")
-            gates.check(store, case, inputs.ready(store, case), active=True)
-            require(not store.has("outcome"), "exercise already complete")
-            decision, diagnosis = _rerun_trace(store, isolation)
-            require(
-                decision == expected["decision"] and diagnosis == expected["diagnosis"],
-                "diagnostic recovery differs",
-            )
-        commands.execute(store, _BLOCK)
-        comparison = _comparison(store)
+    restored = store.get("restored")
+    inventory = restored["inventory"]
+    key = inventory["decision"]
+    source = capsule.manifest(store.journal, key)
+    require(digest(source) == inventory["capsule"], "changed restored capsule")
+    return {
+        "branch": store.branch,
+        "namespace": store.namespace,
+        "version": store.version,
+        "isolation": isolation,
+        "restored": digest(restored),
+        "case": key,
+        "host": host._boot(),
+        "runtime": source["decision"]["runtime"],
+        "clock": store.clock(),
+        "unit": workload.exercise()[0],
+        "stratum": digest([isolation, key, "trace"]),
+    }
+
+
+def trace(root, *, decision):
+    """Run M1 only. The new authenticated trace stays on the independent branch."""
+    store = Store(root, "production", exercise=True)
+    with host.shared(root), store.writer("trace"), store.cost("restored trace"):
+        scope = trace_scope(store)
+        issued = time_ns()
+        proof = budget.verify(root, scope, decision, issued, live=True)
         require(
-            comparison == expected["comparison"] and isolation == authorize(store),
-            "policy recovery or isolation differs",
+            proof["overheads"]["independent"]["pending"] > 0,
+            "physical recovery unbudgeted",
+        )
+        require(not store.has("trace"), "trace already complete")
+        isolation = scope["isolation"]
+        case = capsule.install(
+            store.journal, scope["case"], "/".join(map(str, _DIAGNOSTIC))
+        )
+        worker = Worker(read_design(), case, _journal(store, isolation))
+        target = worker.units[scope["unit"]]
+        for key in (*target.parents, target.key):
+            worker.execute(worker.units[key])
+        diagnosis = _diagnosis(worker)
+        expected = store.get("restored")["inventory"]
+        require(
+            diagnosis == expected["diagnosis"] and isolation == authorize(store),
+            "diagnostic recovery differs",
         )
         return store.put(
-            "outcome",
+            "trace",
             {
-                "restored": digest(receipt),
+                "scope": scope,
+                "decision": decision,
+                "issued": issued,
                 "diagnosis": diagnosis,
-                "comparison": comparison,
                 "completed_ns": time_ns(),
             },
         )
+
+
+def _restored_trace(store):
+    """Reopen the independent diagnostic evidence without importing its runtime."""
+    row = store.get("trace")
+    scope = trace_scope(store)
+    fields(row, scope=scope)
+    budget.verify(store.root, scope, row["decision"], row["issued"], live=False)
+    case = open_case(store.root, _DIAGNOSTIC)
+    reader = Worker(
+        read_design(), case, _journal(store, scope["isolation"]), readonly=True
+    )
+    require(
+        case.key == scope["case"]
+        and row["diagnosis"]
+        == _diagnosis(reader)
+        == store.get("restored")["inventory"]["diagnosis"],
+        "restored trace evidence",
+    )
+    return digest(row)
+
+
+def run(root, *, release, decision):
+    """Run the separately authorized M2 block against the restored evidence."""
+    store = Store(root, "production", exercise=True)
+    with store.writer("exercise"), store.cost("physical recovery"):
+        with host.shared(root):
+            isolation = authorize(store)
+            receipt = store.get("restored")
+            trace_id = _restored_trace(store)
+            case = inputs.projection(store, "M2")
+            gates.check(
+                store, case, inputs.ready(store, case), active=True, release=release
+            )
+            require(not store.has("outcome"), "exercise already complete")
+        again = commands.execute(store, _BLOCK, release=release, decision=decision)
+        if again:
+            return {"status": "disturbed", "replacement_requires_new_grant": True}
+        with host.shared(root):
+            comparison = _comparison(store)
+            require(
+                comparison == receipt["inventory"]["comparison"]
+                and isolation == authorize(store),
+                "policy recovery or isolation differs",
+            )
+            return store.put(
+                "outcome",
+                {
+                    "restored": digest(receipt),
+                    "trace": trace_id,
+                    "release": release,
+                    "comparison": comparison,
+                    "completed_ns": time_ns(),
+                },
+            )

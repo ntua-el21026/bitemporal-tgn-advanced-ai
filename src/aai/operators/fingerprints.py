@@ -58,15 +58,13 @@ def _feature_encoder():
     return encode
 
 
-def fingerprint(value):
-    """Content identity over nested scalar, tensor and container types."""
-    h = hashlib.sha256()
+def _stream(value, update, *, rows=False):
     encode_features = None
 
     def add(tag, data):
-        h.update(tag)
-        h.update(len(data).to_bytes(8, "big"))
-        h.update(data)
+        update(tag)
+        update(len(data).to_bytes(8, "big"))
+        update(data)
 
     def visit(x):
         nonlocal encode_features
@@ -97,7 +95,7 @@ def fingerprint(value):
             ):
                 if encode_features is None:
                     encode_features = _feature_encoder()
-                h.update(encode_features(x))
+                update(encode_features(x))
             else:
                 for item in x:
                     visit(item)
@@ -105,12 +103,42 @@ def fingerprint(value):
             add(b"J", canonical(x))
 
     try:
-        visit(value)
-        return h.hexdigest()
+        if rows:
+            for row in value:
+                visit(row)
+        else:
+            visit(value)
     finally:
         # Release any feature buffers immediately, even on rejected input.
         # Otherwise the recursive visitor can retain its closure until cyclic GC.
         encode_features = None
+
+
+def fingerprint(value):
+    """Content identity over nested scalar, tensor and container types."""
+    h = hashlib.sha256()
+    _stream(value, h.update)
+    return h.hexdigest()
+
+
+def row_words(rows):
+    """The precise bytes of individual entries of a typed list, in order."""
+    encoded = bytearray()
+    _stream(rows, encoded.extend, rows=True)
+    return bytes(encoded)
+
+
+def history_fingerprint(count, blocks, tail, extrema):
+    """Emit the same typed (row list, extrema) as a single direct scan."""
+    h = hashlib.sha256()
+    for tag, n in ((b"U", 2), (b"L", count)):
+        size = str(n).encode("ascii")
+        h.update(tag + len(size).to_bytes(8, "big") + size)
+    for block in blocks:
+        h.update(block)
+    _stream(tail, h.update, rows=True)
+    _stream(extrema, h.update)
+    return h.hexdigest()
 
 
 def rng_state(device):

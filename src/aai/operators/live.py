@@ -7,14 +7,17 @@ tensor version guards supplement, but never replace, the portable word pin.
 """
 
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import islice
 
 import torch
 
 from ..design import require
 from .common import Event
-from .fingerprints import fingerprint, rng_state
+from .fingerprints import fingerprint, history_fingerprint, rng_state, row_words
 from .graph import TemporalGraphOperator, _check_message
 from .history import HistoryOperator
 from .jodie import JodieOperator
@@ -241,6 +244,113 @@ _CONTROLS = (
 )
 
 
+_SESSION = ContextVar("n03_live_history", default=None)
+
+
+@contextmanager
+def session(op, metrics, *, warm, fork):
+    """One bounded set of immutable typed input words for an isolated batch.
+
+    Each use still compares every live field in order and rehashes the bytes.
+    A nonmatching block is encoded directly. No model tensor or mutable index
+    is certified by an earlier fingerprint.
+    """
+    require(_SESSION.get() is None, "nested live owner")
+    rows, blocks = [], []
+    used = 0
+    if warm:
+        source = iter(op.events.values())
+        while len(rows) < 65536:
+            part = tuple(islice(source, 64))
+            if not part:
+                break
+            block = row_words(e.row() for e in part)
+            if used + len(block) > 12 * 1024**2:
+                break
+            blocks.append(block)
+            used += len(block)
+            rows.extend(
+                (e.eid, e.src, e.dst, e.tick, e.available, e.feature) for e in part
+            )
+    metrics["warm_bytes"] = max(metrics["warm_bytes"], used)
+    token = _SESSION.set((tuple(rows), tuple(blocks), fork, metrics))
+    try:
+        yield
+    finally:
+        _SESSION.reset(token)
+
+
+def fork_memo(op):
+    """Share only immutable input objects, while copying the owning map."""
+    current = _SESSION.get()
+    if not current or not current[2]:
+        return None
+    current[3]["fast_forks"] += 1
+    memo = {id(op.events): op.events.copy()}
+    if isinstance(op, TemporalGraphOperator):
+        # Active role messages have exclusive storage, established by the
+        # preceding live witness. Skip generic Python tensor pickling.
+        for pending, store in (
+            (op.pending_src, op.memory.msg_s_store),
+            (op.pending_dst, op.memory.msg_d_store),
+        ):
+            for owner in pending:
+                for t in store[owner]:
+                    if type(t) is torch.Tensor and t.is_contiguous():
+                        memo[id(t)] = t.clone()
+    return memo
+
+
+def _direct_history(op):
+    ordered = []
+    extrema = None
+    for eid, event in op.events.items():
+        require(type(eid) is int and eid == event.eid, "Live event owner differs")
+        ordered.append(event.row())
+        if extrema is None:
+            extrema = event.tick, event.available
+        else:
+            extrema = max(extrema[0], event.tick), max(extrema[1], event.available)
+    return fingerprint((ordered, extrema)), extrema
+
+
+def _live_history(op):
+    current = _SESSION.get()
+    if not current or not current[0]:
+        return _direct_history(op)
+    warm, blocks, _, metrics = current
+    source = iter(op.events.items())
+    extrema = None
+    for key in warm:
+        eid, e = next(source, (None, None))
+        if (
+            type(eid) is not int
+            or type(e) is not Event
+            or eid != key[0]
+            or type(e.eid) is not int
+            or type(e.src) is not int
+            or type(e.dst) is not int
+            or type(e.tick) is not int
+            or type(e.available) is not int
+            or (e.eid, e.src, e.dst, e.tick, e.available) != key[:5]
+            or e.feature is not key[5]
+            and row_words([e.feature]) != row_words([key[5]])
+        ):
+            return _direct_history(op)
+        extrema = (
+            (e.tick, e.available)
+            if extrema is None
+            else (max(extrema[0], e.tick), max(extrema[1], e.available))
+        )
+    tail = []
+    for eid, e in source:
+        require(type(eid) is int and eid == e.eid, "Live event owner differs")
+        tail.append(e.row())
+        extrema = (max(extrema[0], e.tick), max(extrema[1], e.available))
+    metrics["warm_rows_checked"] += len(warm)
+    return history_fingerprint(len(op.events), blocks, tail, extrema), extrema
+
+
 def witness(op, *, device=None):
     """Certify actual frozen stores, with no export, repair or state installation."""
     model = op.config["model_id"]
@@ -254,15 +364,7 @@ def witness(op, *, device=None):
         and not getattr(op, "live_rows", None),
         "Unfrozen or unsupported live operator",
     )
-    ordered = []
-    extrema = None
-    for eid, event in op.events.items():
-        require(type(eid) is int and eid == event.eid, "Live event owner differs")
-        ordered.append(event.row())
-        if extrema is None:
-            extrema = event.tick, event.available
-        else:
-            extrema = max(extrema[0], event.tick), max(extrema[1], event.available)
+    history, extrema = _live_history(op)
     _check(op.events.extrema, extrema, "history extrema")
     params = dict(op.named_parameters())
     require(
@@ -286,7 +388,7 @@ def witness(op, *, device=None):
         str(op.device),
         fingerprint(params),
         fingerprint(rng_state(target)),
-        fingerprint((ordered, extrema)),
+        history,
         fingerprint(stores),
     )
 

@@ -23,7 +23,7 @@ from .graph import TemporalGraphOperator
 from .history import HistoryOperator
 from .indexed import cooccurrence_counts
 from .jodie import JodieOperator
-from .live import disjoint, privatize, score_guard, witness
+from .live import disjoint, fork_memo, privatize, score_guard, witness
 from .tgat import score_frozen_query
 
 __all__ = ["Event", "Frozen", "configure_cpu", "generated", "restore"]
@@ -219,7 +219,7 @@ class Frozen:
     def fork(self):
         """Check storage ranges and mutable ownership on both sides of detachment."""
         pin = self.identity()
-        child = deepcopy(self)
+        child = deepcopy(self, fork_memo(self.op))
         disjoint(self.op, child.op)
         require(pin == self.identity() == child.identity(), "detached owner changed")
         return child

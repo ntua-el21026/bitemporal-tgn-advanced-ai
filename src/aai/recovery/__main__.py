@@ -27,6 +27,11 @@ def main():
             "verify",
             "reduce",
             "report",
+            "preflight",
+            "reconcile",
+            "manifest",
+            "trace-scope",
+            "exercise-trace",
             "restore-inputs",
             "exercise",
         ),
@@ -36,6 +41,9 @@ def main():
     parser.add_argument("--model", choices=("M1", "M2"))
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--key")
+    parser.add_argument("--stratum")
+    parser.add_argument("--release")
+    parser.add_argument("--decision")
     parser.add_argument("--independent", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--development", action="store_true")
@@ -63,44 +71,83 @@ def main():
     if a.independent:
         require(
             a.production
-            and action in ("restore-inputs", "exercise", "scope", "qualify", "release"),
+            and action
+            in (
+                "restore-inputs",
+                "exercise",
+                "scope",
+                "qualify",
+                "release",
+                "preflight",
+                "trace-scope",
+                "exercise-trace",
+                "reconcile",
+            ),
             "independent branch",
         )
-    if action in ("prepare", "release", "scope") and not a.model:
+    if (
+        action in ("prepare", "release", "scope", "qualify", "preflight")
+        and not a.model
+    ):
         parser.error("Choose a designated model")
     store = Store(
         root, ns, create=action in ("qualify", "prepare"), exercise=a.independent
     )
     if action == "execute":
+        require(a.development, "production grants require aai.fleet dispatch")
         require(
             a.key in commands.batches(), "one matched block or separate comparison key"
         )
-        commands.execute(store, a.key)
-        print("Closed attempt ledger", a.key)
+        again = commands.execute(store, a.key, release=a.release, decision=a.decision)
+        print(json.dumps({"key": a.key, "replacement_requires_new_grant": again}))
+        return
+    if action == "reconcile":
+        print(json.dumps(commands.reconcile(store, a.key)))
+        return
+    if action == "preflight":
+        q = gates.qualification(store, a.model, a.stratum)
+        with host.reserve(root, q) as reservation:
+            record = reservation.preflight()
+            store.put("preflight/" + reservation.token, record)
+            print(json.dumps({"stratum": a.stratum, "health": record["health"]}))
         return
     if action == "qualify":
         require(a.cpu is not None, "one fixed CPU")
         print(gates.qualify(store, (a.cpu,), a.model))
         return
-    if action in ("restore-inputs", "exercise"):
+    if action in ("restore-inputs", "exercise", "trace-scope", "exercise-trace"):
         from . import independent
 
         require(a.independent, "restored physical copy required")
-        print(
-            independent.prepare(root)
-            if action == "restore-inputs"
-            else independent.run(root)
-        )
+        if action == "restore-inputs":
+            print(independent.prepare(root))
+        elif action == "trace-scope":
+            with host.shared(root):
+                print(json.dumps(independent.trace_scope(store)))
+        elif action == "exercise-trace":
+            print(independent.trace(root, decision=a.decision))
+        else:
+            print(
+                json.dumps(
+                    independent.run(root, release=a.release, decision=a.decision)
+                )
+            )
         return
     with host.shared(root):
-        if action == "prepare":
+        if action == "manifest":
+            from . import independent
+
+            result = independent.manifest(store)
+        elif action == "prepare":
             result = inputs.prepare(store, a.model)
         elif action == "assess":
             result = gates.assess(store)
         elif action == "scope":
-            result = gates.review_inputs(store, a.model)
+            result = gates.review_inputs(store, a.model, stratum=a.stratum)
         elif action == "release":
-            result = gates.release(store, a.model)
+            result = gates.release(
+                store, a.model, stratum=a.stratum, decision=a.decision
+            )
         elif action == "verify":
             rows = commands.verify(store, a.key)
             result = [

@@ -94,7 +94,7 @@ class Store:
         atomic(self.base / key, pin + data, new=True)
         return pin.hex()
 
-    def get(self, key, *, binary=False):
+    def get(self, key, *, binary=False, raw=False):
         path = self.base / key
         require(
             not path.is_symlink() and path.resolve().is_relative_to(self.base),
@@ -107,7 +107,10 @@ class Store:
         )
         if binary:
             return data[32:]
-        return json.loads(zlib.decompress(data[32:]), object_pairs_hook=unique)
+        from .chunks import open_rows
+
+        record = json.loads(zlib.decompress(data[32:]), object_pairs_hook=unique)
+        return record if raw else open_rows(self, key, record)
 
     def has(self, key):
         return (self.base / key).is_file()

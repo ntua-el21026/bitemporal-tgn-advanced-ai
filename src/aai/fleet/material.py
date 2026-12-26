@@ -1,0 +1,184 @@
+"""Resolve accepted, completed dependencies only. No campaign or provider client."""
+
+import fcntl
+import json
+import os
+from collections import Counter
+from hashlib import file_digest, sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from ..design import require
+from ..evidence import read, save
+from ..journal import Journal, atomic
+from ..lineage import fields, numerical_class, pins
+from ..retrieval import Controlled, Index, csv_rows, plan, refresh
+
+
+def matrix(private):
+    """Use only previously indexed, authenticated environment metadata."""
+    index = Index.open(private)
+    rows = {}
+    environments = {}
+    for member in sorted(index.roles["diagnosis"]):
+        item = index.row(member)
+        evidence = {}
+        for stage in ("s0", "pcore"):
+            loc = item["files"][stage]["environment.json"]
+            pin = loc["key"]
+            if loc["paths"] and pin not in environments:
+                environments[pin] = read(Path(loc["paths"][0]), pin)
+            evidence[stage] = pin
+        envs = [environments.get(evidence[s]) for s in ("s0", "pcore")]
+        runtime = None
+        if all(envs):
+            require(envs[0] == envs[1], "different CPU replay classes")
+            numerical_class(envs[0], "cpu")
+            runtime = envs[0]
+        rows["/".join(map(str, member))] = {
+            "accessible": bool(item["observation"]["accessible"]),
+            "required": runtime,
+            "environment_keys": evidence,
+            "sources": item["sources"],
+            "target": index.ids[member],
+            "recovery": member in index.roles["recovery"],
+        }
+    return {
+        "members": rows,
+        "environments": environments,
+        "accessible_builds": dict(
+            Counter(
+                (r["required"] or {}).get("torch", "unknown")
+                for r in rows.values()
+                if r["accessible"]
+            )
+        ),
+    }
+
+
+def recover(source, objects, row, active):
+    """Copy one expected digest. A restart validates the durable copy, never overwrites it."""
+    key, size = row["key"], row["bytes"]
+    pins(key)
+    require(type(size) is int and size > 0, "missing length")
+    active()
+    dest = objects / key[:2] / key
+    if dest.exists():
+        require(
+            dest.is_file() and not dest.is_symlink() and dest.stat().st_size == size,
+            "conflicting length",
+        )
+        with dest.open("rb") as f:
+            require(file_digest(f, "sha256").hexdigest() == key, "conflicting import")
+        return 0
+    src = source / key[:2] / key
+    require(
+        src.resolve() == src and src.is_file() and src.stat().st_size == size,
+        "source path or size",
+    )
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    h = sha256()
+    with src.open("rb") as inp, NamedTemporaryFile(dir=dest.parent) as out:
+        while chunk := inp.read(1 << 20):
+            active()
+            h.update(chunk)
+            out.write(chunk)
+        require(out.tell() == size and h.hexdigest() == key, "source authentication")
+        out.flush()
+        os.fsync(out.fileno())
+        active()
+        os.link(out.name, dest)
+        fd = os.open(dest.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return size
+
+
+def stage(private, source, priority, active):
+    """Pin intent before I/O, then resume a member-local refresh even across a torn update."""
+    directory = private / "evidence"
+    source = source.resolve(strict=True)
+    require(
+        source.is_dir() and not source.is_relative_to(private),
+        "read-only external source",
+    )
+    objects = private / "objects"
+    with (directory / "import.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        active()
+        index = Index.open(private)
+        intent = directory / "pending-import.json"
+        j = Journal(private, "production")
+        if intent.exists():
+            raw = intent.read_bytes()
+            require(j.sign(raw[32:]) == raw[:32], "changed import intent")
+            work = json.loads(raw[32:])
+            fields(work, priority=priority)
+        else:
+            report = plan(index, csv_rows(directory / "missing.csv"))
+            rows = [r for r in report["objects"] if r["priority"] == priority]
+            if not rows:
+                return {"objects": 0}
+            work = {"priority": priority, "rows": rows}
+            data = json.dumps(work).encode()
+            atomic(intent, j.sign(data) + data, new=True)
+        reader = Controlled(index)
+        tasks = {}
+        affected = set()
+        for row in work["rows"]:
+            key = row["key"]
+            require(
+                row["dependencies"] and row["priority"] == priority, "unscoped object"
+            )
+            require(reader.stores.sizes[key] == row["bytes"], "archive length")
+            for edge in row["dependencies"]:
+                member = tuple(edge["member"])
+                target = index.ids[member]
+                require(
+                    target == edge["target"]
+                    and index.dependencies(member) == edge["roles"],
+                    "membership",
+                )
+                stage = edge["stage"]
+                name = (target, stage)
+                if name not in tasks:
+                    item = index.row(member)
+                    tasks[name] = reader.task(
+                        stage,
+                        target,
+                        member[1] + "/" + member[0],
+                        list(item["parents"][stage]),
+                    )
+                    fields(tasks[name], parents=item["parents"][stage])
+                require(
+                    tasks[name]["result_artifacts"][edge["item"]] == key,
+                    "accepted object",
+                )
+        transferred = 0
+        failures = {}
+        for row in work["rows"]:
+            active()
+            try:
+                transferred += recover(source, objects, row, active)
+            except (OSError, ValueError) as error:
+                failures[row["key"]] = str(error)
+            else:
+                affected.update(tuple(e["member"]) for e in row["dependencies"])
+        active()
+        if affected:
+            refresh(index, sorted(affected), [objects], directory / "n02")
+        status = {
+            "objects": len(work["rows"]) - len(failures),
+            "bytes": transferred,
+            "affected": sorted(affected),
+            "failures": failures,
+        }
+        save(
+            directory / "retrieval-plan.json",
+            plan(index, csv_rows(directory / "missing.csv")),
+        )
+        save(directory / f"import-{priority}.json", status)
+        intent.unlink()
+        return status

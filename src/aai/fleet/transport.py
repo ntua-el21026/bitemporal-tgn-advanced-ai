@@ -1,0 +1,344 @@
+"""Authenticated per-lane exchange. Only the controller opens the primary journal.
+
+The operator mounts a dedicated, private, integrity- and confidentiality-protected
+POSIX export on each lane. The SQLite database is local to the controller.
+"""
+
+import hmac
+import json
+import os
+from hashlib import sha256
+from pathlib import Path
+
+from ..admission import decision_path
+from ..design import read_design, require
+from ..journal import Journal, atomic, encode
+from ..lineage import fields, pins
+from ..plan import plan
+from ..readback import canonical
+from ..recovery import commands, host, inputs
+from ..recovery.store import Store
+
+
+def send(path, secret, row):
+    data = encode(row)
+    atomic(path, hmac.digest(secret, data, "sha256") + data)
+
+
+def receive(path, secret):
+    require(not path.is_symlink() and path.is_file(), "invalid handoff")
+    raw = path.read_bytes()
+    require(
+        hmac.compare_digest(raw[:32], hmac.digest(secret, raw[32:], "sha256")),
+        "handoff signature",
+    )
+    return json.loads(raw[32:])
+
+
+def secure(path, base):
+    require(
+        path.resolve() == path and path.is_relative_to(base) and not path.is_symlink(),
+        "unsafe handoff path",
+    )
+    return path
+
+
+def put(path, data):
+    if path.exists():
+        require(path.read_bytes() == data, "conflicting durable object")
+        return 0
+    atomic(path, data, new=True)
+    return len(data)
+
+
+def relay(source, target, relative):
+    raw = secure(source.base / relative, source.base).read_bytes()
+    require(
+        len(raw) > 32 and hmac.compare_digest(source.sign(raw[32:]), raw[:32]),
+        "journal transfer",
+    )
+    return put(
+        secure(target.base / relative, target.base), target.sign(raw[32:]) + raw[32:]
+    )
+
+
+def ledger(source, target, u, children=None):
+    """Merge a job's own attempt lines once. Parallel children have independent tokens."""
+    path = secure(target.folder(u) / "attempts.jsonl", target.base)
+    secure(source.folder(u) / "attempts.jsonl", source.base)
+    old = target.attempts(u)
+    ids = {(r["attempt"], r["stage"]): r for r in old}
+    size = 0
+    for row in source.attempts(u):
+        if children is not None and row["child"] not in children:
+            continue
+        key = (row["attempt"], row["stage"])
+        if key in ids:
+            require(row == ids[key], "attempt conflict")
+            continue
+        old.append(row)
+        ids[key] = row
+        size += len(encode(row)) + 66
+    if size:
+        data = bytearray()
+        for row in old:
+            line = encode(row)
+            data.extend(target.sign(line).hex().encode() + b" " + line + b"\n")
+        atomic(path, data)
+    return size
+
+
+def tree(source, target, prefix):
+    """Re-envelope each raw N04 chunk independently without expanding the stream."""
+    root = secure(source.base / prefix, source.base)
+    if not root.exists():
+        return 0
+    size = 0
+    for path in [root] if root.is_file() else root.rglob("*"):
+        secure(path, source.base)
+        if path.is_dir():
+            continue
+        require(
+            path.is_file() and path.stat().st_nlink == 1, "unexpected transfer type"
+        )
+        key = str(path.relative_to(source.base))
+        destination = secure(target.base / key, target.base)
+        if key.startswith("qualifications/"):
+            q = source.get(key)
+            require(
+                host.verify(source.root, q, source.namespace) == path.name,
+                "host transfer",
+            )
+            body = {k: v for k, v in q.items() if k != "signature"}
+            q["signature"] = target.journal.sign(canonical(body)).hex()
+            if target.has(key):
+                require(target.get(key) == q, "changed qualification")
+            else:
+                target.put(key, q)
+                size += destination.stat().st_size
+        else:
+            data = source.get(key, binary=True)
+            size += put(destination, target._sign(key, data) + data)
+    return size
+
+
+def qualification(root, lane, namespace, stratum):
+    pins(stratum)
+    return tree(
+        Store(lane, namespace), Store(root, namespace), "qualifications/" + stratum
+    )
+
+
+def _cached_group(source, target, path, cache):
+    """Reuse a parent's signed, immutable packet only within one lane and admission.
+
+    The writer authenticates the link and expands the scientific dependency in
+    the job as usual. A corrupt cached packet must fail that read, never replace
+    its origin. Hard links avoid a second payload transfer and disk allocation.
+    """
+    raw = secure(path, source.base).read_bytes()
+    body = memoryview(raw)[32:]
+    require(
+        len(raw) > 32 and hmac.compare_digest(source.sign(body), raw[:32]),
+        "parent authentication",
+    )
+    directory = cache / "groups"
+    cached = secure(directory / sha256(body).hexdigest(), cache)
+    destination = secure(target.base / path.relative_to(source.base), target.base)
+    count = 0
+    if not cached.exists():
+        count = put(cached, target.sign(body) + body)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not destination.exists():
+        os.link(cached, destination)
+    return count
+
+
+def transfer(root, job, grant, namespace):
+    """Grant only the assigned immutable operands and required predecessors."""
+    source = Journal(root, namespace)
+    t = grant["task"]
+    if not t["exclusive"]:
+        # A member-scoped envelope is portable among this lane's sibling
+        # jobs. The primary signing secret never leaves the controller.
+        lane = job.parent.parent
+        pins(grant["admission"])
+        lane_key = Journal(lane, namespace).sign(
+            ("member/" + grant["admission"]).encode()
+        )
+        put(secure(job / "n03" / namespace / "authority.key", job), lane_key)
+    target = Journal(job, namespace, True)
+    size = 0
+    if namespace == "production":
+        size += relay(source, target, "clock")
+    if t["exclusive"]:
+        src, dst = Store(root, namespace), Store(job, namespace)
+        schedule = t["key"].split("/")[0]
+        model = t["member"].split("/")[1]
+        release = grant["release"]
+        record = src.get("releases/" + release)
+        fields(record["scope"], model=model, stratum=grant["stratum"])
+        names = [
+            "inputs/" + model,
+            "qualifications/" + grant["stratum"],
+            "releases/" + release,
+            "references/" + schedule,
+            "references/" + schedule + ".groups",
+            "attempts/" + t["key"],
+        ]
+        if namespace == "production":
+            names.append("assessment")
+            path = decision_path(root, inputs.ROUTES[model], "recovery")
+            size += put(job / path.relative_to(root), path.read_bytes())
+            files = ["reviewer.pem", "current.json", "current.sig"]
+            for pin in {record["decision"], grant["decision"]}:
+                pins(pin)
+                files.extend(
+                    "decisions/" + pin + suffix for suffix in (".json", ".sig")
+                )
+            for name in files:
+                size += put(
+                    secure(job / "fleet" / name, job),
+                    (root / "fleet" / name).read_bytes(),
+                )
+        for name in names:
+            size += tree(src, dst, name)
+        return size
+    units = plan(read_design())
+    key = grant["admission"]
+    pins(key)
+    member = Path("members") / key
+    cache = secure(job.parent.parent / "cache" / key, job.parent.parent)
+    if not cache.exists():
+        cache.mkdir(mode=0o700, parents=True)
+    for name in ("state", "events"):
+        cached = secure(cache / name, job.parent.parent)
+        if not cached.exists():
+            size += put(cached, (source.base / member / name).read_bytes())
+        path = secure(target.base / member / name, job)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not path.exists():
+            os.link(cached, path)
+    size += relay(source, target, member / "manifest")
+    if (source.base / "immutable" / key).exists():
+        size += relay(source, target, "immutable/" + key)
+    seen = set()
+
+    def copy(u):
+        nonlocal size
+        if u.key in seen:
+            return
+        seen.add(u.key)
+        for parent in u.parents:
+            copy(units[parent])
+        if u.family == "isolated":
+            return
+        size += ledger(source, target, u)
+        for path in source.folder(u).glob("*.group"):
+            size += _cached_group(source, target, path, cache)
+
+    copy(units[t["unit"]])
+    return size
+
+
+def diagnostic(root, job, grant, namespace, reader):
+    """Authenticate in the receiver. An isolated failure has one child as its scope."""
+    from ..progress import attempts, claims
+
+    source = Journal(job, namespace)
+    target = reader.journal
+    task = grant["task"]
+    unit = reader.units[task["unit"]]
+    require(reader.case.key == grant["admission"], "unrelated admission")
+    count = relay(source, target, "immutable/" + reader.case.key)
+    isolated = unit.family == "isolated"
+    ids = task["groups"]
+    count += ledger(source, target, unit, ids if isolated else [None])
+    history = attempts(target, unit)
+    successful = {}
+    rejected = {}
+    cache = {}
+    parents = [reader.read(reader.units[k], cache) for k in unit.parents]
+
+    def publish(i):
+        if not source.path(unit, i).exists():
+            return 0
+        return relay(source, target, source.path(unit, i).relative_to(source.base))
+
+    if isolated:
+        for i in ids:
+            try:
+                count += publish(i)
+                entry = reader._walk(unit, parents, partial=True, only=i)
+                check = claims(history[i], set(entry.pins))
+                if i in entry.pins:
+                    check(i, entry.attempts[i])
+                    successful[i] = entry.pins[i]
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                rejected[i] = str(exc)
+    else:
+        count += sum(publish(i) for i in ids)
+        entry = reader.read(unit, cache, partial=True)
+        check = claims(history[None], set(entry.pins))
+        for i, token in entry.attempts.items():
+            check(i, token)
+        successful = entry.pins
+        require(list(successful) == ids[: len(successful)], "non-contiguous checkpoint")
+    return count, successful, rejected
+
+
+def recovery(root, job, grant, namespace):
+    """Only controller-side verification can accept a replicate or authorize replacement."""
+    source, target = Store(job, namespace), Store(root, namespace)
+    t = grant["task"]
+    key = t["key"]
+    ref = "references/" + key.split("/")[0]
+    count = 0
+    if not target.has(ref):
+        for prefix in (ref + ".groups", ref):
+            count += tree(source, target, prefix)
+    for prefix in ("attempts/" + key, "cost", "preflight"):
+        count += tree(source, target, prefix)
+    paths = commands._locations(target, key)
+    if paths and not target.has(paths[-1] + "/end"):
+        commands.reconcile(target, key)
+    rows = commands.verify(target, key)
+    require(rows, "missing attempt")
+    index = max(r["block_attempt"] for r in rows)
+    last = [r for r in rows if r["block_attempt"] == index]
+    require(
+        [r["slot"] for r in last] == t["groups"]
+        and all(
+            r["stratum"] == grant["stratum"]
+            and r["release"] == grant["release"]
+            and r["decision"] == grant["decision"]
+            for r in last
+        ),
+        "attempt scope",
+    )
+    retry = (
+        index < 2
+        and t["family"] == "minimal"
+        and all(
+            r["disturbed"]
+            and (
+                r["status"] == "complete" or (r.get("launch") or {}).get("sync_failure")
+            )
+            for r in last
+        )
+    )
+    valid = all(
+        r["eligible"] or r["status"] == "unsupported" and t["family"] == "native"
+        for r in last
+    )
+    require(retry or valid, "; ".join(str(r["reason"]) for r in last))
+    return count, {r["slot"]: r["attempt"] for r in last}, retry
+
+
+def retain_interruption(root, job, grant, namespace):
+    """Preserve expired work, including tickets and incomplete audit streams."""
+    source, target = Store(job, namespace), Store(root, namespace)
+    key = grant["task"]["key"]
+    for prefix in ("attempts/" + key, "cost", "preflight"):
+        tree(source, target, prefix)
+    commands.reconcile(target, key)

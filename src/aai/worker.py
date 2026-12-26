@@ -1,7 +1,9 @@
 """Named unit execution and raw, authenticated readback for the same predictor."""
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
-from functools import cached_property
+from functools import cached_property, lru_cache
+from itertools import groupby
 from pathlib import Path
 from time import monotonic_ns
 
@@ -12,6 +14,7 @@ from .design import require
 from .lineage import digest
 from .outcomes import Warmup
 from .plan import plan
+from .prefixes import Prefixes
 from .progress import guard
 
 
@@ -41,8 +44,43 @@ def _cursor(boundary):
     return Cursor(tuple(c["processed"]), tuple(c["pending"]), c["arrived"])
 
 
+class _Layouts:
+    """One bounded set of immutable physical layouts. No cached predictions."""
+
+    def __init__(self, frame):
+        self.frame = frame
+        self.queries = lru_cache(maxsize=12)(frame.queries)
+
+    def __getattr__(self, key):
+        return getattr(self.frame, key)
+
+
+@dataclass
+class _Batch:
+    predecessor: int | None
+    original: object
+    canonical: object
+    owner: object = None
+    base: tuple | None = None
+    successor: dict | None = None
+    witness: str | None = None
+
+
 class Worker:
-    def __init__(self, study, case, journal, *, readonly=False, simple=False):
+    def __init__(
+        self,
+        study,
+        case,
+        journal,
+        *,
+        readonly=False,
+        simple=False,
+        batch=True,
+        prefixes=True,
+        layouts=True,
+        warm_words=True,
+        fast_fork=True,
+    ):
         if readonly:
             from .sealed import verify_sealed
 
@@ -58,6 +96,12 @@ class Worker:
             not simple or journal.namespace == "development", "simple benchmark only"
         )
         self.simple = simple
+        self.batch = batch and not simple
+        self.prefixes = prefixes and not simple
+        self.layouts = layouts and not simple
+        self.warm_words = warm_words and not simple
+        self.fast_fork = fast_fork and not simple
+        self.metrics = Counter()
         self.depths = []
         self.journal = journal
         journal.attach(case)
@@ -71,6 +115,7 @@ class Worker:
         files = (
             "assignment",
             "acquire",
+            "prefixes",
             "journal",
             "restart",
             "deltas",
@@ -98,10 +143,10 @@ class Worker:
         k = max((i for i in parent.pins if i < group), default=None)
         return k, parent.boundaries[k] if k is not None else None
 
-    def _open(self, u, series, k):
+    def _open(self, u, series, k, *, resident=None):
         if k is None:
             return acquire.restore(self.case, None, None)
-        frame = self.frame(u)
+        frame = resident.original if resident else self.frame(u)
         pos = frame.positions.index(k)
         depth = 0 if self.simple else pos % restart.PERIOD
         base = frame.positions[pos - depth]
@@ -120,30 +165,55 @@ class Worker:
             )
             acquire.check_successor(self.case, frame, group, b, rec)
             pin = actual
+        if resident is not None:
+            resident.base = (rec, pin)
         return b
 
-    def _child(self, u, frame, group, parent):
+    def _child(self, u, frame, group, parent, *, batch=None):
         original = self.units[u.parents[0]]
         k, _ = self._prior(u, group, parent)
-        b = self._open(original, parent, k)
+        if batch is not None and batch.original is not None:
+            require(batch.predecessor == k, "crossed original boundary")
+            if batch.owner is None:
+                batch.owner = self._open(original, parent, k, resident=batch)
+                batch.witness = digest(batch.owner.identity())
+            b = batch.owner
+        else:
+            b = self._open(original, parent, k)
         initial = digest(b.identity())
+        if batch and batch.owner:
+            require(initial == batch.witness, "resident parent changed")
         if k is not None:
             require(initial == digest(parent.boundaries[k]), "changed original parent")
         child = b.fork()
-        record = acquire.request(self.case, frame, group, child, self.warm)
+        canonical = batch.canonical if batch else None
+        record = acquire.request(
+            self.case, frame, group, child, self.warm, canonical=canonical
+        )
         require(digest(b.identity()) == initial, "discarded branch mutated parent")
         # A detached next transition must reproduce the authentic answer and
         # exact post-score state. A terminal parent receives no artificial drain.
         next_group = min((i for i in parent.pins if k is None or i > k), default=None)
         if next_group is not None:
-            expected = self._parent_record(original, parent, next_group)
+            if batch and batch.owner:
+                if batch.successor is None:
+                    rec, _, pin = self.journal.load(
+                        original, next_group, prior=batch.base
+                    )
+                    require(pin == parent.pins[next_group], "successor substituted")
+                    batch.successor = rec
+                expected = batch.successor
+            else:
+                expected = self._parent_record(original, parent, next_group)
             require(
                 digest(expected["boundary"]) == digest(parent.boundaries[next_group]),
                 "changed original successor",
             )
             # The verified common physical prefix is identical through every
             # original cutoff. Use that cutoff, never the isolated request.
-            acquire.check_successor(self.case, frame, next_group, b.fork(), expected)
+            acquire.check_successor(
+                self.case, frame, next_group, b.fork(), expected, canonical=canonical
+            )
         require(initial == digest(b.identity()), "changed terminal owner")
         record["isolation"] = {
             "predecessor": k,
@@ -206,6 +276,16 @@ class Worker:
         from .recovery.host import shared
 
         with shared(self.journal.base.parents[1]):
+            if u.family == "isolated" and (self.warm_words or self.fast_fork):
+                from .operators.live import session
+
+                with session(
+                    self.case.op.op,
+                    self.metrics,
+                    warm=self.warm_words,
+                    fork=self.fast_fork,
+                ):
+                    return self._execute(u, groups, limit=limit)
             return self._execute(u, groups, limit=limit)
 
     def _execute(self, u, groups, *, limit):
@@ -221,14 +301,48 @@ class Worker:
                 and set(groups) <= set(frame.positions),
                 "explicit unique isolated child positions required",
             )
-            # Reuse only the immutable assignment and its descriptive accounting.
-            # Each child opens the independently pinned preceding boundary.
             mapping = acquire.describe(frame, self.case)
-            for g in groups:
-                with self.journal.writer(u, g) as attempt:
-                    self._walk(
-                        u, parents, attempt=attempt, only=g, prepared=(frame, mapping)
-                    )
+            if self.layouts:
+                frame = _Layouts(frame)
+            parent = parents[0]
+            original = self.frame(self.units[u.parents[0]]) if self.batch else None
+
+            def predecessor(group):
+                return self._prior(u, group, parent)[0]
+
+            # One bound on both sibling lifetime and retained restart state.
+            # Samples supplied in different orders still have identical parents.
+            for k, sequence in groupby(sorted(groups), key=predecessor):
+                positions = tuple(sequence)
+                for start in range(0, len(positions), 8):
+                    canonical = None
+                    if self.prefixes:
+                        binding = (self.version, parent.seal, k, self.journal.namespace)
+                        canonical = Prefixes(self.case, frame, binding, self.metrics)
+                    batch = _Batch(k, original, canonical)
+                    self.metrics["batches"] += 1
+                    if self.batch:
+                        self.journal.seed(self.case)
+                    try:
+                        for g in positions[start : start + 8]:
+                            with self.journal.writer(u, g) as attempt:
+                                self._walk(
+                                    u,
+                                    parents,
+                                    attempt=attempt,
+                                    only=g,
+                                    prepared=(frame, mapping),
+                                    batch=batch,
+                                )
+                    finally:
+                        if canonical:
+                            canonical.close()
+                        if batch.owner:
+                            require(
+                                batch.witness == digest(batch.owner.identity()),
+                                "changed batch owner",
+                            )
+                        del batch
             return len(groups)
         require(groups is None, "child request on a continuous path")
         with self.journal.writer(u) as attempt:
@@ -252,6 +366,7 @@ class Worker:
         only=None,
         limit=None,
         prepared=None,
+        batch=None,
     ):
         if prepared is None:
             f = self.frame(u)
@@ -277,11 +392,12 @@ class Worker:
         ids = (only,) if only is not None else ((-1,) if special else f.positions)
         checks = guard(j, u, ids) if not partial else None
         b, previous, prior_row = None, None, None
+        loaded_base = None
         canonical = (
             acquire.Canonical(self.case) if attempt and not self.simple else None
         )
         existing = any(j.path(u, g).exists() for g in ids)
-        if not self.simple and (attempt or existing):
+        if not self.simple and (attempt or existing) and not (batch and batch.original):
             j.seed(self.case, create=bool(attempt) and not existing and not parents)
         for g in ids:
             start = monotonic_ns()
@@ -295,6 +411,14 @@ class Worker:
             last = series.pins.get(previous) if not isolated else None
             checked = None
             if j.path(u, g).is_file():
+                if isolated and self.batch and prior is not None:
+                    k = self._prior(u, g, parent)[0]
+                    if loaded_base is None or loaded_base[1] != parent.pins[k]:
+                        loaded_base = (
+                            self._parent_record(self.units[u.parents[0]], parent, k),
+                            parent.pins[k],
+                        )
+                    prior_row = loaded_base
                 rec, _, pin = j.load(u, g, prior=prior_row)
                 if checks is not None:
                     checks[g](g, rec["attempt"])
@@ -313,12 +437,18 @@ class Worker:
                 base = None
                 if isolated:
                     k, _ = self._prior(u, g, parent)
-                    if k is not None and not self.simple:
+                    if (
+                        k is not None
+                        and not self.simple
+                        and not (batch and batch.original)
+                    ):
                         base = (
                             self._parent_record(self.units[u.parents[0]], parent, k),
                             parent.pins[k],
                         )
-                    rec, blob = self._child(u, f, g, parent)
+                    rec, blob = self._child(u, f, g, parent, batch=batch)
+                    if batch and batch.original:
+                        base = batch.base
                 elif special:
                     items, series.extra = self._special(u, f, parent)
                     rec, blob = {"special": items}, b""
@@ -370,7 +500,10 @@ class Worker:
                     iso = rec["isolation"]
                     require(
                         iso["predecessor"] == self._prior(u, g, parent)[0]
-                        and iso["terminal"] == parent.pins[max(parent.pins)],
+                        and iso["terminal"] == parent.pins[max(parent.pins)]
+                        and iso["successor"]
+                        == min((k for k in parent.pins if k > g), default=None)
+                        and (prior is None or iso["unchanged"] == digest(prior)),
                         "isolated parent",
                     )
                 (pre, post), _ = checked or acquire.read_request(

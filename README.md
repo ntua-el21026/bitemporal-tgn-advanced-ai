@@ -40,7 +40,7 @@ The 50 predictors are a subset of the 140. The 1,000 primary diagnostic conditio
 3. [Diagnostic methods](docs/DIAGNOSIS.md) specifies delay generation, interventions, and the three observation schedules.
 4. [Statistical analysis](docs/ANALYSIS.md) defines the estimators, uncertainty, exclusions, and interpretation.
 5. [Exact recovery](docs/RECOVERY.md) specifies the policies, workload, timing, and correctness criteria.
-6. [Experimental execution](docs/EXECUTION.md) describes the runtime budget, resource isolation, and reproducibility requirements.
+6. [Experimental execution](docs/EXECUTION.md) describes the runtime budget, resource isolation, and reproducibility requirements. The [operator guide](docs/FLEET.md) connects offline planning, controlled execution, and readback.
 7. [Notebook specifications](docs/NOTEBOOKS.md) maps each question to its evidence and planned displays.
 
 The [design files](design/README.md) give the exact cohort and calendar selections in CSV and JSON. [References](docs/REFERENCES.md) identify the source publications. [Study history](docs/HISTORY.md) distinguishes inherited evidence from prospective decisions.

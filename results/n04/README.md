@@ -8,6 +8,10 @@ This design edition contains **no observations** of trained recovery. It covers 
 
 The reviewed Git revision supplies the trusted [manifest](edition.json). It identifies the design, namespace, historical coverage and table bytes. The [reader](../../src/aai/recovery/report.py) checks the source tables, derives the inventory and repeats the [paired analysis](../../src/aai/recovery/reduction.py) on opening. The [historical baseline](../n02/targets.csv) and [diagnostic edition](../n03/edition.json) supply the synthesis. A diagnostic admission cannot admit recovery.
 
+The edition binds the full diagnostic manifest, including the historical CSV fingerprints. Controlled reductions freeze those tables and the signed assessment with the verified attempt projection. A private refresh leaves the reviewed edition intact. Release requires a coherent revision of all four reports.
+
+Section 14 counts complete state traces even when a ranking denominator is empty. It distinguishes paired assignments from the two controlled swap searches. A completed search with no qualifying pair differs from an unobserved search. Predictive coverage counts eligible matched queries. Signed effects subtract available chronology from arrival order. Only the isolated analysis uses inclusion weights. Recovery coverage counts eligible contrasts within timing strata.
+
 | Table | Unit and interpretation |
 |---|---|
 | [schedules.csv](schedules.csv) | One issued schedule. Quarter units encode the bucket width in quarters of the delay depth. Times use integer stream ticks. Positions count candidates before masking. The five strings give policy order by repetition. |
@@ -23,5 +27,7 @@ The reviewed Git revision supplies the trusted [manifest](edition.json). It iden
 The observed edition includes an attempts table with separate positions, status, failure reasons and block replacement indices starting at zero. The initial 192 audits are planned obligations. Each replacement has a separate audit identity and record. A native check challenges the architecture with a late update. It has no ranking denominator. Detailed profiles must agree with the corresponding minimal path.
 
 F23.csv contains only slots in eligible matched comparisons. Profiles have their own table and cannot enter F23. Each plotted point uses seconds for the whole schedule and peak retained checkpoint bytes divided by $2^{20}$. The pool limit, terminal retained bytes, peak retained bytes and transient staging peak are distinct. Application counts include updates after a restore. Repeats count previously applied events. Service per query divides seconds by the unmasked offered count. CPU and elapsed counters use nanoseconds. Logical wait sums event residence in ticks. Storage traffic and memory counters use bytes. Unknown allocator and network values stay blank.
+
+The journal columns give the bytes and write time of the ordered observation chunks, separately for a measured run, its audit, and the shared reference. Count the reference once per schedule. These values describe evidence storage independently of the checkpoint pool. Writes inside the timed interval remain charged. The final group is persisted after its last score. Journal time is neither added to nor subtracted from the service interval.
 
 The [figure code](../../src/aai/recovery/figures.py) renders only supported panels. The absence of paired times and observed gaps precludes all three figures here. No historical timing or constructed workload substitutes for a registered measurement.

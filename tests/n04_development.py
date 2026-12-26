@@ -52,14 +52,29 @@ def inspect(store):
     def changed(key, **kwargs):
         data = get(key, **kwargs)
         if key == "attempts/R02/2/0/3/answers":
-            row = data["result"]["groups"][1]["answers"][0]["outcome"]
-            row["ties"].append(-1)
+            groups = data["result"]["groups"]
+
+            class Changed:
+                record = groups.record
+
+                def __len__(self):
+                    return len(groups)
+
+                def __iter__(self):
+                    for i, group in enumerate(groups):
+                        if i == 1:
+                            group["answers"][0]["outcome"]["ties"].append(-1)
+                        yield group
+
+            data["result"]["groups"] = Changed()
         return data
 
     with patch.object(store, "get", side_effect=changed):
         rows = commands.verify(store, "R02/2")
     require(len(rows) == 4 and sum(r["eligible"] for r in rows) == 3, "local exclusion")
-    view, files = report._tables(read_design(), list(report._project(rows)))
+    study = read_design()
+    edition = report.open_edition(study, folder / "n03", development=True)
+    view, files = report._tables(study, list(report._project(rows)), edition)
     require(b"R02,B," in files["F22.csv"], "lost planned pair")
     require(
         all(r["delta_seconds"] is None for r in view["pairs"] if r["policy"] == "B")

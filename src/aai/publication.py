@@ -28,12 +28,50 @@ def _csv(rows):
     return out.getvalue().encode()
 
 
-def _members(study, admitted):
-    def read(name):
-        with Path("results", name).open() as f:
-            return list(csv.DictReader(f))
+def history_files(root=None, *, snapshot=None):
+    """Read one coherent predecessor. A private refresh never replaces a Git table."""
+    source = Path("results") if snapshot is None else snapshot
+    n02 = source / "n02"
+    if root is not None and (root / "evidence/n02").is_dir():
+        n02 = root / "evidence/n02"
+    files = {}
+    for folder, names in (
+        (
+            source / "n01",
+            "calibration illustration labels lineage panels schedules sources splits ties",
+        ),
+        (n02, "components epochs heuristics native pairs recipes targets"),
+    ):
+        for name in names.split():
+            path = folder / (name + ".csv")
+            files[folder.name + "/" + path.name] = path.read_bytes()
+    if root is not None:
+        from .evidence import read, table
 
-    history = analysis.targets(study, read("n02/targets.csv"), read("n01/sources.csv"))
+        inventory = read(root / "evidence/inventory.json")
+        observed = [r["observation"] for r in inventory["targets"].values()]
+        actual = table(
+            "targets",
+            sorted(observed, key=lambda r: (r["dataset"], r["model"], r["seed"])),
+        )
+        require(actual == files["n02/targets.csv"], "stale controlled target inventory")
+    return files
+
+
+def fingerprints(files):
+    return {k: sha256(v).hexdigest() for k, v in files.items()}
+
+
+def history_rows(files, name):
+    return list(csv.DictReader(io.StringIO(files[name].decode())))
+
+
+def _members(study, admitted, files):
+    history = analysis.targets(
+        study,
+        history_rows(files, "n02/targets.csv"),
+        history_rows(files, "n01/sources.csv"),
+    )
     for d, m, s in study.roster("diagnosis"):
         row = history[d, m, s]
         yield {
@@ -61,9 +99,15 @@ def _unit(u, study):
     }
 
 
-def _write(study, units, folder, admitted, status, tables, intervals, namespace):
+def _write(
+    study, units, folder, admitted, status, tables, intervals, namespace, *, root=None
+):
+    prior = history_files(root if namespace == "production" else None)
+    if namespace != "design":
+        for name, value in prior.items():
+            atomic(folder / "history" / name, value)
     files = {
-        "members.csv": _csv(list(_members(study, admitted))),
+        "members.csv": _csv(list(_members(study, admitted, prior))),
         "plan.csv": _csv(
             [
                 _unit(u, study)
@@ -83,6 +127,8 @@ def _write(study, units, folder, admitted, status, tables, intervals, namespace)
 
     files["estimates.json"] = packed({"tables": tables, "grids": intervals})
     manifest = {
+        "schema": "aai-edition-v1",
+        "history": fingerprints(prior),
         "design": digest(asdict(study)),
         "namespace": namespace,
         "inputs": {name: sha256(data).hexdigest() for name, data in files.items()},
@@ -129,7 +175,9 @@ class Edition:
         return self
 
 
-def open_edition(study, folder=Path("results/n03"), *, development=False):
+def open_edition(
+    study, folder=Path("results/n03"), *, development=False, expected=None
+):
     """The reviewed edition manifest is a Git input. Never trust a loose result CSV."""
     manifest = json.loads((folder / "edition.json").read_text())
     e = object.__new__(Edition)
@@ -139,11 +187,23 @@ def open_edition(study, folder=Path("results/n03"), *, development=False):
         and digest(asdict(study)) == manifest["design"],
         "edition lineage",
     )
-    if not development:
+    public = folder.resolve() == Path("results/n03").resolve()
+    if not public:
         require(
-            folder.resolve() == Path("results/n03").resolve(),
-            "reviewed course release required",
+            not folder.resolve().is_relative_to(Path.cwd())
+            and (development or e.namespace == "production" and expected == manifest),
+            "unreviewed or unrelated diagnostic predecessor",
         )
+    else:
+        require(not development, "generated public predecessor")
+    prior = history_files(snapshot=None if public else folder / "history")
+    require(
+        manifest["schema"] == "aai-edition-v1"
+        and manifest["history"] == fingerprints(prior),
+        "stale historical edition",
+    )
+    e.history = prior
+    e.identity = digest(manifest)
 
     def read(name):
         data = (folder / name).read_bytes()
@@ -170,7 +230,8 @@ def open_edition(study, folder=Path("results/n03"), *, development=False):
         if r["admitted"]:
             approved.add(f"{r['dataset']}/{r['model']}/{r['training_seed']}")
     require(
-        e.members == list(_members(study, approved)) and len(e.plan) == len(units),
+        e.members == list(_members(study, approved, prior))
+        and len(e.plan) == len(units),
         "refresh diagnostic coverage",
     )
     for row, u in zip(e.plan, units.values(), strict=True):
@@ -459,7 +520,17 @@ def frontier(worker, keys=None, *, batch=8, limit=32):
     }
 
 
-def reduce_store(study, units, root, development, output, key=None, dispatch=False):
+def reduce_store(
+    study,
+    units,
+    root,
+    development,
+    output,
+    key=None,
+    dispatch=False,
+    *,
+    observed_only=False,
+):
     """Revalidate only available members. Missing parents propagate within their own graph."""
     from .admission import decision_path
     from .campaign import worker
@@ -484,6 +555,16 @@ def reduce_store(study, units, root, development, output, key=None, dispatch=Fal
             roster[u.member].append(u)
     review = _Review()
     for member, owned in roster.items():
+        if (
+            development
+            and observed_only
+            and not any(
+                (j.folder(u) / "attempts.jsonl").exists()
+                or any(j.folder(u).glob("*.group"))
+                for u in owned
+            )
+        ):
+            continue
         first = owned[0]
         ident = first.dataset, first.model, first.training_seed
         if not development and not decision_path(root, ident).exists():
@@ -515,6 +596,7 @@ def reduce_store(study, units, root, development, output, key=None, dispatch=Fal
         review.tables,
         estimates,
         ns,
+        root=root,
     )
     return {
         "namespace": ns,

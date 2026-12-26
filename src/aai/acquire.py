@@ -232,13 +232,14 @@ def inputs(frame, group, state, phase, case, warm, prior):
 
 
 class Canonical:
-    """Three independent owners. A single changed input discards that arm."""
+    """Continuous controls use separate owners by phase and comparison."""
 
     def __init__(self, case):
         self.case = case
         self.arms = {}
 
-    def prepare(self, name, events):
+    def prepare(self, name, events, *, phase=None, tick=None):
+        name = phase, name
         key = tuple((e.eid, e.tick, e.available) for e in events)
         # Within this immutable frame only availability can vary for a given ID.
         if name in self.arms:
@@ -254,7 +255,13 @@ class Canonical:
         return owner, reads, writes
 
 
-def successor(case, frame, group, b, canonical=None):
+def _canonical(case, canonical, name, phase, tick, events):
+    if canonical is None:
+        return cold(case, events)
+    return canonical.prepare(name, events, phase=phase, tick=tick)
+
+
+def successor(case, frame, group, b, canonical=None, *, phase="post"):
     """Advance exactly one real decision, including all cumulative observations."""
     r = frame.tick(group)
     b.cursor, queue = frame.advance(b.cursor, r)
@@ -267,16 +274,20 @@ def successor(case, frame, group, b, canonical=None):
         "successor membership",
     )
     d = observe(actual, layout, b.live, b.reads, b.writes, twin=b.twin)
-    source = canonical.prepare("CA", available) if canonical else cold(case, available)
+    source = _canonical(case, canonical, "CA", phase, r, available)
     ca = observe(available, layout, *source)
     b.reads.update(str(i) for row in d["access"] for i in row["reads"])
     b.reference.update(*(ca[k] for k in ("current", "reads", "updated")))
     return {"D": d, "CA": ca}
 
 
-def check_successor(case, frame, group, b, record):
+def check_successor(case, frame, group, b, record, *, canonical=None):
     """Replay from the owner under test, never installing any expected fields."""
-    observed = successor(case, frame, group, b)
+    observed = (
+        successor(case, frame, group, b, canonical, phase="audit")
+        if canonical
+        else successor(case, frame, group, b)
+    )
     expected = record["post"]["probe"]
     require(
         expected["group"] == group
@@ -293,7 +304,7 @@ def check_successor(case, frame, group, b, record):
 
 def request(case, frame, group, b, warm, *, canonical=None):
     def prepare(name, events):
-        return canonical.prepare(name, events) if canonical else cold(case, events)
+        return _canonical(case, canonical, name, phase, r, events)
 
     r = frame.tick(group)
     prior = b.reference.copy()

@@ -4,35 +4,166 @@ import csv
 import io
 import json
 from dataclasses import asdict
-from hashlib import sha256
+from math import fsum, isclose
 from pathlib import Path
 
 from .. import analysis
 from ..design import read_design, require
 from ..journal import atomic
 from ..lineage import digest
-from ..publication import open_edition
+from ..plan import plan
+from ..publication import (
+    fingerprints,
+    history_files,
+    history_rows,
+    open_edition,
+    reduce_store,
+)
 from ..readback import canonical
 from . import reduction
 
 FOLDER = Path("results/n04")
 
 
-def synthesis(study):
+def _support(edition, data):
+    """Count complete state observations independently of predictive eligibility."""
+    primary = [r for r in edition.plan if r["family"] == "original"]
+    swaps = [r for r in edition.plan if r["family"] == "intervention"]
+    observed = {}
+    totals = dict.fromkeys(
+        (
+            "nodes",
+            "affected",
+            "eligible",
+            "gains",
+            "losses",
+            "unchanged",
+            "tied_changed",
+        ),
+        0,
+    )
+    predictive = 0
+    for row in primary:
+        key = row["unit"]
+        if key not in edition.tables:
+            continue
+        table = edition.tables[key]
+        trace, groups = table["trace"], table["groups"]
+        require(
+            row["verified"] == len(groups) > 0
+            and all(0 <= g["affected"] <= g["nodes"] and g["nodes"] > 0 for g in groups)
+            and trace["state"] == trace["affected"] / trace["nodes"]
+            and all(trace[k] == sum(g[k] for g in groups) for k in totals),
+            "equal-history state and query denominators",
+        )
+        observed[key] = [(g["group"], g["nodes"]) for g in groups]
+        for k in totals:
+            totals[k] += trace[k]
+        weight = trace["weight"]
+        require(
+            trace["eligible"] == trace["gains"] + trace["losses"] + trace["unchanged"]
+            and 0 <= trace["tied_changed"] <= trace["eligible"]
+            and isclose(weight, fsum(g["weight"] for g in groups))
+            and (weight > 0) == (trace["eligible"] > 0),
+            "matched ranking support",
+        )
+        if weight:
+            require(
+                row["disposition"] == "valid"
+                and isclose(trace["delta"], trace["D"] - trace["CA"], abs_tol=1e-12)
+                and isclose(
+                    trace["delta"],
+                    fsum(g["delta_sum"] for g in groups) / weight,
+                    abs_tol=1e-12,
+                )
+                and isclose(
+                    trace["delta"], trace["gain"] + trace["loss"], abs_tol=1e-12
+                ),
+                "signed MRR effect",
+            )
+            predictive += 1
+        else:
+            require(
+                row["disposition"] == "undefined" and trace["delta"] is None,
+                "empty ranking denominator",
+            )
+
+    pairs = 0
+    for key, layout in observed.items():
+        independent = key.replace("node-correlated/", "independent/")
+        if independent != key and independent in observed:
+            require(layout == observed[independent], "matched assignment scope")
+            pairs += 1
+
+    searches = {}
+    for row in swaps:
+        key = row["unit"]
+        status = row["disposition"]
+        if key in edition.tables:
+            extra = edition.tables[key]["extra"]
+            decisions = [x["shared"] for x in extra if x["checkpoint"] == "decision"]
+            require(
+                (status == "absent" and not extra)
+                or (status == "valid" and sorted(decisions) == [False, True]),
+                "controlled swap searches",
+            )
+        searches[row["member"].split("/")[0]] = status
+
+    def cells(endpoint):
+        return sum(
+            r["schedule"] == "original"
+            and r["endpoint"] == endpoint
+            and r["point"] is not None
+            for r in edition.grids
+        )
+
+    return {
+        "rq1": {
+            "planned": len(primary),
+            "observed": len(observed),
+            "cells": cells("state"),
+            "nodes": totals.pop("nodes"),
+            "affected": totals.pop("affected"),
+        },
+        "rq2": {
+            "planned": sum("node-correlated/" in r["unit"] for r in primary),
+            "matched": pairs,
+            "cells": cells("paired_state"),
+            "searches": searches,
+        },
+        "rq3": {
+            "observed": predictive,
+            "undefined": len(observed) - predictive,
+            "cells": cells("delta"),
+            **totals,
+        },
+        "rq4": {
+            "planned": len(data["pairs"]),
+            "matched": sum(r["eligible"] for r in data["pairs"]),
+            "supported": sum(bool(r["support"]) for r in data["summary"]),
+            "ratios": sum(r["speedup"] is not None for r in data["summary"]),
+        },
+    }
+
+
+def synthesis(study, edition, data):
     """Keep the original denominators, even when all delayed traces are missing."""
 
     def rows(name):
-        with Path("results", name).open() as f:
-            return list(csv.DictReader(f))
+        return history_rows(edition.history, name)
 
     index = analysis.targets(study, rows("n02/targets.csv"), rows("n01/sources.csv"))
     baseline = [index[k] for k in study.roster("baseline")]
     seeds = list(analysis.seed_summaries(study, index))
-    edition = open_edition(study)
-    primary = [r for r in edition.plan if r["family"] == "original"]
-    valid = {r["unit"] for r in primary if r["disposition"] == "valid"}
-    require(len(primary) == 1000, "diagnostic trace inventory")
+    support = _support(edition, data)
+    require(
+        support["rq1"]["planned"] == 1000
+        and support["rq2"]["planned"] == 500
+        and len(support["rq2"]["searches"]) == 2,
+        "diagnostic trace inventory",
+    )
     return {
+        **support,
         "baselines": len(baseline),
         "supported": sum(x["metric_status"] == "supported" for x in baseline),
         "pairs": len(seeds),
@@ -40,8 +171,6 @@ def synthesis(study):
         "diagnosis": len(edition.members),
         "accessible": sum(x["accessible"] for x in edition.members),
         "admitted": sum(x["admitted"] for x in edition.members),
-        "traces": len(primary),
-        "valid": len(valid),
         "recovery": [
             r
             for r in edition.members
@@ -65,7 +194,40 @@ def _project(rows):
 
     for raw in rows:
         row = {
-            k: v for k, v in raw.items() if k not in ("launch", "timing", "audit_id")
+            k: v
+            for k, v in raw.items()
+            if k
+            in (
+                "slot",
+                "attempt",
+                "block_attempt",
+                "block_id",
+                "stratum",
+                "workload",
+                "actual_position",
+                "attempted_position",
+                "service_ns",
+                "pool_bytes",
+                "profile_of",
+                "ticks_per_second",
+                "status",
+                "reason",
+                "eligible",
+                "audit",
+                "audit_attempted",
+                "block_valid",
+                "disturbed",
+                "offered",
+                "served",
+                "verified",
+                "counts",
+                "installation_ns",
+                "audit_ns",
+                "profile",
+                "semantic",
+                "gaps",
+                "calendar",
+            )
         }
         for field in (
             "stratum",
@@ -108,9 +270,9 @@ def _csv(rows):
     return stream.getvalue().encode()
 
 
-def _tables(study, rows):
+def _tables(study, rows, edition):
     data = reduction.reduce_attempts(rows, study)
-    data["context"] = synthesis(study)
+    data["context"] = synthesis(study, edition, data)
     files = {
         "schedules.csv": _csv(study.recovery),
         "coverage.csv": _csv(
@@ -131,16 +293,19 @@ def _tables(study, rows):
     return data, files
 
 
-def _write(folder, rows, namespace, producer):
+def _write(folder, rows, edition, producer, assessment=None):
     study = read_design()
-    data, files = _tables(study, rows)
+    data, files = _tables(study, rows, edition)
     files["operands.json"] = canonical(rows) + b"\n"
     manifest = {
-        "namespace": namespace,
+        "schema": "aai-edition-v1",
+        "namespace": edition.namespace,
+        "predecessor": edition.identity,
+        "assessment": assessment,
         "producer": producer,
         "design": digest(asdict(study)),
         "context": data["context"],
-        "inputs": {k: sha256(v).hexdigest() for k, v in files.items()},
+        "inputs": fingerprints(files),
     }
     for name, value in files.items():
         atomic(folder / name, value)
@@ -150,13 +315,14 @@ def _write(folder, rows, namespace, producer):
             "use a fresh edition directory",
         )
     atomic(folder / "edition.json", canonical(manifest) + b"\n")
-    return data["coverage"]
+    return data["coverage"], manifest
 
 
 def design_edition(folder=FOLDER):
     require(not (folder / "edition.json").exists(), "preserve prior edition")
-    require(not synthesis(read_design())["admitted"], "pre-observation edition")
-    return _write(folder, [], "design", None)
+    edition = open_edition(read_design())
+    require(edition.namespace == "design", "pre-observation edition")
+    return _write(folder, [], edition, None)[0]
 
 
 def issue(store, folder):
@@ -166,29 +332,93 @@ def issue(store, folder):
         store.branch == "primary" and folder.resolve().is_relative_to(store.root),
         "private primary edition",
     )
-    with store.cost("reduction"):
-        return _write(
-            folder, list(_project(verify(store))), store.namespace, store.version
+    require(not (folder / "edition.json").exists(), "preserve prior edition")
+    with store.writer("report"), store.cost("reduction"):
+        study = read_design()
+        predecessor = folder / "n03"
+        seal = None
+        if store.namespace == "production":
+            assessment = store.get("assessment")
+            source = store.base / "assessment-tables"
+            expected = assessment["edition"]
+            require(
+                assessment["status"]["withheld"] == 0
+                and assessment["status"]["verified"] == len(plan(study))
+                and expected["history"] == fingerprints(history_files(store.root)),
+                "stale or incomplete assessment",
+            )
+            edition = open_edition(study, source, expected=expected)
+            require(
+                len(edition.plan) == len(edition.tables)
+                and assessment["controls"]
+                == {
+                    k: t["seal"]
+                    for k, t in edition.tables.items()
+                    if t["family"] == "controls"
+                },
+                "assessment lineage",
+            )
+            for name in ("edition.json", "members.csv", "plan.csv", "estimates.json"):
+                atomic(predecessor / name, (source / name).read_bytes())
+            for name, value in edition.history.items():
+                atomic(predecessor / "history" / name, value)
+            del edition
+            edition = open_edition(study, predecessor, expected=expected)
+            seal = digest(assessment)
+        else:
+            reduce_store(
+                study, plan(study), store.root, True, predecessor, observed_only=True
+            )
+            edition = open_edition(study, predecessor, development=True)
+        coverage, manifest = _write(
+            folder, list(_project(verify(store))), edition, store.version, seal
         )
+        require(
+            store.once("reports/" + digest(manifest), lambda: manifest) == manifest,
+            "signed report generation",
+        )
+        return coverage
 
 
-def open_report(folder=FOLDER, *, development=False):
-    """Only the Git edition is public. Recompute all denominators and effects."""
+def open_report(folder=FOLDER, *, development=False, store=None):
+    """Recompute all denominators and effects from one immutable edition."""
     study = read_design()
     manifest = json.loads((folder / "edition.json").read_bytes())
     namespace = manifest["namespace"]
-    require(
-        (
-            namespace == "development"
-            and development
-            and not folder.resolve().is_relative_to(Path.cwd())
+    public = folder.resolve() == FOLDER.resolve()
+    if public:
+        require(
+            not development and namespace in ("design", "production") and store is None,
+            "report namespace",
         )
-        or (
-            not development
-            and namespace in ("design", "production")
-            and folder.resolve() == FOLDER.resolve()
-        ),
-        "report namespace",
+        edition = open_edition(study)
+    else:
+        require(not folder.resolve().is_relative_to(Path.cwd()), "private report")
+        expected = None
+        if development:
+            require(namespace == "development", "report namespace")
+        else:
+            require(
+                store is not None
+                and store.branch == "primary"
+                and namespace == store.namespace == "production"
+                and folder.resolve().is_relative_to(store.root)
+                and store.version == manifest["producer"]
+                and store.get("reports/" + digest(manifest)) == manifest,
+                "private report authority",
+            )
+            assessment = store.get("assessment")
+            require(digest(assessment) == manifest["assessment"], "assessment changed")
+            expected = assessment["edition"]
+        edition = open_edition(
+            study, folder / "n03", development=development, expected=expected
+        )
+    require(
+        manifest["schema"] == "aai-edition-v1"
+        and manifest["predecessor"] == edition.identity
+        and namespace == edition.namespace
+        and (namespace == "production") == bool(manifest["assessment"]),
+        "stale or unrelated diagnostic predecessor",
     )
     raw = (folder / "operands.json").read_bytes()
     rows = json.loads(raw)
@@ -197,11 +427,11 @@ def open_report(folder=FOLDER, *, development=False):
         and (namespace != "design" or not rows and manifest["producer"] is None),
         "design binding",
     )
-    data, files = _tables(study, rows)
+    data, files = _tables(study, rows, edition)
     files["operands.json"] = raw
     require(
         manifest["context"] == data["context"]
-        and manifest["inputs"] == {k: sha256(v).hexdigest() for k, v in files.items()}
+        and manifest["inputs"] == fingerprints(files)
         and all((folder / k).read_bytes() == v for k, v in files.items()),
         "stale recovery edition",
     )

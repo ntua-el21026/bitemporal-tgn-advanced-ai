@@ -33,12 +33,16 @@ def start(private):
 
 
 def require_clock(private):
+    from .fleet.budget import COURSE_END
+
     store = Journal(private, "production")
     data = (store.base / "clock").read_bytes()
     require(store.sign(data[32:]) == data[:32], "clock identity")
     clock = json.loads(data[32:])
     require(
         clock["design"] == "AAI-A-1.0"
+        and time.time_ns() < COURSE_END
+        and not (store.base / "closed").exists()
         and clock["start_ns"]
         <= time.time_ns()
         < clock["deadline_ns"]
@@ -92,7 +96,7 @@ def main(argv=None):
     root = private_dir(args.private)
     if args.action == "start":
         require(args.production, "clock is only for authorized preparation")
-        print(start(root))
+        parser.error("Use aai.fleet start with an independent activation decision")
     else:
         from .recovery.host import shared
 
@@ -102,6 +106,7 @@ def main(argv=None):
 
 def _run(study, units, root, args):
     if args.action == "execute":
+        require(args.development, "production grants require aai.fleet dispatch")
         require(args.unit in units, "one exact issued unit key required")
         unit = units[args.unit]
         w = worker(study, root, unit, args.development)

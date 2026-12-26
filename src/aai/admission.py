@@ -434,6 +434,9 @@ def qualify(
         from .sealed import seal_case
 
         seal_case(private, case)
+        from .fleet.capsule import seal
+
+        seal(private, case)
     return case.decision
 
 
@@ -492,4 +495,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # All capability checks must use the same Case type and weak registry.
+    from .admission import main as issue_decisions
+
+    issue_decisions()

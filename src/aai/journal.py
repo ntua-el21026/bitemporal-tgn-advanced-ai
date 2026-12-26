@@ -6,6 +6,7 @@ untrusted input files, not code running with that owner's privileges.
 """
 
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -195,7 +196,9 @@ class Journal:
         pin = self.sign(packed)
         atomic(path, pin + packed, new=True)
         self.active[record["attempt"]].append(i)
-        return pin.hex()
+        # Cross-store links identify authenticated content. A scoped receiver
+        # can replace the envelope without changing any scientific dependency.
+        return hashlib.sha256(packed).hexdigest()
 
     def load(self, u, i, *, resume=False, prior=None):
         """Authenticate every dependency, streaming forward from a periodic base."""
@@ -208,9 +211,9 @@ class Journal:
         while True:
             path = self.base / digest(key) / f"{index}.group"
             data = path.read_bytes()
-            pin = data[:32]
+            pin = hashlib.sha256(memoryview(data)[32:]).digest()
             require(
-                hmac.compare_digest(self.sign(memoryview(data)[32:]), pin)
+                hmac.compare_digest(self.sign(memoryview(data)[32:]), data[:32])
                 and (expect is None or pin.hex() == expect),
                 "group authentication",
             )

@@ -14,6 +14,8 @@ import os
 import platform
 import resource
 import secrets
+import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -51,22 +53,49 @@ def _boot():
     return sha256(Path("/proc/sys/kernel/random/boot_id").read_bytes()).hexdigest()
 
 
+def _lock_path():
+    # One empty, read-only inode in the host lock namespace. All participants
+    # must share the host mount and PID namespaces, even with separate roots.
+    return Path("/run/lock") / ("aai-" + _boot() + ".lock")
+
+
 @contextmanager
-def _lock(root, mode):
-    path = private_dir(root) / ("host-" + _boot() + ".lock")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def _lock(root, mode, *, wait=False):
+    private_dir(root)
+    path = _lock_path()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        require(os.fstat(fd).st_uid == os.getuid(), "host lock ownership")
-        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o444)
+    except FileExistsError:
+        fd = os.open(path, flags)
+    else:
+        os.fchmod(fd, 0o444)
+    try:
+        node = os.fstat(fd)
+        require(
+            stat.S_ISREG(node.st_mode)
+            and node.st_nlink == 1
+            and stat.S_IMODE(node.st_mode) == 0o444
+            and os.path.samestat(node, path.stat()),
+            "host lock scope",
+        )
+        fcntl.flock(fd, mode if wait else mode | fcntl.LOCK_NB)
         yield fd
     finally:
         os.close(fd)
 
 
 @contextmanager
-def shared(root):
+def reserve_lock(root):
+    """Fence all participating work while reconciling an interrupted owner."""
+    with _lock(root, fcntl.LOCK_EX):
+        yield
+
+
+@contextmanager
+def shared(root, *, wait=False):
     """Participating diagnostics and preparation may never overlap a reserved block."""
-    with _lock(root, fcntl.LOCK_SH):
+    with _lock(root, fcntl.LOCK_SH, wait=wait):
         yield
 
 
@@ -145,6 +174,9 @@ def _context(root):
     )
     return {
         "boot": _boot(),
+        "host_lock": [_lock_path().stat().st_dev, _lock_path().stat().st_ino],
+        "cgroup": digest(str(cgroup)),
+        "pid_namespace": os.stat("/proc/self/ns/pid").st_ino,
         "platform": platform.platform(),
         "model": model,
         "affinity": sorted(os.sched_getaffinity(0)),
@@ -206,7 +238,7 @@ def _clock(root, namespace):
     return require_clock(root)
 
 
-def qualify(root, namespace, cpus, *, readings=None):
+def qualify(root, namespace, cpus, *, readings=None, model=None, branch="primary"):
     """Explicit independent calibration, prohibited in development."""
     dev = namespace == "development"
     require(
@@ -226,7 +258,10 @@ def qualify(root, namespace, cpus, *, readings=None):
             else [[_sentinel(), _sentinel()] for _ in range(15)]
         )
         body = {
-            "schema": "n04-cpu-qualification-v1",
+            "schema": "n04-cpu-qualification-v2",
+            "qualification_id": secrets.token_hex(16),
+            "model": model,
+            "branch": branch,
             "namespace": namespace,
             "context": context,
             "clock": clock,
@@ -247,7 +282,7 @@ def verify(root, qualification, namespace):
     j = Journal(root, namespace)
     require(
         hmac.compare_digest(j.sign(canonical(body)).hex(), q["signature"])
-        and q["schema"] == "n04-cpu-qualification-v1"
+        and q["schema"] == "n04-cpu-qualification-v2"
         and q["namespace"] == namespace
         and q["injected"] is (namespace == "development")
         and q["kernel"] == _SENTINEL
@@ -265,8 +300,18 @@ def _values(file):
     }
 
 
-def _health():
-    cpu = _values(_group() / "cpu.stat")
+def _health(*, closing=False):
+    # Bracket the host-wide cgroup counter *inside* the dedicated group
+    # counter. Outside work is a lower bound, including processes already
+    # gone when /proc is scanned. A shared root cgroup has no such separation.
+    group = _group()
+    total = Path("/sys/fs/cgroup/cpu.stat")
+    outside = group != total.parent and total.is_file()
+    if closing and outside:
+        aggregate = _values(total)["usage_usec"]
+    cpu = _values(group / "cpu.stat")
+    if not closing and outside:
+        aggregate = _values(total)["usage_usec"]
     vm = _values(Path("/proc/vmstat"))
     ticks = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
     # Observe userspace CPU ticks of other processes on this host. Exclude
@@ -285,6 +330,8 @@ def _health():
         "monotonic_ns": time.monotonic_ns(),
         "affinity": sorted(os.sched_getaffinity(0)),
         "swap_pages": vm["pswpin"] + vm["pswpout"],
+        "outside_us": aggregate - cpu["usage_usec"] if outside else None,
+        "group_us": cpu["usage_usec"],
         "throttled_us": cpu["throttled_usec"],
         "steal_ticks": int(ticks[7]),
         "cpu_ticks": list(map(int, ticks)),
@@ -314,6 +361,17 @@ def check(qualification, before, after):
             and abs(value - band["median"]) <= band["half_width"]
         ):
             reasons.append(record["position"] + "_sentinel")
+    health = idle_health(q, before, after)
+    return health | {
+        "reasons": sorted(set(health["reasons"] + reasons)),
+        "valid": health["valid"] and not reasons,
+    }
+
+
+def idle_health(q, before, after):
+    """The same resource rule applies to the idle probe and the block."""
+    reasons = []
+    for record in (before, after):
         if record["affinity"] != q["context"]["affinity"]:
             reasons.append("affinity")
         if record["synchronized"] is not True:
@@ -327,12 +385,20 @@ def check(qualification, before, after):
         max(0, t - before["foreign_ticks"].get(k, 0))
         for k, t in after["foreign_ticks"].items()
     )
+    outside = None
+    if before["outside_us"] is not None and after["outside_us"] is not None:
+        outside = max(0, after["outside_us"] - before["outside_us"])
+        if outside:
+            reasons.append("transient_cpu")
+    elif before["outside_us"] != after["outside_us"]:
+        reasons.append("telemetry_changed")
     if foreign:
         reasons.append("foreign_load")
     return {
         "valid": not reasons,
         "reasons": sorted(set(reasons)),
         "foreign_cpu_ticks": foreign,
+        "outside_us": outside,
     }
 
 
@@ -353,17 +419,18 @@ class Reservation:
         else:
             require(reading is None, "injected measurement")
             reading = _sentinel()
-        observation = _health()
+        observation = _health(closing=index == 1)
         observation["synchronized"] = self.synchronized
         if dev:
             # Inject neutral external conditions in the fixture while retaining
             # actual Linux observations separately for development inspection.
-            observation["observed"] = {
-                k: observation[k]
-                for k in ("foreign_ticks", "swap_pages", "throttled_us", "steal_ticks")
-            }
+            observation["observed"] = observation.copy()
             observation.update(
-                foreign_ticks={}, swap_pages=0, throttled_us=0, steal_ticks=0
+                foreign_ticks={},
+                swap_pages=0,
+                throttled_us=0,
+                steal_ticks=0,
+                outside_us=None,
             )
         self.position += 1
         return observation | {
@@ -371,6 +438,21 @@ class Reservation:
             "reading_ns": reading,
             "reservation": self.token,
             "position": ("pre", "post")[index],
+        }
+
+    def preflight(self):
+        """Observe a short idle interval while competing clients are excluded."""
+        require(self.fd is not None and self.position == 0, "preflight order")
+        start = _health()
+        time.sleep(0.1)
+        end = _health(closing=True)
+        return {
+            "reservation": self.token,
+            "before": start,
+            "after": end,
+            "stratum": self.q["stratum"],
+            "health": idle_health(self.q, start, end),
+            "development": self.q["injected"],
         }
 
     def pre(self, reading=None):
@@ -554,6 +636,45 @@ class LaunchError(RuntimeError):
         super().__init__(reason)
 
 
+def _wait(proc, payload, cutoff_ns):
+    """Stop the complete worker session at the earlier wall or elapsed bound."""
+    limit = time.monotonic_ns() + cutoff_ns - time.time_ns()
+    expired = False
+    try:
+        while True:
+            left = min(cutoff_ns - time.time_ns(), limit - time.monotonic_ns())
+            if left <= 0:
+                expired = True
+                break
+            try:
+                output, err = proc.communicate(payload, timeout=min(1, left / 1e9))
+            except subprocess.TimeoutExpired:
+                payload = None
+                continue
+            expired = time.time_ns() >= cutoff_ns or time.monotonic_ns() >= limit
+            break
+    finally:
+        # Cover interruptions and descendants still alive after the leader.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.returncode is None:
+            output, err = proc.communicate(timeout=5)
+    return output, err, expired
+
+
+def cutoff(request):
+    if request["namespace"] == "development" and "deadline_ns" not in request:
+        return time.time_ns() + int(request.get("timeout_seconds", 300) * 1e9)
+    deadline, reserve = request["deadline_ns"], request["reserve_ns"]
+    require(
+        type(deadline) is int and type(reserve) is int and 0 < reserve < deadline,
+        "missing close reserve",
+    )
+    return deadline - reserve
+
+
 def _launch(request, reservation=None):
     """Keep the live lock in the worker if its supervisor exits unexpectedly."""
     namespace = request["namespace"]
@@ -579,6 +700,8 @@ def _launch(request, reservation=None):
         payload = canonical(context)
         start = time.monotonic_ns()
         env = os.environ | _ENV | {"PYTHONPATH": str(Path("src").resolve())}
+        stop = cutoff(request)
+        require(time.time_ns() < stop, "no remaining execution window")
         with subprocess.Popen(
             [sys.executable, "-B", "-m", "aai.recovery.host"],
             env=env,
@@ -586,16 +709,9 @@ def _launch(request, reservation=None):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             pass_fds=(*fds, meter),
+            start_new_session=True,
         ) as proc:
-            try:
-                output, err = proc.communicate(
-                    payload, timeout=request.get("timeout_seconds")
-                )
-                timeout = False
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                output, err = proc.communicate()
-                timeout = True
+            output, err, timeout = _wait(proc, payload, stop)
             meta = {
                 "pid": proc.pid,
                 "elapsed_ns": time.monotonic_ns() - start,
@@ -606,6 +722,7 @@ def _launch(request, reservation=None):
                 "ipc_output_bytes": len(output),
                 "ipc_input_bytes": len(payload),
                 "timeout": timeout,
+                "cutoff_ns": stop,
             }
         if proc.returncode or timeout:
             reason = "timeout" if timeout else "worker exited " + str(proc.returncode)
@@ -645,7 +762,14 @@ def _child():
     entered = time.monotonic_ns()
     context = json.load(sys.stdin)
     request = context["request"]
-    require(os.getppid() == context["parent"], "supervisor changed")
+    import ctypes
+
+    # Linux PR_SET_PDEATHSIG. The parent watchdog owns this session.
+    require(
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) == 0
+        and os.getppid() == context["parent"],
+        "supervisor changed",
+    )
     namespace = request["namespace"]
     observed = None
     if "reservation" in context:
@@ -653,7 +777,7 @@ def _child():
         root = Path(context["root"])
         verify(root, q, namespace)
         observed = _context(root)
-        lock = root / ("host-" + _boot() + ".lock")
+        lock = _lock_path()
         require(
             observed == q["context"]
             and _clock(root, namespace) == q["clock"]

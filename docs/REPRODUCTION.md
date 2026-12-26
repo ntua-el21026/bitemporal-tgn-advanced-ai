@@ -78,16 +78,7 @@ python -m aai.campaign plan
 python -m aai.retrieval --private "$PRIVATE"
 ```
 
-When the owner supplies a read-only object store, set `EXTRA` to its root. Use the same two-character prefix convention as for the historical index. Repeat `--member` for every affected predictor listed under the recovered keys. For example, the following commands refresh the designated MOOC member and derive a pre-acquisition edition. They inspect only the named targets and regenerate their dependent inventory and display views. If study-specific staging is needed, start accounting **before** staging. No command here retrieves an object from a provider.
-
-```bash
-python -m aai.retrieval --private "$PRIVATE" --store "$EXTRA" --member mooc/M2/27611
-python -m aai.campaign plan --private "$PRIVATE" --output results/n03
-python -m aai.report --only 02 --review "$PRIVATE/review/current"
-python -m aai.report --only 03 --review "$PRIVATE/review/current"
-```
-
-The coverage writer refuses to replace an observed edition or to infer zero admissions once experimental records exist. In that case use controlled reduction. Reopen affected reports after changing their source tables. Incomplete or stale release files fail the edition check.
+After authorized activation, use the [selective import procedure](FLEET.md#activation-and-inputs). It authenticates required objects from a read-only source and refreshes the affected members. A separate refresh of an already staged member uses `python -m aai.retrieval --private "$PRIVATE" --store "$EXTRA" --member mooc/M2/27611` under the same active clock. The resulting N02 tables remain in the private evidence directory. Keep the prior public edition intact until a coordinated release of all dependent tables, manifests, and reports. The offline notebooks continue to read the reviewed edition.
 
 ## Exercise the worker with generated inputs
 
@@ -113,36 +104,15 @@ The other diagnostic modules are `test_admission.py`, `test_operators.py`, `test
 
 ## Controlled operations after experimental release
 
-These commands document separate operations for the authorized experiment. They are outside the offline reproduction path. The current design edition supplies no such authorization. Use one protected, durable course root. The wall clock starts once, immediately before the first preparation of released experimental inputs. Staging, waiting, admissions, acquisition, verification, reduction and retries all consume the same 120 hours. Never recreate the authority or the clock to resume work.
+The [operator guide](FLEET.md) specifies authority, clock start, enrollment, diagnostic admission, publication, and recovery. Use the fleet controller for production grants. Each role-specific admission checks source, accepted receipts, transformation, weight and snapshot identities, chronological query rows, numerical context, and live witnesses. Missing or changed dependencies withhold their descendants. Preserve the private authority, attempts, original decisions, and input stores together. The upstream population-wide handoff remains unresolved.
 
-```bash
-python -m aai.campaign start --private "$PRIVATE" --production
-```
-
-In a qualified CPU environment, issue a decision for a specified role and member. Repeating `--member` requests a set and requires every requested position to pass. Individual decisions remain usable if an unrelated member fails. Each decision binds the original source, accepted receipts, transformation, weight and snapshot identities, chronological query rows, numerical context and live witnesses. The subsequent worker reopens these operands. The suspended parent campaign's population-wide handoff remains unresolved.
-
-```bash
-python -m aai.admission --private "$PRIVATE" --role diagnosis --member collegemsg/M1/27611 --qualify
-python -m aai.campaign ready --private "$PRIVATE" --production
-```
-
-Pass a single ready key to a worker. For a stateful run, omit `--children`. For an isolated batch, pass only its approved group indices. These examples show successive dependencies for one training seed.
-
-```bash
-run=(python -m aai.campaign execute --private "$PRIVATE" --production)
-"${run[@]}" --unit 'collegemsg/M1/27611:controls:no_delay:-:-'
-"${run[@]}" --unit 'collegemsg/M1/27611:controls:tie_only:7611:-'
-"${run[@]}" --unit 'collegemsg/M1/27611:original:independent/lower:7611:-'
-"${run[@]}" --unit 'collegemsg/M1/27611:isolated:independent/lower:7611:-' --children 2 23
-```
-
-Repeat the same command after an interruption. The journal authenticates every completed group and its predecessor. It restores only the last committed boundary. A missing or changed required parent invalidates its descendants. Preserve the private authority, attempts, original decisions and input stores together. The release procedure requires a separate integrity review before replacing the public edition.
+A separate partial reduction can expose missingness before the complete diagnostic assessment. Use a fresh private destination.
 
 ```bash
 python -m aai.campaign reduce --private "$PRIVATE" --production --output "$PRIVATE/review/diagnostic-tables"
 ```
 
-The reducer reads authenticated projections and lossless operands without installing a predictor. A later scientific review can read the stored evidence after acquisition closes. This does not authorize extending the experiment. Inspect the private `n03/production/withheld.json` for specific failures. Only reviewed compact tables and their corresponding manifest belong under `results/n03/`. Then use `python -m aai.report --only 03 --review "$PRIVATE/review/current"` for the offline report.
+The reducer reads authenticated projections and lossless operands without installing a predictor. A later scientific review can read the stored evidence after acquisition closes. This does not authorize extending the experiment. Inspect the private `n03/production/withheld.json` for specific failures. Keep partial reductions private. After separate review of a coherent release use `python -m aai.report --only 03 --review "$PRIVATE/review/current"` for the offline report.
 
 ## Bounded diagnostic dispatch and restoration
 
@@ -193,34 +163,56 @@ For a focused check, select one file with `python -m unittest discover -s tests 
 
 ## Controlled recovery after authorization
 
-These interfaces are for a later authorized run within the original active clock. The current edition supplies no production inputs, qualification, exclusive reservation or execution decision. The controller must isolate the host from competing work. Use the same private root across participating processes and the CPU class required by each member.
+These are future operations within the original active clock. The current edition supplies no production inputs, qualification, exclusive reservation or execution decision. The controller and each enrolled worker use distinct private roots. The remaining examples use `PRIVATE` for the controller, `LANE` for the designated worker root and `NAME` for its enrolled identifier. Run each step in the CPU runtime of the relevant member.
 
-1. Complete diagnosis. `python -m aai.recovery assess --production --private "$PRIVATE"` performs the controlled reduction and requires the complete roster, authenticated units and no withheld evidence. It binds the edition and control seals.
-2. Issue the separate recovery role in the matching runtime. For example, `python -m aai.admission --private "$PRIVATE" --role recovery --member collegemsg/M1/27611 --qualify`. The other member is `mooc/M2/27611`. A historical record and a diagnosis decision cannot substitute for either recovery decision.
-3. Use `prepare` for the specified model to check the four schedules and size the pool, then `qualify` for the reserved host class. These preparatory operations require the clock and precede release. Use one shared qualification without `--model` for the identical host class, or use distinct model bindings where needed. A qualification does not transfer across boots.
-4. Use `scope` to obtain the exact review identity. The independent execution authority must deposit the approved, signed `clearance/M1` or `clearance/M2` object through the protected [store](../src/aai/recovery/store.py). The [release contract](../src/aai/recovery/gates.py) binds the decision, diagnostic assessment, sizing, host stratum, qualification, branch, code and clock. It requires the measurement and plan identities, approval, issue time in ns, and measured remaining-time estimates for expected, slower-host and lost-worker scenarios. Check feasibility against the remaining elapsed budget at each dispatch. This package never grants that authority.
-5. Dispatch one block key, one profile or one untimed role per invocation. Keep the reported slot order. Use the signed ledger and verification output to resolve a lost acknowledgment. A successful launcher exit alone does not establish an eligible comparison. Preserve failures, disturbances, replacement attempts, and private per-attempt verifications.
-6. Verify and reduce the actual attempts without restoring a predictor. The reduction directory stays private until disclosure review. Protect each edition against replacement. A later offline inspection cannot extend the experimental deadline.
-
-For example, after the corresponding prerequisites have been met, use these separate operations on a designated host. Supply the actual qualified CPU number in `CPU`.
+1. Complete diagnosis. `python -m aai.fleet assess --production --private "$PRIVATE"` performs the controlled reduction after the diagnostic register closes. It requires the complete roster, authenticated units and no withheld evidence. It binds the edition and control seals.
+2. Issue the separate recovery role in the matching runtime. For example, use `python -m aai.admission --private "$PRIVATE" --role recovery --member mooc/M2/27611 --qualify`. The other member is `collegemsg/M1/27611`. Each needs its own recovery decision.
+3. On the controller, use `prepare` to check the four schedules and size the pool. On the enrolled host, drain other work, choose the actual CPU and qualify this model for that placement. Save the returned stratum identity as `Q`. Inspect the preflight before committing resources. The launcher repeats it for each block.
 
 ```bash
 real=(--production --private "$PRIVATE")
 python -m aai.recovery prepare "${real[@]}" --model M2
-python -m aai.recovery qualify "${real[@]}" --model M2 --cpu "$CPU"
-python -m aai.recovery scope "${real[@]}" --model M2
+
+# Enrolled host
+worker=(--production --private "$LANE" --model M2)
+Q="$(python -m aai.recovery qualify "${worker[@]}" --cpu "$CPU")"
+python -m aai.recovery preflight "${worker[@]}" --stratum "$Q"
+
+# Controller, using the same Q
+python -m aai.fleet import-host "${real[@]}" --lane "$NAME" --stratum "$Q"
+python -m aai.recovery scope "${real[@]}" --model M2 --stratum "$Q"
 ```
 
-Only after independent clearance for that exact scope may the following comparisons run.
+The independent authority reviews this exact scope and provides the signed initial decision. Use its content identity in `INITIAL`. Keep that decision, its signature and the immutable release. Record the returned release identity in the approved lane configuration before requesting the current dispatch decision. For each new grant the controller needs independently approved residual costs for the current cut and capacity. The [release reader](../src/aai/recovery/gates.py) authenticates the historical authorization separately. Keep the four arms of each matched block together, preserve attempts, and place a profile with an eligible minimal path from the same stratum.
 
 ```bash
-python -m aai.recovery release "${real[@]}" --model M2
-python -m aai.recovery execute "${real[@]}" --key R08/1
-python -m aai.recovery execute "${real[@]}" --key R08/profile/B
-python -m aai.recovery execute "${real[@]}" --key R08/native
-python -m aai.recovery execute "${real[@]}" --key R08/diagnostic
-python -m aai.recovery verify "${real[@]}"
+python -m aai.recovery release "${real[@]}" --model M2 --stratum "$Q" --decision "$INITIAL"
+# After lane configuration, current approval and controller release
+python -m aai.fleet dispatch "${real[@]}"
+python -m aai.recovery verify "${real[@]}" --key R08/1
 python -m aai.recovery reduce "${real[@]}" --output "$PRIVATE/review/recovery-tables"
 ```
 
-Independent physical recovery has a different trust boundary. Before copying, `independent.manifest(primary)` binds the registered diagnostic and policy workloads to the primary devices. The custodian supplies a protected isolation record on the independent branch. Restore the original logical paths and file metadata on separate media. With the primary unavailable, use `restore-inputs`, fresh `qualify`, `scope`, separate clearance, `release` and `exercise`, each with `--independent --production --private "$RESTORED"`. Supply M2 for model-specific options. The [exercise reader](../src/aai/recovery/independent.py) requires a verified restoration before comparing scientific operands. It cannot contribute observations to the primary report.
+Resolve a lost acknowledgment through controller recovery and the signed ledger. Once writers are fenced, `python -m aai.recovery reconcile "${real[@]}" --key R08/1` records a missing closure in that root. It never resumes or approves a partial comparison. Inspect retained receipts and audit support independently of worker exit status. Protect each private edition against replacement. A later offline inspection cannot extend the experimental deadline.
+
+### Independent physical recovery
+
+Before copying, save `python -m aai.recovery manifest "${real[@]}"` privately. Its contents identify the registered workloads, resolved logical paths, authenticated diagnostic capsule, recovery inputs and primary physical disks. Restore the required evidence on genuinely separate media at the same logical paths. Keep the original records read-only and the primary unavailable. The [exercise reader](../src/aai/recovery/independent.py) checks for persistent device identities, restored paths, absence of the primary devices and independent authority. Proving physical independence also requires external custody evidence.
+
+The custodian must provide the reviewer-signed `fleet/isolation.json` and `fleet/isolation.sig` on the restored system. The `n04-physical-copy-v2` statement binds the independent branch, original clock, producer version, exercise keys, primary and restored disk identities, disconnection evidence digest, manifest digest, restored boot, primary unavailability, issue time and expiry. Keep this authority separate from each execution decision. Use the same restored root, boot and admitted numerical class for each route. `M1_PYTHON` and `M2_PYTHON` can select different interpreters.
+
+```bash
+exercise=(--production --independent --private "$RESTORED")
+"$M1_PYTHON" -m aai.recovery restore-inputs "${exercise[@]}"
+"$M1_PYTHON" -m aai.recovery trace-scope "${exercise[@]}"
+# After independent approval of the M1 trace scope
+"$M1_PYTHON" -m aai.recovery exercise-trace "${exercise[@]}" --decision "$TRACE_DECISION"
+Q="$("$M2_PYTHON" -m aai.recovery qualify "${exercise[@]}" --model M2 --cpu "$CPU")"
+"$M2_PYTHON" -m aai.recovery scope "${exercise[@]}" --model M2 --stratum "$Q"
+# After separate approval of the restored M2 scope
+"$M2_PYTHON" -m aai.recovery release "${exercise[@]}" --model M2 --stratum "$Q" --decision "$INITIAL"
+# Use the returned RELEASE and a current approved DECISION
+"$M2_PYTHON" -m aai.recovery exercise "${exercise[@]}" --release "$RELEASE" --decision "$DECISION"
+```
+
+The M1/MOOC diagnostic trace uses higher node-correlated delay and seeds 27611 and 7611. The M2 comparison covers all four policies in R08 repetition 1. The verifier compares scientific operands with the original observations. Independent timings stay outside the primary report.

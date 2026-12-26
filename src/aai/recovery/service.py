@@ -5,6 +5,8 @@ need only the immutable workload projection. They never install a predictor.
 """
 
 import json
+import struct
+from base64 import b64decode, b64encode
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import asdict
@@ -15,6 +17,7 @@ from ..design import require
 from ..evaluation import evaluate
 from ..lineage import digest
 from ..readback import canonical
+from .chunks import collect, freeze
 from .policies import Policy, effective, prefix, rules
 
 
@@ -123,7 +126,7 @@ def _cold(w, positions):
 def reference(w):
     """One independent S0 scan and chronological reconstruction per decision."""
     initial = _initial(w).identity()
-    groups = []
+    groups = collect(w)
     for group in w.groups:
         positions = _history(w, group.tick)
         op = _cold(w, positions)
@@ -142,7 +145,7 @@ def reference(w):
     return {
         "workload": w.key,
         "initial": initial,
-        "groups": groups,
+        "groups": freeze(groups),
         "terminal": terminal,
         "midpoint": {
             "tick": w.midpoint,
@@ -164,10 +167,20 @@ def _clock(parts, field):
         parts[field] += perf_counter_ns() - start
 
 
+_STEP = struct.Struct(">I32s")
+
+
+def positions(trace):
+    """Read each lossless (position, access digest) word without a Python pair list."""
+    raw = b64decode(trace, validate=True)
+    require(len(raw) % _STEP.size == 0, "truncated application record")
+    return [i for i, _ in _STEP.iter_unpack(raw)]
+
+
 class Runtime:
     """One live physical operator and an independent two-entry archive table."""
 
-    def __init__(self, w, op, profile):
+    def __init__(self, w, op, profile, *, record=True):
         self.w = w
         self.op = op
         self.blobs = {}
@@ -176,10 +189,10 @@ class Runtime:
             if profile
             else None
         )
-        self.steps = []
+        self.steps = bytearray() if record else None
 
     def fork(self):
-        child = Runtime(self.w, self.op.fork(), False)
+        child = Runtime(self.w, self.op.fork(), False, record=False)
         child.blobs = self.blobs.copy()
         return child
 
@@ -187,7 +200,8 @@ class Runtime:
         with _clock(self.profile, "apply"):
             for i in positions:
                 step = self.op.step(self.w.events[i])
-                self.steps.append([i, digest(step)])
+                if self.steps is not None:
+                    self.steps.extend(_STEP.pack(i, sha256(canonical(step)).digest()))
 
     def reset(self):
         with _clock(self.profile, "reset"):
@@ -289,7 +303,8 @@ class Execution:
         self.effects = Runtime(w, w.case.op.fork(), profile)
         self.initial = self.effects.op.identity()
         self.policy = Policy(w, config, self.effects)
-        self.groups = []
+        self.groups = collect(w)
+        self.last_state = None
         self.midpoint = None
         self.prepared = None
 
@@ -302,10 +317,10 @@ class Execution:
         r = self.w.groups[p.group].tick
         require(
             self.effects.op.identity()
-            == (self.groups[-1]["state"]["live"] if self.groups else self.initial),
+            == (self.last_state["live"] if self.last_state else self.initial),
             "lost live continuation",
         )
-        self.effects.steps = []
+        self.effects.steps = bytearray()
         if self.mode == "audit" and self.midpoint is None and r > self.w.midpoint:
             self.midpoint = _midpoint(p)
         p.ingress(r)
@@ -348,9 +363,10 @@ class Execution:
                 "prepared": self.prepared,
                 "post": p.snapshot(),
                 "actions": p.actions,
-                "steps": fx.steps,
+                "steps": b64encode(fx.steps).decode("ascii"),
             }
         )
+        self.last_state = state
         self.prepared = None
 
     def complete(self, finished=None, progress=None):
@@ -363,7 +379,7 @@ class Execution:
         p = self.policy
         require(
             self.initial == self.w.case.op.identity()
-            and self.groups[-1]["state"]["live"] == self.effects.op.identity(),
+            and self.last_state["live"] == self.effects.op.identity(),
             "authentic terminal state",
         )
         return {
@@ -373,13 +389,13 @@ class Execution:
             "config": self.config,
             "mode": self.mode,
             "initial": self.initial,
-            "groups": self.groups,
+            "groups": freeze(self.groups),
             "counts": p.counts,
             "profile": self.effects.profile,
             "terminal": {
                 "native": _native(self.effects.op, self.w),
                 "policy": p.snapshot(),
-                "state": self.groups[-1]["state"],
+                "state": self.last_state,
                 "delayed": [
                     i
                     for i, e in enumerate(self.w.events)
@@ -415,7 +431,7 @@ def run(
 def _sizing(w, stride, budget):
     # No predictions or comparative timing. The exact sequence of admissible
     # batches, reapplications and checkpoint creations is still obligatory.
-    fx = Runtime(w, w.case.op.fork(), False)
+    fx = Runtime(w, w.case.op.fork(), False, record=False)
     p = Policy(w, rules(w, "B", budget, stride=stride), fx)
     sizes = []
     for group in w.groups:
@@ -604,7 +620,7 @@ def verify(w, policy, pool_bytes, measured, audit, reference):
             row["tick"] == ref["tick"] == g.tick
             and row["index"] == ref["index"] == g.index
             and p.committed == ref["positions"] == _history(w, g.tick)
-            and p.effects.steps == [i for i, _ in row["steps"]]
+            and p.effects.steps == positions(row["steps"])
             and digest(p.actions) == digest(row["actions"])
             and digest(row["state"]) == digest(ref["state"])
             and digest(row["answers"]) == digest(ref["answers"]),
@@ -710,13 +726,15 @@ def _arrival_rows(w):
 
 def _diagnostic(w):
     owner = w.case.op.fork()
-    rows = []
+    rows = collect(w)
+    served = 0
     processed = []
     for group, delta, pending in _arrival_rows(w):
         before = owner.identity()
         for i in delta:
             owner.step(w.events[i])
         processed.extend(delta)
+        served += len(group.queries)
         rows.append(
             {
                 "tick": group.tick,
@@ -730,8 +748,8 @@ def _diagnostic(w):
         )
     return {
         "status": "completed",
-        "served": sum(len(r["answers"]) for r in rows),
-        "groups": rows,
+        "served": served,
+        "groups": freeze(rows),
     }
 
 
