@@ -243,7 +243,8 @@ def verify_case(case: Case):
     return case
 
 
-def _generated_events(dataset, stream):
+def _generated_events(dataset, stream, role="diagnosis"):
+    actor = "person" if role == "recovery" else "actor"
     """Bounded development inputs. Actor identifiers are distinct from map indices."""
     width = {"collegemsg": 1, "mooc": 4, "wikipedia": 172}[dataset]
     events = []
@@ -258,7 +259,7 @@ def _generated_events(dataset, stream):
                 if width == 1
                 else tuple(((eid + i) % 13 - 6) / 8 for i in range(width))
             )
-            events.append(Event(eid, f"actor-{a}", f"node-{b}", a, b, t, t, values))
+            events.append(Event(eid, f"{actor}-{a}", f"node-{b}", a, b, t, t, values))
     return tuple(events[:6]), tuple(events[6:])
 
 
@@ -280,7 +281,7 @@ def generated(
     runtime = _current()
     count = {"collegemsg": 45, "mooc": 102, "wikipedia": 115}[dataset]
     catalog = tuple(range(0 if dataset == "collegemsg" else 5, count))
-    warm, events = _generated_events(dataset, study.spec["streams"][dataset])
+    warm, events = _generated_events(dataset, study.spec["streams"][dataset], role)
     op = operators.generated(model, dataset, seed, count, catalog)
     for event in warm:
         op.step(event)
@@ -476,7 +477,10 @@ def main():
     parser.add_argument("--member", action="append", type=member, required=True)
     parser.add_argument("--qualify", action="store_true", required=True)
     args = parser.parse_args()
-    result = qualify_set(args.private, args.member, args.role)
+    from .recovery.host import shared
+
+    with shared(args.private):
+        result = qualify_set(args.private, args.member, args.role)
     print(
         json.dumps(
             {

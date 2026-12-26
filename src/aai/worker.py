@@ -5,13 +5,14 @@ from functools import cached_property
 from pathlib import Path
 from time import monotonic_ns
 
-from . import acquire
+from . import acquire, restart
 from .admission import verify_case
 from .assignment import Cursor, Frame
 from .design import require
 from .lineage import digest
 from .outcomes import Warmup
 from .plan import plan
+from .progress import guard
 
 
 @dataclass
@@ -20,6 +21,7 @@ class Series:
     namespace: str
     mapping: dict
     pins: dict = field(default_factory=dict)
+    attempts: dict = field(default_factory=dict)
     boundaries: dict = field(default_factory=dict)
     pre: list = field(default_factory=list)
     post: list = field(default_factory=list)
@@ -40,7 +42,7 @@ def _cursor(boundary):
 
 
 class Worker:
-    def __init__(self, study, case, journal, *, readonly=False):
+    def __init__(self, study, case, journal, *, readonly=False, simple=False):
         if readonly:
             from .sealed import verify_sealed
 
@@ -52,7 +54,13 @@ class Worker:
             case.role == "diagnosis" and case.namespace == journal.namespace,
             "wrong role or store",
         )
+        require(
+            not simple or journal.namespace == "development", "simple benchmark only"
+        )
+        self.simple = simple
+        self.depths = []
         self.journal = journal
+        journal.attach(case)
         self.study = study
         self.units = plan(study)
         self.warm = Warmup(case.warmup)
@@ -64,8 +72,11 @@ class Worker:
             "assignment",
             "acquire",
             "journal",
+            "restart",
+            "deltas",
             "worker",
             "plan",
+            "progress",
             "outcomes",
             "exposure",
             "interventions",
@@ -90,15 +101,34 @@ class Worker:
     def _open(self, u, series, k):
         if k is None:
             return acquire.restore(self.case, None, None)
-        rec, blob, pin = self.journal.load(u, k, resume=True)
-        require(series.pins[k] == pin, "lost boundary")
-        return acquire.restore(self.case, rec, blob)
+        frame = self.frame(u)
+        pos = frame.positions.index(k)
+        depth = 0 if self.simple else pos % restart.PERIOD
+        base = frame.positions[pos - depth]
+        rec, blob, pin = self.journal.load(u, base, resume=True)
+        require(series.pins[base] == pin, "lost boundary")
+        self.depths.append(depth)
+        if self.simple:
+            return acquire.restore(self.case, rec, blob)
+        live = restart.reopen(self.case, frame, rec, blob)
+        b = acquire.restore(self.case, rec, None, live=live)
+        for group in frame.positions[pos - depth + 1 : pos + 1]:
+            rec, _, actual = self.journal.load(u, group, prior=(rec, pin))
+            require(
+                actual == series.pins[group] and rec["previous"] == pin,
+                "lost replay prefix",
+            )
+            acquire.check_successor(self.case, frame, group, b, rec)
+            pin = actual
+        return b
 
     def _child(self, u, frame, group, parent):
         original = self.units[u.parents[0]]
         k, _ = self._prior(u, group, parent)
         b = self._open(original, parent, k)
         initial = digest(b.identity())
+        if k is not None:
+            require(initial == digest(parent.boundaries[k]), "changed original parent")
         child = b.fork()
         record = acquire.request(self.case, frame, group, child, self.warm)
         require(digest(b.identity()) == initial, "discarded branch mutated parent")
@@ -106,24 +136,14 @@ class Worker:
         # exact post-score state. A terminal parent receives no artificial drain.
         next_group = min((i for i in parent.pins if k is None or i > k), default=None)
         if next_group is not None:
-            ref = parent.boundaries[next_group]
-            nxt = b.fork()
-            nxt.cursor, q = frame.advance(nxt.cursor, frame.tick(next_group))
-            acquire._update(
-                nxt.live, [frame.by_id[t] for t in q], nxt.reads, nxt.writes, nxt.twin
-            )
-            layout = frame.queries(next_group)
-            scores, access = acquire._score(nxt.live, layout)
-            nxt.reads.update(str(i) for t in access for i in t["reads"])
-            expected = self._parent_record(original, parent, next_group)["post"][
-                "probe"
-            ]["arms"]["D"]
+            expected = self._parent_record(original, parent, next_group)
             require(
-                digest([scores, access])
-                == digest([expected["scores"], expected["access"]])
-                and digest(nxt.identity()) == digest(ref),
-                "parent continuation after fork",
+                digest(expected["boundary"]) == digest(parent.boundaries[next_group]),
+                "changed original successor",
             )
+            # The verified common physical prefix is identical through every
+            # original cutoff. Use that cutoff, never the isolated request.
+            acquire.check_successor(self.case, frame, next_group, b.fork(), expected)
         require(initial == digest(b.identity()), "changed terminal owner")
         record["isolation"] = {
             "predecessor": k,
@@ -183,6 +203,12 @@ class Worker:
 
     def execute(self, u, groups=None, *, limit=None):
         """One unit only. Previously committed groups must pass normal readback."""
+        from .recovery.host import shared
+
+        with shared(self.journal.base.parents[1]):
+            return self._execute(u, groups, limit=limit)
+
+    def _execute(self, u, groups, *, limit):
         verify_case(self.case)
         frame = self.frame(u)
         cache = {}
@@ -238,12 +264,25 @@ class Worker:
         if u.family in ("isolated", "dense", "catalog", "intervention"):
             require(parent.mapping["prefix"] == f.prefix, "common physical mapping")
         binding = digest(
-            [self.case.key, self.version, series.mapping, [p.seal for p in parents]]
+            [
+                self.case.key,
+                self.version,
+                self.simple,
+                series.mapping,
+                [p.seal for p in parents],
+            ]
         )
         isolated = u.family == "isolated"
         special = u.family in ("catalog", "intervention")
         ids = (only,) if only is not None else ((-1,) if special else f.positions)
-        b, previous = None, None
+        checks = guard(j, u, ids) if not partial else None
+        b, previous, prior_row = None, None, None
+        canonical = (
+            acquire.Canonical(self.case) if attempt and not self.simple else None
+        )
+        existing = any(j.path(u, g).exists() for g in ids)
+        if not self.simple and (attempt or existing):
+            j.seed(self.case, create=bool(attempt) and not existing and not parents)
         for g in ids:
             start = monotonic_ns()
             if limit is not None and len(series.pins) >= limit:
@@ -256,7 +295,9 @@ class Worker:
             last = series.pins.get(previous) if not isolated else None
             checked = None
             if j.path(u, g).is_file():
-                rec, _, pin = j.load(u, g)
+                rec, _, pin = j.load(u, g, prior=prior_row)
+                if checks is not None:
+                    checks[g](g, rec["attempt"])
                 require(
                     rec["binding"] == binding and rec["previous"] == last,
                     "incompatible attempt or prefix",
@@ -269,7 +310,14 @@ class Worker:
                     from .campaign import require_clock
 
                     require_clock(j.base.parents[1])
+                base = None
                 if isolated:
+                    k, _ = self._prior(u, g, parent)
+                    if k is not None and not self.simple:
+                        base = (
+                            self._parent_record(self.units[u.parents[0]], parent, k),
+                            parent.pins[k],
+                        )
                     rec, blob = self._child(u, f, g, parent)
                 elif special:
                     items, series.extra = self._special(u, f, parent)
@@ -277,8 +325,15 @@ class Worker:
                 else:
                     if b is None:
                         b = self._open(u, series, previous)
-                    rec = acquire.request(self.case, f, g, b, self.warm)
-                    blob = b.live.dump()
+                    rec = acquire.request(
+                        self.case, f, g, b, self.warm, canonical=canonical
+                    )
+                    if self.simple:
+                        blob = b.live.dump()
+                    elif len(series.pins) % restart.PERIOD:
+                        blob, base = b"", prior_row
+                    else:
+                        blob = restart.capture(self.case, b.live)
                 rec.update(
                     group=g,
                     binding=binding,
@@ -303,7 +358,7 @@ class Worker:
                         self.warm,
                         prior["reference"] if prior else (),
                     )
-                pin = j.save(u, g, rec, blob, start)
+                pin = j.save(u, g, rec, blob, start, base=base, simple=self.simple)
             elif partial:
                 if isolated:
                     continue
@@ -339,5 +394,8 @@ class Worker:
                 series.exposures.append(rec["exposure"])
                 series.boundaries[g] = rec["boundary"]
             series.pins[g] = pin
+            series.attempts[g] = rec["attempt"]
+            if not isolated:
+                prior_row = rec, pin
             previous = g
         return series

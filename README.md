@@ -6,11 +6,12 @@ Michail Athanasios Peppas · School of Electrical and Computer Engineering · Na
 
 An interaction can occur before a prediction and reach the model after it. Even when two systems have received the same interactions by the next prediction, they may have applied them in different orders. This study asks when the order changes a model's state, when the difference reaches a ranking, and how much work it takes to recover the chronological answer.
 
-**Study status · December 26, 2026.** The first two notebooks reconstruct the six historical streams and the chronological baseline inventory. The retained evidence supports 67 of 140 P-core test results and ten of 28 five-seed means. The 50 diagnostic predictors remain designated, with none admitted to trained execution. The third notebook reports the original delay design, evidence coverage and a constructed example. Delayed predictions and recovery measurements remain prospective.
+**Study status · December 26, 2026.** The first two notebooks reconstruct the six historical streams and the chronological baseline inventory. The retained evidence supports 67 of 140 P-core test results and ten of 28 five-seed means. The 50 diagnostic predictors remain designated, with none admitted to trained execution. The third notebook reports the original delay design, evidence coverage and a constructed example. The fourth notebook accounts for all 208 recovery slots and the 192 associated audits. No trained delay or recovery comparison has been acquired.
 
 - [01 · Data and decision semantics](notebooks/01_data_and_oracle.ipynb) follows a decision through both clocks and reconciles the historical calibration and issued calendars.
 - [02 · Model selection and chronological baselines](notebooks/02_models_and_validation.ipynb) distinguishes completion, metric support, file access and admission. See the [pair table](results/n02/pairs.csv) and [F04](results/n02/F04.svg).
 - [03 · State and prediction under delayed availability](notebooks/03_failure_modes.ipynb) connects the original calendar to the two schedule sensitivities. The [diagnostic register](results/n03/README.md) keeps planned queries separate from observed outcomes.
+- [04 · Exact recovery and computational cost](notebooks/04_recovery_and_synthesis.ipynb) compares the four policies, explains prefix validity and distinguishes [scheduled work](results/n04/README.md) from verified timing pairs.
 
 ## Research questions
 
@@ -46,6 +47,6 @@ The [design files](design/README.md) give the exact cohort and calendar selectio
 
 ## Access and reproducibility
 
-Run the three notebooks from the repository root with the [offline reporting instructions](docs/REPRODUCTION.md). The [results dictionary](results/README.md) connects each vector figure to its compact tables and identifies the available evidence. Canonical notebooks have empty outputs. Executed reports remain in controlled storage pending review.
+Run the four notebooks from the repository root with the [offline reporting instructions](docs/REPRODUCTION.md). The [results dictionary](results/README.md) connects each vector figure to its compact tables and identifies the available evidence. Canonical notebooks have empty outputs. Executed reports remain in controlled storage pending review.
 
 The [course package](src/aai/) also reads the original evidence in place under explicit access controls. Full predictor reconstruction requires the prepared releases, selected parameters, transforms, states and matching evaluation records. The public tables contain no source interactions, per-query predictions or model payloads.

@@ -110,7 +110,7 @@ def execute():
         description="Execute course reports from the repository root"
     )
     parser.add_argument("--review", type=Path, required=True)
-    parser.add_argument("--only", choices=["01", "02", "03"])
+    parser.add_argument("--only", choices=["01", "02", "03", "04"])
     args = parser.parse_args()
     folder = args.review.resolve()
     if folder.is_relative_to(Path.cwd().resolve()):
@@ -121,7 +121,12 @@ def execute():
     os.environ["PATH"] = (
         str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]
     )
-    for stem in ("01_data_and_oracle", "02_models_and_validation", "03_failure_modes"):
+    for stem in (
+        "01_data_and_oracle",
+        "02_models_and_validation",
+        "03_failure_modes",
+        "04_recovery_and_synthesis",
+    ):
         if args.only and not stem.startswith(args.only):
             continue
         nb = nbformat.read(Path("notebooks") / (stem + ".ipynb"), as_version=4)

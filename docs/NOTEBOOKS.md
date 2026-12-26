@@ -56,7 +56,7 @@ Add a schedule panel for the original versus dense trajectory at shared points a
 
 ## N04 · Exact recovery and computational cost
 
-**Source** — `notebooks/04_recovery_and_synthesis.ipynb`
+**Source** — [Exact recovery and computational cost](../notebooks/04_recovery_and_synthesis.ipynb) · [Results and support](../results/n04/README.md)
 
 Address RQ4 under the [matched timing design](RECOVERY.md). Keep the two case studies separate.
 

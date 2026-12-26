@@ -3,6 +3,7 @@
 All state here is private. The original owner never sees an extra request.
 """
 
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 
@@ -10,6 +11,7 @@ from .assignment import Cursor, disorder, words
 from .design import require
 from .lineage import digest
 from .outcomes import Warmup, checked, context, reduce_probe
+from .temporal import _draw
 
 
 def _score(op, layout):
@@ -97,7 +99,7 @@ class Boundary:
         }
 
 
-def restore(case, record, blob):
+def restore(case, record, blob, *, live=None):
     if record is None:
         return Boundary(
             case.op.fork(), case.op.fork(), Cursor(), Counter(), Counter(), set()
@@ -105,7 +107,8 @@ def restore(case, record, blob):
     item = record["boundary"]
     cur = item["cursor"]
     cursor = Cursor(tuple(cur["processed"]), tuple(cur["pending"]), cur["arrived"])
-    live = case.op.resume(blob)
+    if live is None:
+        live = case.op.resume(blob)
     b = Boundary(
         live,
         live.fork(),
@@ -118,25 +121,51 @@ def restore(case, record, blob):
     return b
 
 
+def _cold_histories(frame, group, inclusive):
+    """Derive incorporation order from physical rows and the request calendar.
+
+    An event first enters at the later of two positions. One is the first
+    request at or after availability. The other is the first request strictly
+    after the event. Within a position every deferred arrival predates every
+    new arrival. The arrival key therefore retains pending order. At a private
+    post-observation cutoff the remaining visible events follow those admitted
+    by all real decisions through that tick, including a coincident decision.
+    """
+    r = frame.tick(group)
+    ticks = tuple(frame.tick(i) for i in frame.positions if i <= group)
+    tie = frame.params["family"] == "tie_only"
+
+    def incorporation(e):
+        position = max(bisect_left(ticks, e.available), bisect_right(ticks, e.tick))
+        secondary = _draw(7611, ["tie", e.eid]) if tie else e.eid
+        return position, e.available, secondary, e.eid
+
+    physical = sorted(
+        (e for e in frame.ordered if e.tick < r or inclusive and e.tick == r),
+        key=lambda e: (e.tick, e.eid),
+    )
+    available = [e for e in physical if e.available <= r]
+    return {
+        "P": sorted(available, key=incorporation),
+        "A": available,
+        "H": [
+            e if e.available <= r else replace(e, available=e.tick) for e in physical
+        ],
+    }
+
+
 def _anchor(case, frame, group, live=None):
     """Private post-observation midpoint or authentic post-score terminal."""
     r = frame.tick(group)
     inclusive = live is None
-    h = frame.history(r, Cursor(), inclusive=inclusive)
-    independently = [
-        frame.by_id[i]
-        for i in frame.arrivals
-        if frame.by_id[i].available <= r and (inclusive or frame.by_id[i].tick < r)
-    ]
-    actual = cold(case, independently)[0].identity()
+    h = _cold_histories(frame, group, inclusive)
+    actual = cold(case, h["P"])[0].identity()
     if live is not None:
         require(actual == live.identity(), "cold terminal continuation")
     else:
-        # Independent private traversal through the original requests up to
-        # this cut. Include current-tick arrivals only in this post-observe audit.
         audit, cursor = case.op.fork(), Cursor()
         for i in frame.positions:
-            if i >= group:
+            if i > group:
                 break
             cursor, queue = frame.advance(cursor, frame.tick(i))
             for eid in queue:
@@ -150,12 +179,6 @@ def _anchor(case, frame, group, live=None):
     pins = {}
     for key in ("A", "H"):
         events = h[key]
-        require(
-            key != "A"
-            or words(sorted(independently, key=lambda e: (e.tick, e.eid)))
-            == words(events),
-            "midpoint membership",
-        )
         pins[key] = {
             "history": digest(words(events)),
             "state": cold(case, events)[0].identity(),
@@ -171,12 +194,13 @@ def _anchor(case, frame, group, live=None):
             require(
                 audit.identity() == pins[key]["state"], "independent canonical midpoint"
             )
-    return dict(
-        group=group,
-        phase="post_observe" if inclusive else "post_score",
-        actual=actual,
+    return {
+        "group": group,
+        "phase": "post_observe" if inclusive else "post_score",
+        "actual": actual,
+        "processed": digest(words(h["P"])),
         **pins,
-    )
+    }
 
 
 def inputs(frame, group, state, phase, case, warm, prior):
@@ -207,29 +231,88 @@ def inputs(frame, group, state, phase, case, warm, prior):
     return probe, h, layout
 
 
-def request(case, frame, group, b, warm):
-    before = b.cursor
+class Canonical:
+    """Three independent owners. A single changed input discards that arm."""
+
+    def __init__(self, case):
+        self.case = case
+        self.arms = {}
+
+    def prepare(self, name, events):
+        key = tuple((e.eid, e.tick, e.available) for e in events)
+        # Within this immutable frame only availability can vary for a given ID.
+        if name in self.arms:
+            prefix, owner, reads, writes, pin = self.arms[name]
+            require(owner.identity() == pin, "changed canonical owner")
+            if key[: len(prefix)] == prefix:
+                _update(owner, events[len(prefix) :], reads, writes)
+            else:
+                owner, reads, writes = cold(self.case, events)
+        else:
+            owner, reads, writes = cold(self.case, events)
+        self.arms[name] = (key, owner, reads, writes, owner.identity())
+        return owner, reads, writes
+
+
+def successor(case, frame, group, b, canonical=None):
+    """Advance exactly one real decision, including all cumulative observations."""
     r = frame.tick(group)
+    b.cursor, queue = frame.advance(b.cursor, r)
+    _update(b.live, [frame.by_id[k] for k in queue], b.reads, b.writes, b.twin)
+    layout = frame.queries(group)
+    actual = [frame.by_id[k] for k in b.cursor.processed]
+    available = [e for e in frame.ordered if e.tick < r and e.available <= r]
+    require(
+        sorted(actual, key=lambda e: (e.tick, e.eid)) == available,
+        "successor membership",
+    )
+    d = observe(actual, layout, b.live, b.reads, b.writes, twin=b.twin)
+    source = canonical.prepare("CA", available) if canonical else cold(case, available)
+    ca = observe(available, layout, *source)
+    b.reads.update(str(i) for row in d["access"] for i in row["reads"])
+    b.reference.update(*(ca[k] for k in ("current", "reads", "updated")))
+    return {"D": d, "CA": ca}
+
+
+def check_successor(case, frame, group, b, record):
+    """Replay from the owner under test, never installing any expected fields."""
+    observed = successor(case, frame, group, b)
+    expected = record["post"]["probe"]
+    require(
+        expected["group"] == group
+        and expected["tick"] == frame.tick(group)
+        and digest(expected["queries"])
+        == digest([asdict(q) for q in frame.queries(group)])
+        and all(
+            digest(row) == digest(expected["arms"][k]) for k, row in observed.items()
+        )
+        and digest(b.identity()) == digest(record["boundary"]),
+        "parent continuation after fork",
+    )
+
+
+def request(case, frame, group, b, warm, *, canonical=None):
+    def prepare(name, events):
+        return canonical.prepare(name, events) if canonical else cold(case, events)
+
+    r = frame.tick(group)
+    prior = b.reference.copy()
     record = {}
     for phase in ("pre", "post"):
-        if phase == "post":
-            b.cursor, queue = frame.advance(before, r)
-            _update(b.live, [frame.by_id[k] for k in queue], b.reads, b.writes, b.twin)
-        probe, h, layout = inputs(
-            frame, group, b.cursor, phase, case, warm, b.reference
-        )
-        owner = b.live if phase == "post" else b.live.fork()
-        arms = {"D": observe(h["P"], layout, owner, b.reads, b.writes, twin=b.twin)}
+        arms = successor(case, frame, group, b, canonical) if phase == "post" else {}
+        probe, h, layout = inputs(frame, group, b.cursor, phase, case, warm, prior)
+        if phase == "pre":
+            arms["D"] = observe(
+                h["P"], layout, b.live.fork(), b.reads, b.writes, twin=b.twin
+            )
+            arms["CA"] = observe(h["A"], layout, *prepare("CA", h["A"]))
         for name, events in (
             ("CP", sorted(h["P"], key=lambda e: (e.tick, e.eid))),
-            ("CA", h["A"]),
             ("CH", h["H"]),
         ):
-            arms[name] = observe(events, layout, *cold(case, events))
+            arms[name] = observe(events, layout, *prepare(name, events))
         probe["arms"] = arms
         record[phase] = {"probe": probe, "summary": reduce_probe(probe)}
-    b.reads.update(str(i) for row in arms["D"]["access"] for i in row["reads"])
-    b.reference.update(*(arms["CA"][k] for k in ("current", "reads", "updated")))
     record["boundary"] = b.identity()
     record["exposure"] = disorder(h["A"], b.cursor.processed, frame.params, warm, r)
     if frame.unit.schedule != "isolated":
@@ -279,11 +362,10 @@ def read_request(case, frame, group, before, record, warm, prior=()):
                 mid["group"] == frame.midpoint and mid["phase"] == "post_observe",
                 "midpoint",
             )
-            histories = frame.history(
-                frame.tick(frame.midpoint), Cursor(), inclusive=True
-            )
+            histories = _cold_histories(frame, frame.midpoint, True)
             require(
-                all(
+                mid["processed"] == digest(words(histories["P"]))
+                and all(
                     mid[k]["history"] == digest(words(histories[k])) for k in ("A", "H")
                 ),
                 "midpoint clock",
@@ -294,6 +376,9 @@ def read_request(case, frame, group, before, record, warm, prior=()):
                 end["phase"] == "post_score"
                 and end["group"] == group
                 and end["actual"] == last["pin"]
+                and end["processed"]
+                == digest(words(h["P"]))
+                == digest(words(_cold_histories(frame, group, False)["P"]))
                 and all(
                     end[k]["state"] == observed["arms"]["C" + k]["pin"]
                     and end[k]["history"] == digest(words(h[k]))

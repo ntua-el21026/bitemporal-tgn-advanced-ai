@@ -2,7 +2,7 @@
 
 [Overview](../README.md) · [Results and provenance](../results/README.md) · [Execution boundaries](EXECUTION.md)
 
-The three notebooks run offline. Use the root of this checkout as the working directory. The scientific definitions are those of [AAI-A-1.0](../design/README.md). Historical evidence comes from the author's earlier Part A work. The course readers and displays implement a separate analysis. They do not start a trained model.
+The four notebooks run offline. Use the root of this checkout as the working directory. The scientific definitions are those of [AAI-A-1.0](../design/README.md). Historical evidence comes from the author's earlier Part A work. The course readers and displays implement a separate analysis. They do not start a trained model.
 
 ## Regenerate the reports
 
@@ -18,7 +18,7 @@ mkdir -p "$PRIVATE/review"
 python -m aai.report --review "$PRIVATE/review"
 ```
 
-This executes each cleared source in a fresh kernel. It writes `01_data_and_oracle_report.ipynb`, `02_models_and_validation_report.ipynb` and `03_failure_modes_report.ipynb` outside the checkout and updates changed SVG exports under `results/`. Use `--only 01`, `--only 02` or `--only 03` for one report. Each kernel needs the course package, design and release tables. No network, other project, private dataset, scheduler or GPU is required. To work interactively, start a kernel from the same directory and environment.
+This executes each cleared source in a fresh kernel. It writes `01_data_and_oracle_report.ipynb`, `02_models_and_validation_report.ipynb`, `03_failure_modes_report.ipynb` and `04_recovery_and_synthesis_report.ipynb` outside the checkout and updates changed SVG exports under `results/`. Use `--only 01`, `--only 02`, `--only 03` or `--only 04` for one report. Each kernel needs the course package, design and release tables. No network, other project, private dataset, scheduler or GPU is required. To work interactively, start a kernel from the same directory and environment.
 
 A missing table is identified at the point of use. Sections without its operands cannot supply new observations. Other independent sections can still run. Incompatible records fail validation. Interpret the prose as describing the accompanying edition. Review coverage and commentary again before publishing any updated edition. A previously exported figure is not evidence for a new table.
 
@@ -143,3 +143,84 @@ python -m aai.campaign reduce --private "$PRIVATE" --production --output "$PRIVA
 ```
 
 The reducer reads authenticated projections and lossless operands without installing a predictor. A later scientific review can read the stored evidence after acquisition closes. This does not authorize extending the experiment. Inspect the private `n03/production/withheld.json` for specific failures. Only reviewed compact tables and their corresponding manifest belong under `results/n03/`. Then use `python -m aai.report --only 03 --review "$PRIVATE/review/current"` for the offline report.
+
+## Bounded diagnostic dispatch and restoration
+
+Use the scoped frontier for a selected unit and its actual prerequisites. It reads a sealed production projection without installing a predictor. A continuous job receives the exact unit key. The worker discovers its first missing decision. Only isolated jobs take an explicit list of child positions.
+
+```bash
+python -m aai.campaign ready --private "$PRIVATE" --production --unit "$unit"
+```
+
+A compatible worker session may reuse one admitted owner and call `publication.frontier(worker, keys, batch=8, limit=32)` after a commit. Queue entries are suggestions. The writer authenticates the required prefix again. Keep the owner-only authority, immutable observation, periodic restart, delta chain and signed attempts together. An incompatible or failed prefix requires investigation. Replaying a failed condition as if it were an interruption would change the experiment.
+
+## Recovery planning and offline reports
+
+These commands read only the [course design](../design/README.md) and [reviewed recovery edition](../results/n04/README.md). Planning does not assign physical events. The report command validates the compact operands and regenerates supported figure exports. The notebook command writes a separate review copy.
+
+```bash
+python -m aai.recovery plan
+python -m aai.recovery report
+python -m aai.report --only 04 --review "$PRIVATE/review/current"
+```
+
+## Generated recovery checks
+
+Use the existing compatible CPU environment and the same shell settings as for the diagnostic worker. Each example needs its own external directory. The first script compares the cold diagnostic writer with the bounded writer on the same small delayed trajectory and controls. It includes a fresh process restart. The second runs two small recovery blocks, their separate audits, two profiles, the untimed comparisons, private reduction and rendering. It also checks that changing tied identities at a fixed rank removes the affected comparison. These controls are computational work on generated inputs. They confer no host or predictor qualification.
+
+```bash
+export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+python tests/n03_storage.py "$(mktemp -d "$PRIVATE/review/storage.XXXXXXXX")"
+DEV="$(mktemp -d "$PRIVATE/review/recovery.XXXXXXXX")"
+python tests/n04_development.py "$DEV"
+```
+
+To inspect that same private development edition again, use `python tests/n04_development.py "$DEV" --inspect`. For individual operations choose a new directory. The following example retains every initial timing for one matched block. A newly generated fixture has 24 test groups and an explicit four-admission development stride. The clock, input role and signed records cannot cross namespaces. The host harness injects neutral calibration and disturbance readings for development while retaining actual operating system observations privately.
+
+```bash
+DEV="$(mktemp -d "$PRIVATE/review/block.XXXXXXXX")"
+CPU="$(python -c 'import os; print(min(os.sched_getaffinity(0)))')"
+dev=(--development --private "$DEV")
+python -m aai.recovery prepare "${dev[@]}" --model M1
+python -m aai.recovery qualify "${dev[@]}" --model M1 --cpu "$CPU"
+python -m aai.recovery release "${dev[@]}" --model M1
+python -m aai.recovery execute "${dev[@]}" --key R02/2
+python -m aai.recovery verify "${dev[@]}" --key R02/2
+python -m aai.recovery reduce "${dev[@]}" --output "$DEV/tables"
+```
+
+For a focused check, select one file with `python -m unittest discover -s tests -p test_recovery_service.py -v`. The related files are `test_n03_continuation.py`, `test_n03_frontier.py`, `test_n03_dependencies.py`, `test_recovery_host.py`, `test_recovery_attempts.py`, `test_n04_reduction.py` and `test_n04_independent.py`. The service test includes a fresh interpreter restoring retained checkpoints and a nonempty buffer. For untimed work, persist the bytes returned by `continuation.capture` and its separately authenticated receipt under the same workload, policy and pool limit. `continuation.resume` checks the contract, rederives the work and queue history, reinstalls the actual pool and checks the live boundary. A clean timing has no resume entry point.
+
+## Controlled recovery after authorization
+
+These interfaces are for a later authorized run within the original active clock. The current edition supplies no production inputs, qualification, exclusive reservation or execution decision. The controller must isolate the host from competing work. Use the same private root across participating processes and the CPU class required by each member.
+
+1. Complete diagnosis. `python -m aai.recovery assess --production --private "$PRIVATE"` performs the controlled reduction and requires the complete roster, authenticated units and no withheld evidence. It binds the edition and control seals.
+2. Issue the separate recovery role in the matching runtime. For example, `python -m aai.admission --private "$PRIVATE" --role recovery --member collegemsg/M1/27611 --qualify`. The other member is `mooc/M2/27611`. A historical record and a diagnosis decision cannot substitute for either recovery decision.
+3. Use `prepare` for the specified model to check the four schedules and size the pool, then `qualify` for the reserved host class. These preparatory operations require the clock and precede release. Use one shared qualification without `--model` for the identical host class, or use distinct model bindings where needed. A qualification does not transfer across boots.
+4. Use `scope` to obtain the exact review identity. The independent execution authority must deposit the approved, signed `clearance/M1` or `clearance/M2` object through the protected [store](../src/aai/recovery/store.py). The [release contract](../src/aai/recovery/gates.py) binds the decision, diagnostic assessment, sizing, host stratum, qualification, branch, code and clock. It requires the measurement and plan identities, approval, issue time in ns, and measured remaining-time estimates for expected, slower-host and lost-worker scenarios. Check feasibility against the remaining elapsed budget at each dispatch. This package never grants that authority.
+5. Dispatch one block key, one profile or one untimed role per invocation. Keep the reported slot order. Use the signed ledger and verification output to resolve a lost acknowledgment. A successful launcher exit alone does not establish an eligible comparison. Preserve failures, disturbances, replacement attempts, and private per-attempt verifications.
+6. Verify and reduce the actual attempts without restoring a predictor. The reduction directory stays private until disclosure review. Protect each edition against replacement. A later offline inspection cannot extend the experimental deadline.
+
+For example, after the corresponding prerequisites have been met, use these separate operations on a designated host. Supply the actual qualified CPU number in `CPU`.
+
+```bash
+real=(--production --private "$PRIVATE")
+python -m aai.recovery prepare "${real[@]}" --model M2
+python -m aai.recovery qualify "${real[@]}" --model M2 --cpu "$CPU"
+python -m aai.recovery scope "${real[@]}" --model M2
+```
+
+Only after independent clearance for that exact scope may the following comparisons run.
+
+```bash
+python -m aai.recovery release "${real[@]}" --model M2
+python -m aai.recovery execute "${real[@]}" --key R08/1
+python -m aai.recovery execute "${real[@]}" --key R08/profile/B
+python -m aai.recovery execute "${real[@]}" --key R08/native
+python -m aai.recovery execute "${real[@]}" --key R08/diagnostic
+python -m aai.recovery verify "${real[@]}"
+python -m aai.recovery reduce "${real[@]}" --output "$PRIVATE/review/recovery-tables"
+```
+
+Independent physical recovery has a different trust boundary. Before copying, `independent.manifest(primary)` binds the registered diagnostic and policy workloads to the primary devices. The custodian supplies a protected isolation record on the independent branch. Restore the original logical paths and file metadata on separate media. With the primary unavailable, use `restore-inputs`, fresh `qualify`, `scope`, separate clearance, `release` and `exercise`, each with `--independent --production --private "$RESTORED"`. Supply M2 for model-specific options. The [exercise reader](../src/aai/recovery/independent.py) requires a verified restoration before comparing scientific operands. It cannot contribute observations to the primary report.

@@ -108,7 +108,17 @@ def positions(study, unit, development=False):
     return original
 
 
-def ready(study, members, verified, finished_children, batch=8):
+def ready(
+    study,
+    members,
+    verified,
+    finished_children,
+    batch=8,
+    *,
+    development=False,
+    withheld=(),
+    selected=None,
+):
     """Emit candidates for dispatch. Actual consumption authenticates parents again."""
     require(type(batch) is int and batch > 0, "batch size")
     units = plan(study)
@@ -126,10 +136,18 @@ def ready(study, members, verified, finished_children, batch=8):
         if (
             u.member not in members
             or u.key in verified
+            or u.key in withheld
+            or (selected is not None and u.key not in selected)
             or not set(u.parents) <= verified
         ):
             continue
-        groups = [i for i in positions(study, u) if (u.key, i) not in finished_children]
+        # Continuous requests retain a single owner and offer only their missing
+        # suffix. An unavailable isolated request blocks just its own position.
+        groups = [
+            i
+            for i in positions(study, u, development)
+            if (u.key, i) not in finished_children and (u.key, i) not in withheld
+        ]
         step = batch if u.family == "isolated" else len(groups)
         for i in range(0, len(groups), step or 1):
             yield {

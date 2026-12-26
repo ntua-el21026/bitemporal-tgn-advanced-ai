@@ -1,11 +1,15 @@
 """Public diagnostic derivatives. Only the controlled reader can reduce raw groups."""
 
 import csv
+import fcntl
 import io
 import json
+import struct
+import zlib
 from collections import Counter, defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 
 from . import analysis
@@ -13,6 +17,7 @@ from .design import require
 from .journal import atomic
 from .lineage import digest
 from .plan import plan, positions, ready
+from .progress import attempts, claims
 
 
 def _csv(rows):
@@ -268,19 +273,204 @@ def _record(result, study, unit, parents):
     return row
 
 
+_INVALID = (
+    OSError,
+    ValueError,
+    RuntimeError,
+    KeyError,
+    TypeError,
+    IndexError,
+    struct.error,
+    zlib.error,
+)
+
+
+@dataclass
+class _Review:
+    """One readback. A queue suggestion is never authority to run or publish."""
+
+    admitted: set = field(default_factory=set)
+    verified: set = field(default_factory=set)
+    finished: set = field(default_factory=set)
+    withheld: set = field(default_factory=set)
+    errors: dict = field(default_factory=dict)
+    mapping: dict = field(default_factory=dict)
+    status: dict = field(default_factory=dict)
+    tables: dict = field(default_factory=dict)
+    post: dict = field(default_factory=dict)
+
+    def reject(self, u, error, child=None):
+        self.withheld.add(u.key if child is None else (u.key, child))
+        self.errors[u.key if child is None else f"{u.key}/{child}"] = str(error)
+
+    def queue(self, study, development, batch=8, selected=None):
+        return ready(
+            study,
+            self.admitted,
+            self.verified,
+            self.finished,
+            batch,
+            development=development,
+            withheld=self.withheld,
+            selected=selected,
+        )
+
+
+def _reconcile(journal, unit, history, series, complete, child=None):
+    """Only certified observations can discharge a task, even after an interrupted close."""
+    check = claims(history, set(series.pins))
+    for group, token in series.attempts.items():
+        check(group, token)
+    if not complete:
+        lock = journal.folder(unit) / f"{child}.lock"
+        if lock.exists():
+            with lock.open("rb") as f:
+                # A dead writer releases its lock even if no terminal log was possible.
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
+def _isolated(worker, u, cache, review, history, files):
+    """Each child has its own predecessor, attempt history and failure scope."""
+    from . import acquire
+    from .worker import Series
+
+    frame = worker.frame(u)
+    mapping = acquire.describe(frame, worker.case)
+    journal = worker.journal
+    parents = [cache[k] for k in u.parents]
+    require(set(history) <= set(frame.positions), "foreign child attempt")
+    result = Series(u.key, journal.namespace, mapping)
+    for g in frame.positions:
+        if g not in history and g not in files:
+            continue
+        try:
+            child = worker._walk(
+                u, parents, partial=True, only=g, prepared=(frame, mapping)
+            )
+            _reconcile(journal, u, history[g], child, g in child.pins, g)
+            require((g in files) == (g in child.pins), "missing child commit")
+        except _INVALID as exc:
+            review.reject(u, exc, g)
+            continue
+        result.pre.extend(child.pre)
+        result.post.extend(child.post)
+        result.exposures.extend(child.exposures)
+        result.pins.update(child.pins)
+        result.attempts.update(child.attempts)
+    return result
+
+
+def _review_member(worker, owned, review, *, dispatch=False):
+    """Use one admitted member and authenticated parent chain for this bounded read."""
+    from .outcomes import compact
+
+    study, j = worker.study, worker.journal
+    development = j.namespace == "development"
+    cache = {}
+    for u in owned:
+        folder = j.folder(u)
+        if not folder.exists():
+            continue
+        paths = list(folder.glob("*.group"))
+        row = review.status[u.key] = {
+            "disposition": "failed",
+            "acquired": len(paths),
+            "verified": 0,
+        }
+        try:
+            require(set(u.parents) <= review.verified, "parent withheld")
+            special = u.family in ("catalog", "intervention")
+            expected = (-1,) if special else positions(study, u, development)
+            files = {int(p.stem) for p in paths}
+            require(
+                files <= set(expected) and set(paths) == {j.path(u, g) for g in files},
+                "foreign group",
+            )
+            histories = attempts(j, u)
+            if u.family == "isolated":
+                series = _isolated(worker, u, cache, review, histories, files)
+            else:
+                require(set(histories) <= {None}, "unexpected child history")
+                series = worker.read(u, cache, partial=True)
+                require(files == set(series.pins), "gap in committed prefix")
+                _reconcile(j, u, histories[None], series, len(files) == len(expected))
+            require(series.namespace == j.namespace, "wrong acquisition namespace")
+            require(
+                review.mapping.setdefault(u.assignment, series.mapping["prefix"])
+                == series.mapping["prefix"],
+                "shared assignment",
+            )
+            complete = len(series.pins) == len(expected)
+            if not dispatch:
+                if complete:
+                    review.tables[u.key] = _record(series, study, u, cache)
+                if series.post and u.family in ("original", "isolated", "dense"):
+                    review.post[u] = [compact(g) for g in series.post]
+            row["verified"] = len(series.pins)
+            review.finished.update((u.key, i) for i in series.pins)
+            if not complete:
+                row["disposition"] = "partial"
+                continue
+            review.verified.add(u.key)
+            if u.family in ("controls", "original"):
+                cache[u.key] = series
+            row["disposition"] = (
+                "absent"
+                if u.family == "intervention" and not series.extra
+                else "undefined"
+                if series.post and not sum(g["weight"] for g in series.post)
+                else "valid"
+            )
+        except _INVALID as exc:
+            review.reject(u, exc)
+            review.tables.pop(u.key, None)
+            cache.pop(u.key, None)
+
+
+def frontier(worker, keys=None, *, batch=8, limit=32):
+    """Return bounded dispatch suggestions for one already opened member.
+
+    With keys, inspect only their prerequisite closure. A caller can issue a
+    batch and recheck just the affected subgraph without reopening the model
+    or processing unrelated journals. Execution authenticates parents again.
+    """
+    case = worker.case
+    member = f"{case.dataset}/{case.model}/{case.seed}"
+    units = worker.units
+    scope = {u.key for u in units.values() if u.member == member}
+    selected = scope if keys is None else set(keys)
+    require(
+        selected and selected <= scope and type(limit) is int and limit > 0,
+        "member frontier",
+    )
+    closure = set(selected)
+    for u in reversed(units.values()):
+        if u.key in closure:
+            closure.update(u.parents)
+    review = _Review(admitted={member})
+    _review_member(
+        worker, [u for u in units.values() if u.key in closure], review, dispatch=True
+    )
+    queue = review.queue(worker.study, case.namespace == "development", batch, closure)
+    return {
+        "ready": list(islice(queue, limit)),
+        "status": review.status,
+        "withheld": review.errors,
+    }
+
+
 def reduce_store(study, units, root, development, output, key=None, dispatch=False):
     """Revalidate only available members. Missing parents propagate within their own graph."""
     from .admission import decision_path
     from .campaign import worker
     from .journal import Journal
-    from .outcomes import compact
     from .statistics import grids
 
     ns = "development" if development else "production"
     if key is not None:
         require(
-            key in units and development,
-            "only development can restrict the reduction roster",
+            key in units and (development or dispatch),
+            "only dispatch or development can restrict the roster",
         )
     if not dispatch and development:
         require(
@@ -292,17 +482,11 @@ def reduce_store(study, units, root, development, output, key=None, dispatch=Fal
     for u in units.values():
         if key is None or u.member == units[key].member:
             roster[u.member].append(u)
-    admitted, tables, status, post, children = set(), {}, {}, {}, set()
-    mapping = {}
-    errors = {}
+    review = _Review()
     for member, owned in roster.items():
         first = owned[0]
-        if (
-            not development
-            and not decision_path(
-                root, (first.dataset, first.model, first.training_seed)
-            ).exists()
-        ):
+        ident = first.dataset, first.model, first.training_seed
+        if not development and not decision_path(root, ident).exists():
             continue
         try:
             if development:
@@ -311,88 +495,31 @@ def reduce_store(study, units, root, development, output, key=None, dispatch=Fal
                 from .sealed import open_case
                 from .worker import Worker
 
-                w = Worker(
-                    study,
-                    open_case(root, (first.dataset, first.model, first.training_seed)),
-                    j,
-                    readonly=True,
-                )
-        except (ValueError, RuntimeError, KeyError, OSError) as exc:
-            errors[member] = str(exc)
+                w = Worker(study, open_case(root, ident), j, readonly=True)
+        except _INVALID as exc:
+            review.errors[member] = str(exc)
             continue
-        admitted.add(member)
-        cache = {}
-        for u in owned:
-            folder = j.folder(u)
-            acquired = sum(1 for _ in folder.glob("*.group"))
-            if not acquired and not (folder / "attempts.jsonl").exists():
-                continue
-            row = status[u.key] = {
-                "disposition": "failed",
-                "acquired": acquired,
-                "verified": 0,
-            }
-            try:
-                require(set(u.parents) <= tables.keys(), "parent withheld")
-                child = u.family == "isolated"
-                resumable = child or u.family in ("original", "dense")
-                series = w.read(u, cache, partial=resumable)
-                require(series.namespace == ns, "wrong acquisition namespace")
-                row["verified"] = len(series.pins)
-                require(row["verified"] == acquired, "unexpected extra boundaries")
-                if child:
-                    children.update((u.key, i) for i in series.pins)
-                if resumable and len(series.pins) != len(w.frame(u).positions):
-                    if series.post:
-                        post[u] = [compact(g) for g in series.post]
-                        row["disposition"] = "partial"
-                    continue
-                if u.family == "original":
-                    cache[u.key] = series
-                require(
-                    mapping.setdefault(u.assignment, series.mapping["prefix"])
-                    == series.mapping["prefix"],
-                    "shared assignment",
-                )
-                tables[u.key] = _record(series, study, u, cache)
-                if series.post and u.family in ("original", "isolated", "dense"):
-                    post[u] = [compact(g) for g in series.post]
-                row["disposition"] = (
-                    "absent"
-                    if u.family == "intervention" and not series.extra
-                    else "undefined"
-                    if series.post and not sum(g["weight"] for g in series.post)
-                    else "valid"
-                )
-                if u.family not in ("controls", "original"):
-                    cache.pop(u.key, None)
-            except (
-                OSError,
-                ValueError,
-                RuntimeError,
-                KeyError,
-                TypeError,
-                IndexError,
-            ) as exc:
-                errors[u.key] = str(exc)
-                row["verified"] = 0
-                tables.pop(u.key, None)
-                cache.pop(u.key, None)
-        del cache, w
-    atomic(root / "n03" / ns / "withheld.json", json.dumps(errors).encode())
+        review.admitted.add(member)
+        _review_member(w, owned, review, dispatch=dispatch)
+        del w
     if dispatch:
-        require(not development, "dispatch is for the issued calendar")
-        return [
-            r
-            for r in ready(study, admitted, set(tables), children)
-            if r["key"] not in errors
-        ]
-    estimates = [] if development else list(grids(study, post))
-    _write(study, units, output, admitted, status, tables, estimates, ns)
+        return list(review.queue(study, development))
+    atomic(root / "n03" / ns / "withheld.json", json.dumps(review.errors).encode())
+    estimates = [] if development else list(grids(study, review.post))
+    _write(
+        study,
+        units,
+        output,
+        review.admitted,
+        review.status,
+        review.tables,
+        estimates,
+        ns,
+    )
     return {
         "namespace": ns,
-        "admitted": len(admitted),
-        "verified": len(tables),
-        "dispositions": Counter(r["disposition"] for r in status.values()),
-        "withheld": len(errors),
+        "admitted": len(review.admitted),
+        "verified": len(review.tables),
+        "dispositions": Counter(r["disposition"] for r in review.status.values()),
+        "withheld": len(review.errors),
     }

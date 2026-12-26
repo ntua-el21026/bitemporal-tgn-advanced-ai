@@ -56,3 +56,7 @@ Ten baseline pairs have all five values. Thirteen have partial coverage and five
 ## N03 · Delayed availability
 
 The [diagnostic dictionary](n03/README.md) describes the 50 predictor positions, 1,342 conditions, 18,800 offered primary queries, and the distinction between an authenticated boundary and a complete outcome. The design edition includes the crossed layout and a constructed dependence example. Historical file access confers no authority to run a trained predictor.
+
+## N04 · Exact recovery
+
+The [recovery dictionary](n04/README.md) identifies the design operands, slot dispositions and figure tables for the [fourth report](../notebooks/04_recovery_and_synthesis.ipynb). The eight schedules offer 6,431 queries before policy and repetition expansion. None of the 160 timing slots, 32 profiles or 16 untimed comparisons has a trained observation. All 120 policy versus full-replay pairs lack support.

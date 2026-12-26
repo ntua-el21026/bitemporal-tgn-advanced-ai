@@ -17,6 +17,7 @@ import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from .design import require
 from .lineage import digest
@@ -64,6 +65,9 @@ class Journal:
         require(namespace in ("development", "production"), "namespace")
         self.base = private_dir(root) / "n03" / namespace
         self.namespace = namespace
+        self.members = WeakValueDictionary()
+        self.observed = WeakKeyDictionary()
+        self.active = {}
         path = self.base / "authority.key"
         if create and not path.exists():
             try:
@@ -90,6 +94,8 @@ class Journal:
             start = time.monotonic_ns()
             attempt = secrets.token_hex(16)
 
+            self.active[attempt] = []
+
             def log(stage):
                 data = encode(
                     {
@@ -97,50 +103,147 @@ class Journal:
                         "child": child,
                         "attempt": attempt,
                         "stage": stage,
+                        "committed": self.active[attempt],
                         "time_ns": time.time_ns(),
                         "elapsed_ns": time.monotonic_ns() - start,
                         "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                     }
                 )
                 with (folder / "attempts.jsonl").open("ab", buffering=0) as f:
-                    f.write(data + b"\n")
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                    line = self.sign(data).hex().encode() + b" " + data + b"\n"
+                    require(f.write(line) == len(line), "incomplete attempt record")
                     os.fsync(f.fileno())
 
             log("started")
             try:
                 yield attempt
+            except KeyboardInterrupt:
+                log("interrupted")
+                raise
             except BaseException:
                 log("failed")
                 raise
             else:
                 log("closed")
+            finally:
+                self.active.pop(attempt)
+
+    def attempts(self, u):
+        path = self.folder(u) / "attempts.jsonl"
+        if not path.is_file():
+            return []
+        rows = []
+        with path.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            for line in f:
+                pin, data = line.removesuffix(b"\n").split(b" ", 1)
+                require(
+                    hmac.compare_digest(self.sign(data).hex().encode(), pin),
+                    "attempt authentication",
+                )
+                row = json.loads(data)
+                require(row["key"] == u.key, "attempt unit")
+                rows.append(row)
+        return rows
+
+    def attach(self, case):
+        self.members[f"{case.dataset}/{case.model}/{case.seed}"] = case
+
+    def seed(self, case, *, create=False):
+        from . import deltas
+
+        path = self.base / "immutable" / case.key
+        if create and case not in self.observed and not path.exists():
+            body = zlib.compress(encode(deltas.seed(case)))
+            try:
+                atomic(path, self.sign(body) + body, new=True)
+            except FileExistsError:
+                pass
+        data = path.read_bytes()
+        require(
+            hmac.compare_digest(self.sign(data[32:]), data[:32]), "immutable dependency"
+        )
+        if self.observed.get(case) != data[:32]:
+            deltas.prepare(case, json.loads(zlib.decompress(data[32:])))
+            self.observed[case] = data[:32]
+        return data[:32].hex()
 
     def path(self, u, i):
         return self.folder(u) / f"{i}.group"
 
-    def save(self, u, i, record, blob, start):
+    def save(self, u, i, record, blob, start, *, base=None, simple=False):
+        """One independently signed group. Only the preceding delta is referenced."""
+        from .deltas import encode_group
+
         path = self.path(u, i)
         record["checkpoint_bytes"] = len(blob)
         record["work_ns"] = time.monotonic_ns() - start
-        content = zlib.compress(encode(record), level=1)
+        previous, link = base if base else (None, None)
+        if simple:
+            require(self.namespace == "development", "simple benchmark only")
+            body = {"raw": record}
+        else:
+            body = {
+                "delta": encode_group(record, previous, self.members[u.member]),
+                "from": [previous["unit"], previous["group"], link]
+                if previous
+                else None,
+            }
+        content = zlib.compress(encode(body), level=1)
         packed = struct.pack(">Q", len(content)) + content + blob
         pin = self.sign(packed)
         atomic(path, pin + packed, new=True)
+        self.active[record["attempt"]].append(i)
         return pin.hex()
 
-    def load(self, u, i, *, resume=False):
-        data = self.path(u, i).read_bytes()
-        require(
-            hmac.compare_digest(self.sign(memoryview(data)[32:]), data[:32]),
-            "group authentication",
-        )
-        end = 40 + struct.unpack(">Q", data[32:40])[0]
-        record = json.loads(zlib.decompress(data[40:end]))
-        require(
-            len(data) - end == record["checkpoint_bytes"]
-            and record["group"] == i
-            and record["unit"] == u.key
-            and record["namespace"] == self.namespace,
-            "group binding",
-        )
-        return record, data[end:] if resume else None, data[:32].hex()
+    def load(self, u, i, *, resume=False, prior=None):
+        """Authenticate every dependency, streaming forward from a periodic base."""
+        from .deltas import decode_group
+
+        case = self.members[u.member]
+        chain = []
+        key, index, expect = u.key, i, None
+        parent = blob = None
+        while True:
+            path = self.base / digest(key) / f"{index}.group"
+            data = path.read_bytes()
+            pin = data[:32]
+            require(
+                hmac.compare_digest(self.sign(memoryview(data)[32:]), pin)
+                and (expect is None or pin.hex() == expect),
+                "group authentication",
+            )
+            end = 40 + struct.unpack(">Q", data[32:40])[0]
+            body = json.loads(zlib.decompress(data[40:end]))
+            if not chain:
+                result_pin = pin.hex()
+                blob = data[end:] if resume else None
+            chain.append((body, key, index, len(data) - end))
+            dep = body.get("from")
+            if not dep:
+                break
+            require(
+                len(chain) <= 8 and dep[0] in (u.key, *u.parents), "delta dependency"
+            )
+            key, index, expect = dep
+            if prior and prior[1] == expect:
+                parent = prior[0]
+                require(
+                    (parent["unit"], parent["group"]) == (key, index), "prior binding"
+                )
+                break
+        for body, key, index, length in reversed(chain):
+            if "raw" in body:
+                require(self.namespace == "development", "foreign plain record")
+                parent = body["raw"]
+            else:
+                parent = decode_group(body["delta"], parent, case)
+            require(
+                length == parent["checkpoint_bytes"]
+                and parent["group"] == index
+                and parent["unit"] == key
+                and parent["namespace"] == self.namespace,
+                "group binding",
+            )
+        return parent, blob, result_pin

@@ -93,7 +93,15 @@ def main(argv=None):
     if args.action == "start":
         require(args.production, "clock is only for authorized preparation")
         print(start(root))
-    elif args.action == "execute":
+    else:
+        from .recovery.host import shared
+
+        with shared(root):
+            _run(study, units, root, args)
+
+
+def _run(study, units, root, args):
+    if args.action == "execute":
         require(args.unit in units, "one exact issued unit key required")
         unit = units[args.unit]
         w = worker(study, root, unit, args.development)
@@ -107,8 +115,22 @@ def main(argv=None):
         from .publication import reduce_store
 
         if args.action == "ready":
-            require(args.production, "ready queue requires controlled admissions")
-            require_clock(root)
+            if args.production:
+                require_clock(root)
+            if args.unit:
+                from .publication import frontier
+                from .sealed import open_case
+                from .worker import Worker
+
+                require(args.unit in units, "unknown diagnostic unit")
+                u = units[args.unit]
+                if args.development:
+                    w = worker(study, root, u, True)
+                else:
+                    case = open_case(root, (u.dataset, u.model, u.training_seed))
+                    w = Worker(study, case, Journal(root, "production"), readonly=True)
+                print(json.dumps(frontier(w, [u.key])))
+                return
 
         require(
             not args.development or args.unit in units,

@@ -79,3 +79,22 @@ Measure total applications, applications after restoration, true reapplications 
 For each eligible block $j$ and policy $p$, report $T_{p,j}-T_{A,j}$ in seconds. Within the same schedule and timing stratum, report speedup as $\sum_j T_{A,j}/\sum_j T_{p,j}$ on common valid pairs with a positive denominator. Show raw paired observations, count, median, spread, failures, and coverage. Compare storage and time jointly only within the same resource envelope. The two routes cannot isolate model effects, and changes of spacing or intensity also change the workload.
 
 The main inventory contains 160 clean timings, 32 separate profiles, and 16 untimed comparisons (one native and one diagnostic per schedule). The 192 private audits belong to the timed and profiled slots. They provide no extra timing replicates. Additional calibration, recovery, and retry work counts toward elapsed time.
+
+## 7. Implementation and scope of counters
+
+The [course implementation](../src/aai/recovery/) adapts the author's Part A v1.3 point-stream service, certification, continuation and measurement rules. AAI-A-1.0 specifies the actual cases, order, thresholds and repetitions. The previous pilot populations, hardware observations and alternative pool representations supply no comparative evidence here. The original course [operator notices](../src/aai/operators/NOTICE.md) apply to the frozen predictor implementations.
+
+The [physical reader](../src/aai/recovery/workload.py) constructs schedules from the time-ordered physical prefix. The [policy controller](../src/aai/recovery/policies.py) separates ingestion, repair and service. At a score splitting an availability batch the remaining targets stay deferred. The next ingress admits them at their original logical time. No additional event enters after the terminal answer. The engine records the backlog on a detached copy. Private anchors never force an additional repair.
+
+The [independent reference](../src/aai/recovery/service.py) enumerates lawful physical inputs anew at each cutoff. The verifier checks the policy transition ledger and every chronological answer using the same-path exact words. It recomputes masks, rank and tie evidence from the original layouts. The separately measured profile must reproduce a verified minimal path for that policy, including checkpoint choices and resource counts. An architecture-specific untimed check applies an earlier interaction to a detached warm endpoint pair after a later update. It records the actual signed time inputs or an unsupported outcome. An arrival-order run scores at the registered requests without chronological repair. Neither role enters a speedup estimate.
+
+| Quantity | Scope |
+|---|---|
+| Admissions, applications, replayed and repeats | Distinct lawful admissions, all actual update calls, calls after restoration, and calls on previously applied events. An event supplied by a retained prefix needs no new update. |
+| Repairs and restores | Retroactive repairs, checkpoint and warm-state restores, and valid prefix events reused. Record the source of each restore. |
+| Waiting | Sum of buffered event residence times, in integer stream ticks. Service clocks never sleep to simulate waiting. |
+| Checkpoint bytes | Each payload includes configuration, ordered prefix, bindings, weights, temporal data and RNG. Charge complete inspections, even discarded candidates. Distinguish cumulative reads and creation, retained and staged peaks, evictions, invalidations and oversize exclusions. |
+| Service and process | Monotonic wall time and process CPU time in ns. Report total service seconds and service seconds per offered query. Launch, read-only preparation, installation, warmup, audit, reference, retries and end-to-end process envelopes overlap. Never add nested clocks. |
+| Memory and I/O | Process RSS high-water mark through service, RSS and PSS at its endpoints, and Linux process byte counters around the measured interval. Logical read and write bytes include probes. Separate worker IPC from policy storage. CPU allocator high-water and network transfer counters unavailable to this reader remain unknown. |
+
+One non-adaptive CPU checksum workload supplies the paired sentinel readings. Monitoring includes boot, affinity, runtime builds, clock, CPU throttling, swaps, steal time and foreign process activity. Full evidence remains private. The [results dictionary](../results/n04/README.md) describes the reduced edition.
