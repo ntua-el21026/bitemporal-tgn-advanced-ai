@@ -345,14 +345,22 @@ def read_request(case, frame, group, before, record, warm, prior=()):
     require(digest(asdict(after)) == digest(record["boundary"]["cursor"]), "cursor")
     summaries = []
     for phase, c in (("pre", before), ("post", after)):
-        p, h, _ = inputs(frame, group, c, phase, case, warm, prior)
+        p, h, layout = inputs(frame, group, c, phase, case, warm, prior)
         evidence = record[phase]
         observed = evidence["probe"]
         require(
             digest(p) == digest({k: v for k, v in observed.items() if k != "arms"}),
             "physical probe",
         )
-        summaries.append(checked(observed, evidence["summary"]))
+        common = frame.chronological_positions
+        chronology = None
+        if phase == "post" and group in common:
+            chronology = (
+                case.chronology[common.index(group)],
+                layout,
+                group == common[-1],
+            )
+        summaries.append(checked(observed, evidence["summary"], chronology=chronology))
     last = record["boundary"]
     reference = set(prior).union(
         *(observed["arms"]["CA"][k] for k in ("current", "reads", "updated"))

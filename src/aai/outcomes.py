@@ -17,9 +17,14 @@ from .exposure import (
     compare_state,
     dependency,
     differences_read,
+    divergence_sets,
+    lookup_changes,
+    potential_differences_read,
+    retrieval_sets,
     state_counts,
 )
 from .lineage import digest
+from .readback import compare_chronology
 from .temporal import tick
 
 __all__ = [
@@ -116,6 +121,9 @@ def context(warmup, events, available_ids, queries):
     return scores, strata
 
 
+PARTITION = ("incidence_only", "other", "overlap")
+
+
 class _Summary(dict):
     """Keep edits and deserialized claims outside the local reduction chain."""
 
@@ -141,6 +149,7 @@ def compact(summary):
         "phase",
         "nodes",
         "affected",
+        *PARTITION,
         "dataset",
         "model",
         "regime",
@@ -157,10 +166,23 @@ def compact(summary):
     return reduced
 
 
-def checked(probe, stored):
+def checked(probe, stored, *, chronology=None):
     """Revalidate the observations, including C(P) against C(A), before reuse."""
     current = reduce_probe(probe)
     require(digest(current) == digest(stored), "summary differs from its observations")
+    if chronology is not None:
+        reference, layout, terminal = chronology
+        require(
+            probe["phase"] == "post"
+            and probe["regime"] == "no_delay"
+            and current["layout_id"] == digest([asdict(q) for q in layout]),
+            "incomparable chronological query",
+        )
+        compare_chronology(
+            reference, probe["group"], probe["history"]["P"], layout, probe["arms"]
+        )
+        current.update(historical_queries=len(layout), historical_terminal=terminal)
+        current._binding = (id(current), digest(current))
     return current
 
 
@@ -293,12 +315,17 @@ def _responses(probe, layout, state):
             for k in ("D", "CA")
         }
         # A retrieval discrepancy belongs only to the query that made the lookup.
-        actual, reference = (arms[k]["access"][j]["retrieved"] for k in ("D", "CA"))
-        for owner in sorted(actual.keys() | reference.keys(), key=int):
-            if actual.get(owner) != reference.get(owner):
-                for k, entries in (("D", actual), ("CA", reference)):
-                    if owner in entries:
-                        reads[k].append([int(owner), "retrieved"])
+        access = {k: arms[k]["access"][j] for k in ("D", "CA")}
+        potential = {
+            k: potential_differences_read(tr, state["changed"])
+            for k, tr in access.items()
+        }
+        for owner in sorted(lookup_changes(access["D"], access["CA"]), key=int):
+            for k, tr in access.items():
+                if owner in tr["retrieved"] or "neighbors" in tr["components"].get(
+                    owner, ()
+                ):
+                    reads[k].append([int(owner), "retrieved"])
         moved = scores["D"] != scores["CA"]
         outcome = {
             "query_id": q.query_id,
@@ -313,6 +340,7 @@ def _responses(probe, layout, state):
                 abs(x - y) for x, y in zip(scores["D"], scores["CA"], strict=True)
             ),
             "reads": reads,
+            "potential_reads": potential,
             "changed_read": bool(reads["CA"] or reads["D"]),
         }
         if d is not None:
@@ -389,17 +417,13 @@ def reduce_probe(probe):
             "read-only score access",
         )
     # Retain retrieval changes independently of whether a recurrent field exists.
-    retrieval = set()
+    lookup_owners, retrieval, ordered = set(), set(), set()
     for x, y in zip(d["access"], ca["access"], strict=True):
-        a, b = x["retrieved"], y["retrieved"]
-        retrieval.update(i for i in a.keys() | b.keys() if a.get(i) != b.get(i))
-    lookup_owners = {
-        int(owner)
-        for arm in (ca, d)
-        for tr in arm["access"]
-        for owner, fields in tr["components"].items()
-        if "neighbors" in fields or owner in tr["retrieved"]
-    }
+        support, differing = retrieval_sets(x, y)
+        lookup_owners.update(map(int, support))
+        retrieval.update(differing)
+        ordered.update(lookup_changes(x, y))
+    require(all(0 <= owner < n for owner in lookup_owners), "lookup outside map")
     if lookup_owners or retrieval:
         changed = state["changed"]
         for owner in retrieval:
@@ -414,6 +438,15 @@ def reduce_probe(probe):
                 state["applicable"] | {"retrieved": len(lookup_owners)},
             )
         )
+    require(
+        set(map(int, ordered)) <= lookup_owners, "unsupported neighborhood comparison"
+    )
+    state.update(
+        lookup_owners=sorted(map(str, lookup_owners)),
+        lookup_changed=sorted(ordered),
+        lookup_support=len(lookup_owners),
+        lookup_count=len(ordered) if lookup_owners else None,
+    )
     exposed = (
         set(ca["reads"])
         | set(ca["updated"])
@@ -428,9 +461,7 @@ def reduce_probe(probe):
     changed = set(map(int, state["changed"]))
     rows = list(_responses(probe, layout, state))
     valid = [q for q in rows if q["reason"] is None]
-    changed_reads = {i for q in rows for i, _ in q["reads"]["CA"]} | (
-        set(map(int, retrieval)) & set(ca["current"])
-    )
+    changed_reads = {i for q in rows for i, _ in q["reads"]["CA"]}
     result = _Summary(
         {
             k: probe[k]
@@ -460,6 +491,7 @@ def reduce_probe(probe):
         affected_exposed=len(exposed & changed),
         current=len(set(ca["current"])),
         changed_reads=len(changed_reads),
+        potential_changes=len({i for q in rows for i, _ in q["potential_reads"]["CA"]}),
         read_counts=d["read_counts"],
         write_counts=d["write_counts"],
         layout_id=digest(probe["queries"]),
@@ -548,10 +580,13 @@ def trace(groups):
             "eligible",
             "nodes",
             "affected",
+            *PARTITION,
+            "lookup_support",
             "exposed",
             "affected_exposed",
             "current",
             "changed_reads",
+            "potential_changes",
             "gains",
             "losses",
             "unchanged",
@@ -567,6 +602,27 @@ def trace(groups):
         "weight": w,
         "state": totals["affected"] / totals["nodes"],
         "reason": None if w else "zero_eligible_weight",
+    }
+    require(
+        totals["incidence_only"] + totals["other"] == totals["affected"]
+        and totals["overlap"] <= totals["other"],
+        "inconsistent divergence partition",
+    )
+    for k in PARTITION:
+        out[k + "_fraction"] = totals[k] / totals["nodes"]
+    support = totals["lookup_support"]
+    out["lookup_count"] = sum(g["lookup_count"] or 0 for g in rows) if support else None
+    out["lookup_fraction"] = out["lookup_count"] / support if support else None
+    for name in ("score_changed", "rank_changed"):
+        out[name + "_fraction"] = (
+            totals[name] / totals["eligible"] if totals["eligible"] else None
+        )
+    out["fields"] = {
+        field: {
+            "changed": sum(g["components"].get(field, 0) for g in rows),
+            "applicable": sum(g["applicable"].get(field, 0) for g in rows),
+        }
+        for field in sorted(set().union(*(g["components"] for g in rows)))
     }
     for var in (
         "delta",
@@ -599,30 +655,38 @@ def trace(groups):
     return out
 
 
-def runs(groups, ticks_per_second):
-    """Summarize runs of affected owners on a continuous path with None for missing probes.
-
-    Brackets delimit changes between observations. Durations and operation
-    counts cover only first-to-last observed differences, excluding the gap
-    to any neighboring observations.
-    """
+def runs(groups, ticks_per_second, *, decompose=False):
+    """Track only adjacent observations. A missing lookup cannot establish agreement."""
     require(type(ticks_per_second) is int and ticks_per_second > 0, "time scale")
     groups = list(groups)
-    if not any(g is not None for g in groups):
+    observed = [g for g in groups if g is not None]
+    if not observed:
         return []
-    _series([g for g in groups if g is not None], continuous=True)
+    _series(observed, continuous=True)
     records, active = [], {}
+    supports = []
     for index, g in enumerate([*groups, None]):
-        present = set(g["changed"]) if g is not None else set()
-        for owner in sorted(active.keys() - present, key=int):
-            start = active.pop(owner)
+        supports.append(set(g["lookup_owners"]) if g else set())
+        present = set()
+        if g is not None:
+            present.update(("union", owner) for owner in g["changed"])
+            if decompose:
+                parts = divergence_sets(g["changed"])
+                for key in PARTITION:
+                    present.update((key, owner) for owner in parts[key])
+                present.update(("lookup", owner) for owner in g["lookup_changed"])
+        for measure, owner in sorted(active.keys() - present):
+            start = active.pop((measure, owner))
             first, last = groups[start], groups[index - 1]
             left = groups[start - 1] if start else None
-            previous = next(
-                (p for p in reversed(groups[:start]) if p is not None), None
-            )
-            following = next((p for p in groups[index:] if p is not None), None)
+            right = g
+            if measure == "lookup":
+                if owner not in supports[start - 1]:
+                    left = None
+                if owner not in supports[index]:
+                    right = None
             row = {
+                "measure": measure,
                 "owner": int(owner),
                 "first": first["group"],
                 "last": last["group"],
@@ -632,20 +696,16 @@ def runs(groups, ticks_per_second):
                 "left_censored": start == 0,
                 "right_censored": index == len(groups),
                 "missing_before": bool(start and left is None),
-                "missing_after": bool(index < len(groups) and g is None),
-                "onset": (previous["tick"], first["tick"])
-                if previous and owner not in previous["changed"]
-                else None,
-                "return_interval": (last["tick"], following["tick"])
-                if following and owner not in following["changed"]
-                else None,
+                "missing_after": bool(index < len(groups) and right is None),
+                "onset": (left["tick"], first["tick"]) if left else None,
+                "return_interval": (last["tick"], right["tick"]) if right else None,
             }
             for field, key in (("reads", "read_counts"), ("writes", "write_counts")):
                 row[field] = last[key].get(owner, 0) - first[key].get(owner, 0)
                 require(row[field] >= 0, "operation counter reversal")
             records.append(row)
-        for owner in present:
-            active.setdefault(owner, index)
+        for key in present:
+            active.setdefault(key, index)
     return records
 
 

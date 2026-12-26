@@ -21,7 +21,7 @@ from tempfile import NamedTemporaryFile
 from .analysis import coverage, seed_summaries
 from .design import Study, read_design, require
 from .lineage import Stream, Target, digest, fields, pins, result
-from .sources import FREEZE, _digest, _identity
+from .sources import FREEZE, _digest, _identity, source_design
 
 # SHA-256 of the retained suspension receipt, not a local object locator.
 SUSPENSION = "f21189ce3073ddb454b14ac703e95b47bc28970dfaf37579312c9d6162832156"
@@ -210,11 +210,47 @@ def targets(freeze: dict, study: Study, tasks: dict):
     return found
 
 
-def source(storage: Path, sources: Path, name: str, data: dict):
+def current_summary(sources: Path, name: str, design=Path("design")):
+    """Only the current successful N01 membership can authorize a cached scan."""
+    index = read(sources / "index.json")
+    register = source_design(design)
+    fields(index, design=register["spec"]["id"], freeze_sha256=FREEZE)
+    leaf = name + ".json"
+    require(
+        isinstance(index["sources"], list)
+        and index["sources"].count(leaf) == 1
+        and isinstance(index["missing_or_invalid"], dict)
+        and name not in index["missing_or_invalid"],
+        f"no current N01 success for {name}",
+    )
+    previous = read(sources / leaf)
+    fields(previous["identity"], freeze_sha256=FREEZE, design=_digest(register))
+    tables = previous["tables"]
+    require(
+        previous["summary_sha256"] == _digest(tables)
+        and [row["dataset"] for row in tables["sources"]] == [name],
+        "source table",
+    )
+    # The initial index records successful names. New editions additionally bind
+    # the complete summary, including order and first-group witnesses.
+    require(index.get("version", 1) in (1, 2), "unknown N01 edition")
+    if index.get("version") == 2 or "summaries" in index:
+        require(
+            isinstance(index.get("summaries"), dict)
+            and index["summaries"].get(name) == _digest(previous),
+            "source edition",
+        )
+    return previous
+
+
+def source(
+    storage: Path | None, sources: Path, name: str, data: dict, design=Path("design")
+):
     """Reuse the N01 split and order scan for this exact prepared file."""
-    previous = read(sources / (name + ".json"))
-    fields(previous["identity"], freeze_sha256=FREEZE, manifest=data["manifest_sha256"])
-    require(previous["summary_sha256"] == _digest(previous["tables"]), "source table")
+    previous = current_summary(sources, name, design)
+    fields(previous["identity"], manifest=data["manifest_sha256"])
+    if storage is None:
+        storage = Path(previous["identity"]["database"][0]).parents[2]
     stream = Stream(name, data, previous)
     stream.check_population()
     folder = storage / "processed" / data["dataset_variant_id"]
@@ -575,11 +611,34 @@ def recipe(route):
     )
 
 
-def inspect_target(target, stage_tasks, stores, flags, local, reference, cache=None):
+def withheld_source(flags, problem):
+    """Preserve file counts while excluding metrics from an obsolete stream."""
+    return dict(
+        flags,
+        admitted=0,
+        accessible=0,
+        source_local=0,
+        metric_status=problem,
+        input_status=problem,
+    )
+
+
+def inspect_target(
+    target,
+    stage_tasks,
+    stores,
+    flags,
+    local,
+    reference,
+    cache=None,
+    source_problem=None,
+):
     """Per-target restart. Refresh locations on each pass, even for cached observations."""
     docs, failures, items = {}, [], {}
     flags = {**flags, "source_local": int(local)}
-    if not local:
+    if source_problem:
+        failures.append(("source", "current_summary", source_problem))
+    elif not local:
         failures.append(("source", "prepared_projection", "missing"))
     for stage, task in stage_tasks.items():
         files, records, problems = stores.inspect(task)
@@ -592,6 +651,11 @@ def inspect_target(target, stage_tasks, stores, flags, local, reference, cache=N
                 flags[field + "_local"] = int(
                     item in files and not any(k == item for k, _ in problems)
                 )
+    if source_problem:
+        # Keep coverage and file availability visible, but do not evaluate the
+        # target or consult any cached metrics from an earlier source edition.
+        row = withheld_source(flags, source_problem)
+        return {"observation": row, "epochs": [], "failures": failures}, items
     context = {
         "version": 1,
         "target": target.identity,
@@ -734,10 +798,14 @@ def report(
         *extra_stores,
     ]
     stores = Stores(tuple(root.resolve() for root in roots), sizes)
-    streams = {
-        name: source(storage.resolve(), sources, name, d)
-        for name, d in data["datasets"].items()
-    }
+    streams, problems = {}, {}
+    for name, binding in data["datasets"].items():
+        try:
+            streams[name] = source(storage.resolve(), sources, name, binding, design)
+        except ERRORS as error:
+            problems[name] = (
+                "missing" if isinstance(error, FileNotFoundError) else "invalid"
+            )
     reference, aux, heuristics, native = auxiliary(tasks, stores, streams)
     members = {role: set(study.roster(role)) for role in ROLES}
     cells = {(c["dataset"], c["model"]): c for c in study.cells}
@@ -765,7 +833,7 @@ def report(
         dataset, model, seed = identity
         entry = data["selected_checkpoint_targets"][key]
         route = data["routes"][entry["route"]]
-        stream, local = streams[dataset]
+        stream, local = streams.get(dataset, (None, False))
         stages = {s: tasks[s + "/" + key] for s in STAGES}
         target = Target(
             key,
@@ -798,7 +866,14 @@ def report(
         )
         cache = private / "targets" / (key + ".json") if private else None
         value, files = inspect_target(
-            target, stages, stores, flags, local, reference.get(dataset), cache
+            target,
+            stages,
+            stores,
+            flags,
+            local,
+            reference.get(dataset),
+            cache,
+            problems.get(dataset),
         )
         names = {"dataset": dataset, "model": model, "seed": seed}
         row = dict(**names, **value["observation"])

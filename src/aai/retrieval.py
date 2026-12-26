@@ -12,6 +12,7 @@ from pathlib import Path
 from .design import Study, read_design, require
 from .evidence import (
     BULK,
+    ERRORS,
     KEY,
     ROLES,
     STAGES,
@@ -19,6 +20,7 @@ from .evidence import (
     Stores,
     assessment,
     auxiliary,
+    current_summary,
     fields,
     pair_table,
     project,
@@ -27,6 +29,7 @@ from .evidence import (
     source,
     table,
     unique,
+    withheld_source,
     write_if_changed,
 )
 from .lineage import Target
@@ -226,7 +229,6 @@ class Controlled:
         catalog = read(self.custody / "catalog.json", receipt["catalog_sha256"])
         self.catalog = unique((r["id"], r) for r in catalog["tasks"])
         self.inputs = catalog["inputs"]
-        self.source_index = index.sources
         archive = read(
             self.custody / "ARCHIVE.json", receipt["guest_readback"]["archive"]
         )
@@ -286,20 +288,20 @@ class Controlled:
 
     def stream(self, dataset):
         if dataset not in self.streams:
-            require(
-                dataset + ".json" in self.source_index["sources"]
-                and dataset not in self.source_index["missing_or_invalid"],
-                "member source missing",
-            )
             root = self.index.root / "sources"
-            db = Path(read(root / (dataset + ".json"))["identity"]["database"][0])
-            src = source(db.parents[2], root, dataset, self.freeze["datasets"][dataset])
+            src = source(None, root, dataset, self.freeze["datasets"][dataset])
             task = self.task("heuristics", dataset, dataset, [])
             references, *_ = auxiliary({task["id"]: task}, self.stores, {dataset: src})
             self.streams[dataset] = (*src, references.get(dataset))
+        else:
+            require(
+                self.streams[dataset][0].source
+                == current_summary(self.index.root / "sources", dataset),
+                "source changed during member inspection",
+            )
         return self.streams[dataset]
 
-    def inspect(self, ident: Member):
+    def inspect(self, ident: Member, *, inventory_only=False):
         from .evidence import FILES
 
         ds, model, seed = ident
@@ -314,12 +316,23 @@ class Controlled:
             if s["checkpoint_target"] == key
         )
         route = self.freeze["routes"][entry["route"]]
-        stream, local, ref = self.stream(ds)
+        source_problem = None
+        try:
+            stream, local, ref = self.stream(ds)
+        except ERRORS as error:
+            if not inventory_only:
+                raise
+            stream, local, ref = None, False, None
+            source_problem = (
+                "missing" if isinstance(error, FileNotFoundError) else "invalid"
+            )
         tasks = {}
         files, docs, failures = {}, {}, []
         flags = {r: int(ident in keys) for r, keys in index.roles.items()}
         flags.update(source_local=int(local))
-        if not local:
+        if source_problem:
+            failures.append(("source", "current_summary", source_problem))
+        elif not local:
             failures.append(("source", "prepared_projection", "missing"))
         for stage in STAGES:
             task = self.task(stage, key, entry["route"], [s + "/" + key for s in tasks])
@@ -350,7 +363,10 @@ class Controlled:
             {s: t["result_artifacts"] for s, t in tasks.items()},
             self.stores.sizes,
         )
-        row, epochs = assessment(target, docs, flags, failures, ref)
+        if source_problem:
+            row, epochs = withheld_source(flags, source_problem), []
+        else:
+            row, epochs = assessment(target, docs, flags, failures, ref)
         names = dict(zip(KEY.split(), ident, strict=True))
         item = {
             "observation": {**names, **row},
@@ -383,7 +399,7 @@ def refresh(index: Index, requested: list[Member], stores: list[Path], output: P
         r for r in csv_rows(directory / "missing.csv") if identity(r) not in requested
     ]
     for ident in requested:
-        target, item, _, history = reader.inspect(ident)
+        target, item, _, history = reader.inspect(ident, inventory_only=True)
         index.inventory["targets"][target.identity] = item
         epochs.extend(history)
         for stage, name, reason in item["failures"]:

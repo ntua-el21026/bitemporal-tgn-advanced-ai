@@ -14,9 +14,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from .admission import _implementation, decision_path, verify_case
+from .admission import _implementation, _original, decision_path, verify_case
 from .design import read_design, require
-from .evidence import read, unique
+from .evidence import current_summary, read, unique
 from .journal import Journal, atomic
 from .lineage import digest, fields
 from .readback import Event, authenticated, canonical
@@ -36,6 +36,7 @@ class Projection:
     catalog: tuple[int, ...]
     warmup: tuple[Event, ...]
     events: tuple[Event, ...]
+    chronology: tuple[str, ...]
     role: str = "diagnosis"
     namespace: str = "production"
 
@@ -80,6 +81,7 @@ def seal_case(root: Path, case):
         "decision": case.key,
         "nodes": case.nodes,
         "catalog": digest(case.catalog),
+        "chronology": list(case.chronology),
         "warmup": len(case.warmup),
         "events": len(case.events),
     }
@@ -140,7 +142,14 @@ def open_case(root: Path, member: Member) -> Projection:
         clock=_signed(journal, journal.base / "clock"),
     )
     ds, model, seed = member
-    source = read(root / "sources" / (ds + ".json"))
+    source = current_summary(root / "sources", ds)
+    chronology = tuple(seal["chronology"])
+    require(
+        len(chronology) == len(_original(study, member, "production"))
+        and all(type(row) is str for row in chronology),
+        "historical reference population",
+    )
+    fields(decision, source_summary=digest(source), chronological=digest(chronology))
     path, size, *_ = source["identity"]["database"]
     nodes, catalog, warmup, events = _projection(Path(path), decision["database"], size)
     fields(
@@ -150,6 +159,8 @@ def open_case(root: Path, member: Member) -> Projection:
         warmup=len(warmup),
         events=len(events),
     )
-    case = Projection(ds, model, seed, seal["decision"], nodes, catalog, warmup, events)
+    case = Projection(
+        ds, model, seed, seal["decision"], nodes, catalog, warmup, events, chronology
+    )
     _issued[case] = True
     return case

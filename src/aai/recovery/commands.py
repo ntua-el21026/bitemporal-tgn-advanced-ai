@@ -7,7 +7,7 @@ from time import monotonic_ns, time_ns
 
 from ..design import require
 from ..lineage import digest, fields
-from . import gates, host, inputs, service, workload
+from . import acceptance, gates, host, inputs, service, workload
 from .store import INVALID, Store
 
 
@@ -108,9 +108,9 @@ def child(request):
         else:
             result = service.comparison(w, slot.role)
             measured = {}
-    store.put(
-        prefix + "/answers", {"ticket": digest(ticket), "result": result, **measured}
-    )
+    answers = {"ticket": digest(ticket), "result": result, **measured}
+    store.put(prefix + "/answers", answers)
+    artifacts = {"answers": digest(answers)}
     if slot.audit:
         identity = {
             "ticket": digest(ticket),
@@ -122,10 +122,9 @@ def child(request):
         with stream_to(store, prefix + "/audit"):
             private = service.run(w, slot.policy, budget, audit=True)
         elapsed = monotonic_ns() - begin
-        store.put(
-            prefix + "/audit",
-            {"identity": identity, "result": private, "elapsed_ns": elapsed},
-        )
+        audited = {"identity": identity, "result": private, "elapsed_ns": elapsed}
+        store.put(prefix + "/audit", audited)
+        artifacts.update(audit=digest(audited), obligation=digest(identity))
         # A bad numerical or structural result must be known before any
         # disturbance replacement. Verification time lies outside service.
         service.verify(
@@ -143,6 +142,7 @@ def child(request):
     store.clock()
     return {
         "ticket": digest(ticket),
+        "artifacts": artifacts,
         "installation_ns": installation,
         "completed_ns": time_ns(),
     }
@@ -173,10 +173,10 @@ def _interrupt(store, path):
     begin = store.get(path + "/begin")
     positions = []
     for pos in range(1, len(begin["order"]) + 1):
-        for name in ("ticket", "started", "receipt", "obligation"):
+        for name in ("ticket", "started", "receipt", "answers", "obligation", "audit"):
             ref = f"{path}/{pos}/{name}"
             if store.has(ref):
-                positions.append([pos, name, digest(store.get(ref))])
+                positions.append([pos, name, digest(store.get(ref, raw=True))])
     return store.once(
         path + "/unclosed",
         lambda: {
@@ -198,7 +198,7 @@ def reconcile(store, key):
             return _interrupt(store, paths[-1])
 
 
-def _run(store, key, slots, scope, reservation, *, decision=None):
+def _run(store, key, slots, scope, reservation, *, decision=None, assignment=None):
     w, budget, q, seal = scope
     prior = _locations(store, key)
     if prior:
@@ -226,6 +226,7 @@ def _run(store, key, slots, scope, reservation, *, decision=None):
     before = reservation.pre()
     block_id = secrets.token_hex(16)
     begin = {
+        "assignment": assignment,
         "preflight": idle,
         "grant": grant,
         "pre": before,
@@ -301,7 +302,14 @@ def _run(store, key, slots, scope, reservation, *, decision=None):
     )
 
 
-def execute(store, key, *, release=None, decision=None):
+def execute(store, key, *, release=None, decision=None, assignment=None):
+    require(
+        store.namespace == "development"
+        or (store.branch == "primary") == bool(assignment),
+        "production assignment or independent authority required",
+    )
+    if assignment is not None:
+        fields(assignment, key=key)
     slots = batches()[key]
     require(store.branch == "primary" or key == "R08/1", "exercise scope")
     with store.writer(key), store.cost(key):
@@ -311,9 +319,17 @@ def execute(store, key, *, release=None, decision=None):
                 _reference(store, scope[0])
         while True:
             with host.reserve(store.root, scope[2]) as reservation:
-                again = _run(store, key, slots, scope, reservation, decision=decision)
+                again = _run(
+                    store,
+                    key,
+                    slots,
+                    scope,
+                    reservation,
+                    decision=decision,
+                    assignment=assignment,
+                )
             # A real replacement needs a new, current decision. No partial retry.
-            if not again or decision is not None:
+            if not again or decision is not None or assignment is not None:
                 return again
 
 
@@ -342,7 +358,6 @@ def _answers(store, w, slot, budget, prefix, ticket, row, source):
             row.update(status="unsupported", reason=measured["reason"], eligible=False)
         return
     timing = evidence["timing"]
-    row["served"] = measured["counts"]["queries"]
     row["timing"] = timing
     require(
         measured["mode"] == slot.role
@@ -358,7 +373,12 @@ def _answers(store, w, slot, budget, prefix, ticket, row, source):
     fields(identity, key=slot.audit, ticket=digest(ticket))
     audit = store.get(prefix + "/audit")
     fields(audit, identity=identity)
-    counters = service.verify(w, slot.policy, budget, measured, audit["result"], source)
+    exposure = {}
+    counters = service.verify(
+        w, slot.policy, budget, measured, audit["result"], source, exposure=exposure
+    )
+    if exposure:
+        row["checkpoint"] = exposure
     require(
         measured["initial"] == w.case.decision["live"]["initial"],
         "foreign initial state",
@@ -366,6 +386,8 @@ def _answers(store, w, slot, budget, prefix, ticket, row, source):
     row.update(
         audit=True,
         audit_id=identity["attempt"],
+        served=counters["queries"],
+        audit_served=counters["queries"],
         verified=counters["queries"],
         counts=counters,
         semantic=_semantic(measured),
@@ -382,11 +404,64 @@ def _answers(store, w, slot, budget, prefix, ticket, row, source):
         row["profile"] = measured["profile"]
 
 
+def _progress(store, w, slot, budget, prefix, ticket, row, source):
+    """Recover authenticated progress separately from the launch verdict."""
+    from .chunks import interrupted_rows
+
+    if not row.get("audit") and store.has(prefix + "/answers"):
+        try:
+            # Even a complete answer and matching audit cannot replace a receipt.
+            result = {}
+            _answers(store, w, slot, budget, prefix, ticket, result, source)
+            row.update(
+                {
+                    k: v
+                    for k, v in result.items()
+                    if k in ("audit_id", "served", "verified", "audit", "audit_served")
+                }
+            )
+            row.update(served_exact=True, verified_exact=True)
+            return
+        except INVALID:
+            pass
+    if row["audit"] or slot.role == "native":
+        return
+    for name, field in [("answers", "served"), ("audit", "audit_served")]:
+        if name == "audit" and not row["audit_attempted"]:
+            continue
+        key = prefix + "/" + name
+        try:
+            closed = store.has(key)
+            if closed:
+                item = store.get(key)
+                fields(
+                    item if name == "answers" else item["identity"],
+                    ticket=digest(ticket),
+                )
+                if name == "audit":
+                    fields(item["identity"], key=slot.audit, attempt=row["audit_id"])
+                groups = item["result"]["groups"]
+            else:
+                groups = interrupted_rows(store, key)
+            n = 0
+            for i, group in enumerate(groups):
+                g = w.groups[i]
+                require(group["tick"] == g.tick, "foreign answer group")
+                service._check_answers(g, group["answers"])
+                n += len(g.queries)
+                row[field] = max(row[field] or 0, n)
+            if closed and n == row["offered"] and name == "answers":
+                row["served_exact"] = True
+        except INVALID:
+            # Only the already authenticated prefix establishes progress.
+            continue
+
+
 def _failure(row, reason):
     row.update(status="failed", reason=reason, eligible=False)
 
 
-def _records(store, key, slots, cache):
+def _records(store, key, slots, cache, proposal):
     paths = _locations(store, key)
     if not paths:
         return
@@ -488,9 +563,14 @@ def _records(store, key, slots, cache):
                 "eligible": False,
                 "status": "interrupted",
                 "reason": block_error,
-                "served": 0,
-                "offered": 0,
-                "verified": 0,
+                "started": None,
+                "audit_attempted": False,
+                "audit_served": None,
+                "served": None,
+                "served_exact": False,
+                "offered": None,
+                "verified": None,
+                "verified_exact": False,
                 "audit": False,
                 "disturbed": disturbed,
             }
@@ -511,6 +591,7 @@ def _records(store, key, slots, cache):
                 ticks_per_second=w.ticks_per_second,
                 offered=schedule["queries"] if slot.role != "native" else 0,
             )
+            authenticated = False
             try:
                 ticket = store.get(prefix + "/ticket")
                 row.update(
@@ -530,6 +611,14 @@ def _records(store, key, slots, cache):
                     grant=digest(begin["grant"]),
                 )
                 _check_time(w, ticket["at"])
+                authenticated = True
+                if store.has(prefix + "/started"):
+                    fields(store.get(prefix + "/started"), ticket=digest(ticket))
+                    row["started"] = True
+                if slot.audit and store.has(prefix + "/obligation"):
+                    obligation = store.get(prefix + "/obligation")
+                    fields(obligation, key=slot.audit, ticket=digest(ticket))
+                    row.update(audit_attempted=True, audit_id=obligation["attempt"])
                 receipt = store.get(prefix + "/receipt")
                 fields(receipt, ticket=digest(ticket))
                 if not block_error or disturbed:
@@ -553,9 +642,9 @@ def _records(store, key, slots, cache):
                     row.update(
                         actual_position=slot.position,
                         launch=launch,
-                        served=launch["served"],
+                        started=True,
+                        served=launch["served"] or None,
                     )
-                row["audit_attempted"] = store.has(prefix + "/obligation")
                 if "failure" in receipt:
                     _failure(
                         row,
@@ -564,6 +653,14 @@ def _records(store, key, slots, cache):
                         else "worker_" + receipt["failure"],
                     )
                     continue
+                for name in (
+                    ("answers", "audit", "obligation") if slot.audit else ("answers",)
+                ):
+                    require(
+                        receipt["artifacts"][name]
+                        == digest(store.get(prefix + "/" + name, raw=True)),
+                        "changed child artifact",
+                    )
                 last = receipt["completed_ns"]
                 _check_time(w, last)
                 require(
@@ -575,13 +672,17 @@ def _records(store, key, slots, cache):
                 )
                 fields(launch, context=q["context"])
                 fields(receipt, stratum=q["stratum"])
-                fields(store.get(prefix + "/started"), ticket=digest(ticket))
+                require(
+                    row["started"] and store.has(prefix + "/started"),
+                    "missing child start",
+                )
                 row.update(
                     status="complete",
                     eligible=not block_error,
                     installation_ns=receipt["installation_ns"],
                 )
                 _answers(store, w, slot, budget, prefix, ticket, row, source)
+                row.update(served_exact=True, verified_exact=True)
                 if slot.audit:
                     require(
                         row["timing"]["synchronized"] is True
@@ -590,7 +691,6 @@ def _records(store, key, slots, cache):
                         "resource support",
                     )
             except INVALID as exc:
-                row.update(verified=0, audit=False)
                 _failure(
                     row,
                     (
@@ -601,8 +701,11 @@ def _records(store, key, slots, cache):
                     if isinstance(exc, FileNotFoundError)
                     else "invalid_" + type(exc).__name__,
                 )
+            finally:
+                if authenticated and not row["verified_exact"]:
+                    _progress(store, w, slot, budget, prefix, ticket, row, source)
         if prior and any(
-            r["status"] == "failed" and not r.get("launch", {}).get("sync_failure")
+            r["status"] == "failed" and not (r.get("launch") or {}).get("sync_failure")
             for r in rows
         ):
             prior = None
@@ -614,10 +717,29 @@ def _records(store, key, slots, cache):
                     eligible=False,
                     reason=row["reason"] or "incomplete_block",
                 )
+        if not acceptance.resolve(
+            store, path, number, key, rows, proposal if path == paths[-1] else None
+        ):
+            prior = None
         yield from rows
 
 
 def verify(store, key=None):
+    """Final scientific reader. Production always requires committed authorization."""
+    return _verify(store, key, None)
+
+
+def proposed(store, grant, receipt):
+    """Controller-only provisional readback of one assignment during publication."""
+    key = grant["task"]["key"]
+    rows = _verify(store, key, (grant, receipt))
+    for row in rows:
+        if row["publication"] == "provisional":
+            row.update(would_qualify=row["eligible"], eligible=False)
+    return rows
+
+
+def _verify(store, key, proposal):
     """Authenticate private attempts again, including failed and superseded blocks."""
     registry = batches()
     plan = workload.plan()
@@ -631,7 +753,11 @@ def verify(store, key=None):
     rows = []
     cache = {}
     for name in keys:
-        rows.extend(_records(store, name, registry[name], cache))
+        rows.extend(
+            _records(
+                store, name, registry[name], cache, proposal if name == key else None
+            )
+        )
 
     duplicates = Counter(row["attempt"] for row in rows)
     audits = Counter(row["audit_id"] for row in rows if row.get("audit_id"))

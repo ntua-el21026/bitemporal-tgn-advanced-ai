@@ -107,7 +107,7 @@ def _cadence(view):
         view,
         "F24",
         "Gaps between consecutive decisions",
-        "Observed minimum, median and maximum   ·   Support across attempted timing slots",
+        "Minimum, median, maximum   ·   Selected attempts   ·   ≥ denotes a lower bound",
         height,
     )
     ax = _axes(fig, 1)[0]
@@ -123,12 +123,20 @@ def _cadence(view):
             ax.text(
                 0.5, i, "Single cut", transform=ax.get_yaxis_transform(), ha="center"
             )
+
+        def count(field, r=r):
+            n = r[field + "_queries"]
+            if n is None:
+                return "?"
+            lower = r[field + "_unknown"] or r.get(field + "_partial")
+            return ("≥" if lower else "") + f"{n:,}"
+
         for x, value in zip(
             (1.1, 1.35, 1.71),
             (
                 len(gaps),
                 r["eligible"],
-                f"{r['served_queries']:,} / {r['offered_queries']:,}",
+                count("served") + " / " + count("offered"),
             ),
             strict=True,
         ):
@@ -167,7 +175,11 @@ def panels(view, identifier):
         subtitle = "One symbol per matched pair   ·   Bar marks the median   ·   Line spans the observed range"
     else:
         title = "Service time and checkpoint occupancy"
-        subtitle = "One symbol per matched slot   ·   Lower and farther left use less time and storage"
+        subtitle = (
+            "Software example with a shortened checkpoint stride"
+            if view["namespace"] == "development"
+            else "One symbol per matched slot   ·   B can create at most one checkpoint and cannot test FIFO eviction"
+        )
     groups = sorted(by_context.items())
     for i in range(0, len(groups), 3):
         part = groups[i : i + 3]
@@ -182,8 +194,15 @@ def panels(view, identifier):
         if not difference:
             fig.subplots_adjust(right=0.82, left=0.12)
         for ax, ((schedule, stratum), rows) in zip(axes, part, strict=True):
+            heading = _label(schedule) + "    ·    Stratum " + stratum
+            b = [r for r in rows if r["policy"] == "B"]
+            if not difference and b:
+                created = sum(r["checkpoints"] for r in b)
+                kept = sum(r["retained"] for r in b)
+                restores = sum(r["checkpoint_restores"] for r in b)
+                heading += f"    ·    B created {created}, retained {kept}, restored {restores}"
             ax.set_title(
-                _label(schedule) + "    ·    Stratum " + stratum,
+                heading,
                 loc="left",
                 size=11,
                 weight="bold",

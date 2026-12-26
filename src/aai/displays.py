@@ -4,11 +4,12 @@ from collections import Counter
 
 from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch
+from matplotlib.ticker import MaxNLocator
 
 from .design import NAMES, require
 from .exposure import controls
 from .figures import BLUE, GOLD, INK, PALE, RULE, TEAL, _legend, _sheet
-from .publication import Edition
+from .publication import Edition, open_edition
 from .report import exhibit, note, table, withdraw
 
 
@@ -125,38 +126,62 @@ def _ratio(y, x):
     return y / x if x else None
 
 
+# Encode a label within its scientific comparison, independently of other axes
+# and of which levels happen to have defined observations.
+_DOMAINS = (
+    ("M1", "M2", "M3", "M4", "M5"),
+    ("Actual", "Canonical"),
+    ("Independent", "Node-Correlated"),
+    ("Half", "Double", "Shuffle"),
+    ("Left", "Right", "Both ends", "Interior", "Gap"),
+    ("Shared", "Disjoint"),
+    ("Lower", "Higher"),
+    ("Order", "Backlog", "Absence"),
+    ("repeated", "novel", "mixed"),
+    ("D", "CA"),
+    ("Original · horizon", "Isolated · horizon", "Isolated · tail"),
+    ("Union", "Incidence only", "Other", "Overlap", "Lookup"),
+)
+_STYLES = ((BLUE, "o"), (GOLD, "D"), (TEAL, "^"), ("#663B82", "s"), ("#333333", "X"))
+
+
 def _panel(title, subtitle, panels, dev):
-    observed = [
-        (x, y, rows)
-        for x, y, rows in panels
-        if any(a is not None and b is not None for a, b, _ in rows)
-    ]
+    observed = []
+    for x, y, rows in panels:
+        labels = {t for a, b, t in rows if a is not None and b is not None}
+        if labels:
+            domain = next((d for d in _DOMAINS if labels <= set(d)), None)
+            require(
+                domain is not None and len(domain) <= len(_STYLES),
+                "unknown scientific legend",
+            )
+            observed.append((x, y, rows, domain))
     if not observed:
         return None
-    tags = sorted(
-        {
-            t
-            for _, _, rows in observed
-            for a, b, t in rows
-            if a is not None and b is not None
-        }
+    cols = min(len(observed), 2)
+    height = (len(observed) + 1) // 2
+    fig = _sheet(
+        title, ("GENERATED · " if dev else "") + subtitle, 2.15 + 3.35 * height
     )
-    colors = [BLUE, GOLD, TEAL, "#663B82", "#333333", "#953A5E"]
-    symbols = ["o", "D", "^", "s", "+", "x"]
-    fig = _sheet(title, ("GENERATED · " if dev else "") + subtitle, 5.25)
-    axes = fig.subplots(1, len(observed), squeeze=False)[0]
-    fig.subplots_adjust(left=0.1, right=0.96, top=0.76, bottom=0.245, wspace=0.36)
-    for ax, (xl, yl, rows) in zip(axes, observed, strict=True):
+    axes = list(fig.subplots(height, cols, squeeze=False).flat)
+    fig.subplots_adjust(
+        left=0.105,
+        right=0.963,
+        top=1 - 1.22 / fig.get_figheight(),
+        bottom=1.22 / fig.get_figheight(),
+        wspace=0.36,
+        hspace=0.68,
+    )
+    legends = {}
+    for ax, (xl, yl, rows, domain) in zip(axes, observed):
         ax.set_axisbelow(True)
         ax.grid(color=RULE, lw=0.6)
         ax.spines[:].set_visible(False)
-        if any(isinstance(a, str) for a, b, _ in rows):
-            ax.tick_params(axis="x", labelrotation=30, labelsize=8)
         ax.set_xlabel(xl, color=INK, size=10)
         ax.set_ylabel(yl, color=INK, size=10)
         ax.tick_params(length=0, pad=5, labelsize=9, colors=INK)
         n = 0
-        for i, t in enumerate(tags):
+        for t, (color, marker) in zip(domain, _STYLES):
             points = [
                 (a, b)
                 for a, b, label in rows
@@ -164,18 +189,51 @@ def _panel(title, subtitle, panels, dev):
             ]
             if points:
                 x, y = zip(*points)
-                ax.scatter(x, y, color=colors[i], marker=symbols[i], s=24, alpha=0.72)
+                if xl == "Swap checkpoint":
+                    cuts = ["immediate", "after8", "decision"]
+                    x = [
+                        cuts.index(cut) + (-0.055 if t == "Shared" else 0.055)
+                        for cut in x
+                    ]
+                    ax.set_xticks(range(3), ["Immediate", "After 8", "Decision"])
+                    ax.set_xlim(-0.25, 2.25)
+                    ax.yaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=1))
+                if xl in (
+                    "Group index",
+                    "Consecutive observations",
+                    "Intervening events",
+                    "Changed reads (owners)",
+                    "Eligible decisions",
+                ) or xl.startswith("Δ inversions"):
+                    ax.xaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=1))
+                ax.scatter(x, y, color=color, marker=marker, s=26, alpha=0.72)
+                legends.setdefault(domain, {})[t] = Line2D(
+                    [], [], ls="", color=color, marker=marker, label=t
+                )
                 n += len(points)
+        if xl == "State field":
+            ax.tick_params(axis="x", labelsize=8)
+            for label in ax.get_xticklabels():
+                label.set_rotation(32)
+                label.set_horizontalalignment("right")
         ax.set_title(f"{n:,} of {len(rows):,} defined", loc="left", color=INK, size=10)
         if "Δ" in yl or "minus" in yl:
             ax.axhline(0, color=INK, lw=0.8, ls="--")
-    _legend(
-        fig,
-        [
-            Line2D([], [], ls="", color=colors[i], marker=symbols[i], label=t)
-            for i, t in enumerate(tags)
-        ],
-    )
+    for ax in axes[len(observed) :]:
+        fig.delaxes(ax)
+    for i, (domain, active) in enumerate(legends.items()):
+        handles = [active[t] for t in domain if t in active]
+        fig.legend(
+            handles=handles,
+            loc="lower center",
+            ncols=len(handles),
+            frameon=False,
+            bbox_to_anchor=((i + 0.5) / len(legends), 0.006),
+            fontsize=9.5,
+            handletextpad=0.35,
+            columnspacing=0.75,
+            labelcolor=INK,
+        )
     return fig
 
 
@@ -221,7 +279,7 @@ def _paired(tables):
                 yield t, a, level.title()
 
 
-def _panels(tables):
+def _panels(tables, fragments=None):
     primary = _series(tables, "original")
     mappings = {(t["dataset"], t["arrival_seed"], t["regime"]): t for t in primary}
     data = [
@@ -254,7 +312,7 @@ def _panels(tables):
         x = {
             "p": "Δ marked fraction",
             "d": "Δ mean displacement (positions)",
-            "L": "Δ source concentration",
+            "L": "Δ concentration among marked events",
         }[letter]
         points = []
         for t, a, tag in contrasts:
@@ -290,13 +348,38 @@ def _panels(tables):
     yield (
         "F08",
         "State differences by owner",
-        "One mark per decision and field. Components use applicable owners. The union counts each node once.",
+        "Fields use applicable owners. The union and its partition use all nodes. Lookups use queried owners.",
         [
             ("State field", "Count / applicable owners", components),
             (
                 "Group index",
                 "Union / all nodes",
                 [(g["group"], g["state"], m) for g, m in groups],
+            ),
+            (
+                "Group index",
+                "Owners / all nodes",
+                [
+                    (g["group"], g[key] / g["nodes"], label)
+                    for g, _ in groups
+                    for key, label in (
+                        ("incidence_only", "Incidence only"),
+                        ("other", "Other"),
+                        ("overlap", "Overlap"),
+                    )
+                ],
+            ),
+            (
+                "Group index",
+                "Changed / queried owners",
+                [
+                    (
+                        g["group"],
+                        _ratio(g["lookup_count"], g["lookup_support"]),
+                        "Lookup",
+                    )
+                    for g, _ in groups
+                ],
             ),
         ],
     )
@@ -315,24 +398,42 @@ def _panels(tables):
                 else "Interior"
             ),
         )
-        for t in primary + _series(tables, "controls")
+        for t in (tables | (fragments or {})).values()
+        if t["family"] in ("original", "controls")
         for r in t["runs"]
     ]
     yield (
         "F09",
         "Runs of observed disagreement",
-        "Distinct run records for original traces and controls. Gaps interrupt runs.",
+        "Original requests and controls, including verified prefixes. A gap or an unobserved lookup ends a run.",
         [
             (
                 "Consecutive observations",
-                "Elapsed time (s)",
-                [(r["decisions"], r["seconds"], k) for r, k in runs],
-            ),
+                title + " · duration (s)",
+                [
+                    (r["decisions"], r["seconds"], k)
+                    for r, k in runs
+                    if r["measure"] == metric
+                ],
+            )
+            for metric, title in (
+                ("union", "Union"),
+                ("incidence_only", "Incidence only"),
+                ("other", "Other fields"),
+                ("overlap", "Overlap"),
+                ("lookup", "Ordered lookup"),
+            )
+        ]
+        + [
             (
                 "Intervening events",
                 "Observed reads + writes",
-                [(r["events"], r["reads"] + r["writes"], k) for r, k in runs],
-            ),
+                [
+                    (r["events"], r["reads"] + r["writes"], k)
+                    for r, k in runs
+                    if r["measure"] == "union"
+                ],
+            )
         ],
     )
     interventions = [
@@ -345,7 +446,9 @@ def _panels(tables):
             "F10",
             "First changed read",
             (
-                ("first_read_after", "Operations to first read"),
+                ("first_read_after", "Operations to first changed input"),
+                ("first_global_after", "Operations to first differing cursor"),
+                ("first_maintenance_after", "Operations to first differing row read"),
                 ("first_owner_after", "Operations to first owner read"),
             ),
         ),
@@ -354,27 +457,46 @@ def _panels(tables):
             "Propagation after one swap",
             (
                 ("affected", "Changed owners"),
-                ("rank_changed", "Changed ranks (queries)"),
+                ("retrieval_changes", "Changed retrievals (owners)"),
+                ("score_changed", "Changed vectors (queries)"),
+                ("rank_changed", "Changed ranks (eligible queries)"),
             ),
         ),
         (
             "F12",
             "Changes to recent history",
             (
-                ("displaced_neighbors", "Displaced neighbors"),
-                ("message_changes", "Changed message stores"),
+                ("ordered_changed", "Different ordered rows (owners)"),
+                ("reordered", "Retained order changed (owners)"),
+                ("removals", "Missing incidences at the cut"),
+                ("evictions", "Cumulative branch evictions"),
+                ("source_messages", "Source stores changed (owners)"),
+                ("destination_messages", "Destination stores changed (owners)"),
             ),
         ),
     ):
         yield (
             num,
             name,
-            "One mark per endpoint class and checkpoint. A missing first read has no assigned latency.",
+            {
+                "F10": "First differing inputs by checkpoint. No latency is assigned without an observed read.",
+                "F11": "Owners and queries have different denominators. A changed vector can preserve the rank.",
+                "F12": "Compare stored rows at each cut. Evictions count losses along the swapped path.",
+            }[num],
             [
                 (
                     "Swap checkpoint",
                     label,
-                    [(e["checkpoint"], e[field], k) for e, k in interventions],
+                    [
+                        (
+                            e["checkpoint"],
+                            None
+                            if field == "rank_changed" and not e["eligible"]
+                            else e[field],
+                            k,
+                        )
+                        for e, k in interventions
+                    ],
                 )
                 for field, label in axes
             ],
@@ -406,6 +528,58 @@ def _panels(tables):
                         t["trace"]["changed_reads"] - a["trace"]["changed_reads"],
                         k,
                     )
+                    for t, a, k in pairs
+                ],
+            ),
+            *[
+                (
+                    "Δ inversions (pairs)",
+                    label,
+                    [
+                        (
+                            t["disorder"]["inversions"] - a["disorder"]["inversions"],
+                            t["trace"][key] - a["trace"][key],
+                            k,
+                        )
+                        for t, a, k in pairs
+                    ],
+                )
+                for key, label in (
+                    ("incidence_only_fraction", "Δ incidence only / all nodes"),
+                    ("other_fraction", "Δ other fields / all nodes"),
+                )
+            ],
+            (
+                "Δ changed score fraction",
+                "Δ changed rank fraction",
+                [
+                    (
+                        t["trace"]["score_changed_fraction"]
+                        - a["trace"]["score_changed_fraction"],
+                        t["trace"]["rank_changed_fraction"]
+                        - a["trace"]["rank_changed_fraction"],
+                        k,
+                    )
+                    if t["trace"]["eligible"] and a["trace"]["eligible"]
+                    else (None, None, k)
+                    for t, a, k in pairs
+                ],
+            ),
+            (
+                "Δ lookup discrepancy rate",
+                "Δ changed score fraction",
+                [
+                    (
+                        t["trace"]["lookup_fraction"] - a["trace"]["lookup_fraction"],
+                        t["trace"]["score_changed_fraction"]
+                        - a["trace"]["score_changed_fraction"],
+                        k,
+                    )
+                    if all(
+                        row["trace"]["lookup_support"] and row["trace"]["eligible"]
+                        for row in (t, a)
+                    )
+                    else (None, None, k)
                     for t, a, k in pairs
                 ],
             ),
@@ -479,7 +653,7 @@ def _panels(tables):
     yield (
         "F18",
         "Changed reads and rank movement",
-        "Decision observations at left. Right shows within-trace correlations where defined, using average tie ranks.",
+        "Each decision contributes one observation. Within-trace correlations use average tie ranks and require variation.",
         [
             (
                 "Changed reads (owners)",
@@ -584,9 +758,9 @@ def figures(edition, study):
     require(type(edition) is Edition, "unverified exhibit")
     tables = edition.validate().tables
     dev = edition.namespace == "development"
-    if not tables:
+    if not tables and not edition.fragments:
         return
-    for name, title, caption, panels in _panels(tables):
+    for name, title, caption, panels in _panels(tables, edition.fragments):
         fig = _panel(name + "   " + title, caption, panels, dev)
         if fig is not None:
             yield name, fig, caption
@@ -620,6 +794,9 @@ def figures(edition, study):
         )
         if fig is not None:
             ax = fig.axes[0]
+            if ax.get_xlabel() != "Group index":
+                yield "Schedule", fig, subtitle
+                return
             for i in sorted({r["group"] for r in data if r["window"]}):
                 ax.axvline(i, ls=":", color=TEAL, lw=0.75, zorder=0)
             overlap = {
@@ -638,19 +815,62 @@ def figures(edition, study):
             yield "Schedule", fig, subtitle
 
 
+def _export(items, folder):
+    """Withdraw obsolete derivatives even if the generator or an export fails."""
+    pending = {f"F{i:02}" for i in range(5, 21)} | {"Schedule"}
+    try:
+        for name, fig, description in items:
+            require(name in pending, "duplicate exhibit")
+            exhibit(fig, folder, name, description)
+            pending.remove(name)
+    finally:
+        for name in sorted(pending):
+            withdraw(folder, name)
+
+
+def report_edition(study, folder):
+    """Do not leave an empirical export attached to a rejected input edition."""
+    try:
+        return open_edition(study, folder)
+    except Exception:
+        _export((), folder)
+        raise
+
+
 def render(edition, study, folder):
     require(
         type(edition) is Edition and edition.validate().namespace != "development",
         "academic release only",
     )
-    used = set()
-    for name, fig, description in sorted(figures(edition, study)):
-        used.add(name)
-        exhibit(fig, folder, name, description)
-    for name in [f"F{i:02}" for i in range(5, 21)] + ["Schedule"]:
-        if name not in used:
-            withdraw(folder, name)
-    if edition.tables:
+    _export(figures(edition, study), folder)
+    if edition.fragments:
+        table(
+            [
+                "Schedule",
+                "Verified fragments",
+                "Observed groups",
+                "Runs ending at a gap",
+            ],
+            [
+                [
+                    family,
+                    len(rows),
+                    sum(len(t["groups"]) for t in rows),
+                    sum(
+                        r["owners"]
+                        for t in rows
+                        for r in t["runs"]
+                        if r["measure"] == "union" and r["missing_after"]
+                    )
+                    if family != "isolated"
+                    else "Inapplicable",
+                ]
+                for family in sorted({t["family"] for t in edition.fragments.values()})
+                if (rows := _series(edition.fragments, family))
+            ],
+            "Partial observations only. Each continuous fragment ends before the scheduled terminal request.",
+        )
+    if edition.tables or edition.fragments:
         note(
             "Marks show the observed units, including repeated positions where they coincide. "
             "The supplement retains every denominator and all exclusions."
@@ -708,9 +928,41 @@ def render(edition, study, folder):
                         fmt(r.get("variance")),
                     ]
                     for r in edition.grids
-                    if r["schedule"] == schedule
+                    if r["schedule"] == schedule and r["point"] is not None
                 ],
-                schedule.title() + " · complete estimates only",
+                schedule.title()
+                + " · complete estimates only. Supplemental fractions have no resampled interval.",
+            )
+
+            table(
+                [
+                    "Route",
+                    "Regime",
+                    "Endpoint",
+                    "Domain",
+                    "Complete / 25",
+                    "Missing mass",
+                    "Mean bounds",
+                ],
+                [
+                    [
+                        r["model"] + " · " + NAMES[r["dataset"]],
+                        r["regime"],
+                        r["endpoint"],
+                        r.get("domain") or "—",
+                        sum(v["reason"] is None for v in r["grid"]),
+                        fmt(sum(v["missing_mass"] for v in r["grid"]))
+                        if r["bounds"]
+                        else "Unknown",
+                        " to ".join(map(fmt, r["bounds"]))
+                        if r["bounds"]
+                        else "Withheld",
+                    ]
+                    for r in edition.grids
+                    if r["schedule"] == schedule and r["point"] is None
+                ],
+                schedule.title()
+                + " · incomplete cells. Missing mass sums across seed pairs. Bounds apply to the mean.",
             )
 
 
@@ -756,6 +1008,63 @@ def details(edition, study):
     """Supply the exposure denominators behind F05 and the calendar comparison."""
     require(type(edition) is Edition, "unverified tables")
     tables = edition.validate().tables
+    primary = _series(tables, "original")
+    coverage_rows = []
+    for ds, model in sorted({(t["dataset"], t["model"]) for t in primary}):
+        rows = [
+            t["trace"] for t in primary if (t["dataset"], t["model"]) == (ds, model)
+        ]
+        totals = Counter()
+        for row in rows:
+            totals.update(
+                {
+                    k: row[k] or 0
+                    for k in (
+                        "nodes",
+                        "affected",
+                        "incidence_only",
+                        "other",
+                        "overlap",
+                        "lookup_support",
+                        "lookup_count",
+                        "score_changed",
+                        "rank_changed",
+                        "eligible",
+                    )
+                }
+            )
+        coverage_rows.append(
+            [
+                NAMES[ds],
+                model,
+                len(rows),
+                totals["nodes"],
+                totals["affected"],
+                totals["incidence_only"],
+                totals["other"],
+                totals["overlap"],
+                f"{totals['lookup_count']} / {totals['lookup_support']}"
+                if totals["lookup_support"]
+                else "N/A",
+                f"{totals['score_changed']} / {totals['rank_changed']} / {totals['eligible']}",
+            ]
+        )
+    table(
+        [
+            "Stream",
+            "Model",
+            "Traces",
+            "Node visits",
+            "Union",
+            "Incidence only",
+            "Other",
+            "Overlap",
+            "Lookup",
+            "Scores / ranks / eligible",
+        ],
+        coverage_rows,
+        "Complete original traces. Counts describe support. Lookup gives changed / queried owners by decision.",
+    )
     by_mapping = {
         (t["dataset"], t["regime"], t["arrival_seed"]): t
         for t in _series(tables, "original")
@@ -781,6 +1090,9 @@ def details(edition, study):
                     f"{d['shared']} / {d['inversions']}",
                     d["tie_inversions"],
                     d["clustered"],
+                    f"{d['peak_marked_count']} / {d['marked']}"
+                    if d["marked"]
+                    else "Undefined",
                 ]
             )
         table(
@@ -794,9 +1106,23 @@ def details(edition, study):
                 "Shared / inv.",
                 "Tied inv.",
                 "Clustered",
+                "Largest source / marked",
             ],
             rows,
             f"{NAMES[dataset]} · full assigned suffix. Clustered marks share a source and window.",
+        )
+    matched = [
+        g
+        for t in (tables | edition.fragments).values()
+        if t["family"] == "controls" and t["regime"] == "no_delay"
+        for g in t["groups"]
+    ]
+    if matched:
+        note(
+            f"**Historical agreement.** The original chronological controls matched "
+            f"{sum(g['historical_queries'] for g in matched):,} stored queries in "
+            f"{len(matched):,} observed groups, including {sum(g['historical_terminal'] for g in matched):,} "
+            "final comparable groups. These counts include verified prefixes and exclude repeat comparisons on the dense calendar."
         )
     for label in ("one_factor", "intervention", "catalog"):
         rows = _series(tables, label)
@@ -806,7 +1132,8 @@ def details(edition, study):
                     "Stream",
                     "Group",
                     "Shared",
-                    "First field",
+                    "First inputs",
+                    "First global read",
                     "First owner read",
                     "First score change",
                     "First rank change",
@@ -816,8 +1143,9 @@ def details(edition, study):
                         NAMES[r["dataset"]],
                         r["group"],
                         r["shared"],
-                        r["first_read"],
-                        r["first_owner_read"],
+                        ", ".join(r["first_read"]) or "None",
+                        ", ".join(r["first_global_read"]) or "None",
+                        ", ".join(r["first_owner_read"]) or "None",
                         r["first_score"] or "None",
                         r["first_rank"] or "None",
                     ]
@@ -825,7 +1153,37 @@ def details(edition, study):
                     for r in t["extra"]
                     if r["checkpoint"] == "decision"
                 ],
-                "Order intervention · checkpoint of first change",
+                "Fields differ jointly at the first qualifying operation in each class. Scores and ranks report the first observed cut.",
+            )
+            table(
+                [
+                    "Stream",
+                    "Shared",
+                    "Overwritten roles",
+                    "Retained / selected",
+                    "Potential / observed conflicts",
+                    "Changed writes",
+                    "Owners losing entries",
+                    "Lost incidences",
+                    "Lost peers",
+                ],
+                [
+                    [
+                        NAMES[r["dataset"]],
+                        r["shared"],
+                        r["overwritten"],
+                        f"{r['retained_messages']} / {r['selected_retained']}",
+                        f"{r['potential_conflicts']} / {r['conflicts']}",
+                        r["changed_writes"],
+                        r["removed"],
+                        r["removals"],
+                        r["peer_removals"],
+                    ]
+                    for t in rows
+                    for r in t["extra"]
+                    if r["checkpoint"] == "decision"
+                ],
+                "Swap through the decision. Retained inputs and overwritten stores refer to the branch. Losses compare final rows.",
             )
         if label == "catalog":
             table(

@@ -24,6 +24,7 @@ from .history import HistoryOperator
 from .indexed import cooccurrence_counts
 from .jodie import JodieOperator
 from .live import disjoint, fork_memo, privatize, score_guard, witness
+from .message_trace import observe_messages
 from .tgat import score_frozen_query
 
 __all__ = ["Event", "Frozen", "configure_cpu", "generated", "restore"]
@@ -241,6 +242,10 @@ class Frozen:
             read.update(before=access.components(self.op, owners), rng_before=self._rng)
         if isinstance(self.op, JodieOperator):
             self.op.observe(e, smoothness=False)
+        elif trace and isinstance(self.op, TemporalGraphOperator):
+            with observe_messages(self.op, e) as rows:
+                self.op.observe(e)
+            read["message_inputs"] = rows
         else:
             self.op.observe(e)
         if trace:
@@ -253,6 +258,7 @@ class Frozen:
                 if lost:
                     evicted[owner] = list(lost.elements())
             read.update(after=after, rng_after=self._rng, evicted=evicted)
+            access.update_witness(self.op, e, read)
         return read
 
     @torch.no_grad()

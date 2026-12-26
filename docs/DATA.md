@@ -41,6 +41,8 @@ For each point stream, end training and validation at the last complete group wh
 - **GoogleLocal.** Use the complete historical variant with released features withheld because their availability at decision time is uncertain. A development prefix defines a different population.
 - **HighSchool2013.** Use recording days 1–3, 4, and 5 in local Paris time for training, validation, and testing. An undirected contact completing at $t$ is evaluated at $t-20$ seconds. The earlier completed history can include equality at the decision boundary. Two directions carry weight one half each, with one physical update. This rule applies only to the historical comparison.
 
+The validation panels for the three diagnostic streams retain the Part A v1.3 definition of maximum actor share. The historical workload counts each directed event once for its source. For source counts $n_s$ across all 16 groups, the share is $\max_s n_s / \sum_s n_s$. It is independent of the marking rule. In a diagnostic history, the maximum marked source share uses delayed events only. Its denominator is the number of events with $a>t$ in the available history, and the share is undefined when the count is zero.
+
 ## 3. Model roles
 
 | ID | Variant | State to inspect | New diagnostic streams |
@@ -75,3 +77,11 @@ For each included target, join the five records below under one study identifier
 Use the same frozen predictor for every associated schedule. No new optimization, checkpoint substitution, imputation, or replacement seed enters this study. If a target fails admission, retain the original inventory count and disclose the smaller verified count.
 
 Report chronological P-core MRR and the five seed values by pair. Present the six existing heuristic evaluations separately. Retain the completed native TGN benchmarks on BenchTemp MOOC, BenchTemp Wikipedia, and Wiki-v2 under their own tasks. The unfinished native Wiki-v2 DyGFormer benchmark supplies no result. Its status does not invalidate the completed P-core DyGFormer/Wikipedia pair. No native score replaces a missing P-core score.
+
+## 6. Scope of chronological agreement
+
+A new assessment starts from the successful streams in the current N01 source index. For each stream, verify the freeze, design, prepared manifest, and summary identity, including the edition commitment when present. A failed refresh withholds that stream even if an earlier summary remains readable. Its absence cannot disqualify an independently supported stream. The historical inventory and the eligibility of a new execution are separate questions.
+
+The [chronological reader](../src/aai/readback.py) authenticates the complete historical payload and verifies the offered queries, candidate layouts, and masks against the physical test groups. It recalculates ranks, exclusions, eligible weight, and MRR from the stored vectors. This computation does not evaluate a neural model. The same pass retains the response operands for each original scheduled group together with the identity of the strictly earlier ordered test prefix. The private references belong to the same frozen member, initial state, and numerical path as the [restoration check](../src/aai/admission.py).
+
+Restoration compares $S_0$, the first group's scores, and the first post-update state with the historical evidence. Agreement with a detached scoring copy on the next group establishes internal consistency only. The [no-delay control](../src/aai/acquire.py) then compares each original post-ingestion response through the last registered decision, conditional on the same chronological history. Check exact query and event identities, source and decision tick, ordered candidates and chunks, target, mask, score words, eligible tie identities, ranks, reciprocal ranks, and exclusion reasons. Any disagreement invalidates the control. Retain the scheduled comparisons privately for independent readback without another full inference pass. No claim of historical operator equivalence follows for other decisions, counterfactual histories, or numerical environments.

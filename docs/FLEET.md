@@ -128,6 +128,10 @@ The controller matches ready work to certified partitions. It favors scarce rout
 
 Pause fences grants while allowing heartbeats and publication. Keep the dispatcher running through drain. After an interruption repeat recovery while live owners remain. Check the original database and receipts before resuming. A failed gate preserves the affected scope in status, events, or the private withholding ledger. Resolve the cause and obtain current authority. Never retry an intrinsic failure as an infrastructure interruption. The [recovery protocol](RECOVERY.md) allows up to two whole-block replacements for a qualifying disturbance under identical conditions. An unclosed block remains excluded.
 
+A worker's internal closure commits local scientific evidence. The external receipt must reach its final name within the reservation. Recovery uses the signed worker time and the later of the file modification and identity change times on the published inode. A timely receipt survives a lost notice. An absent, late, or fenced receipt cannot authorize a timing. This check depends on coherent POSIX publication metadata and synchronized clocks across the participating machines. A placement must demonstrate those properties before measurements.
+
+The controller can verify a proposal while publication is pending. A signed disposition in the same SQLite transaction as the final assignment state identifies the generation, token, reservation, block, and exact policy attempts. Only committed current-generation outcomes enter the primary reduction. Preserve the controller database with the primary records for independent readback. A failed policy can leave valid comparisons between other policies in the same undisturbed block.
+
 ```bash
 # Once paused, if further work is authorized
 python -m aai.fleet resume "${real[@]}"

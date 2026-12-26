@@ -1,8 +1,8 @@
 """Exact point-service transition laws adapted from Peppas, Part A v1.3.
 
 Positions index immutable chronological events. An admission and an application
-are different operations. The same transition laws drive the independent
-accounting readback without importing any numerical library.
+are different operations. A replay checks the detailed
+transition law. A separate event ledger independently verifies its counters.
 """
 
 from itertools import groupby

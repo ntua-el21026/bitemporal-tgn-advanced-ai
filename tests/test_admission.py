@@ -180,14 +180,28 @@ class TestAdmissions(unittest.TestCase):
     def _sealed_projection(self, work, source, pin, catalog):
         # A local test double supplies signed records. No campaign or production
         # authority is created, and no operator can be constructed from this view.
-        from aai.admission import _implementation
+        from aai.admission import _implementation, _original
         from aai.journal import Journal
-        from aai.sources import FREEZE
+        from aai.sources import FREEZE, _digest, source_design
 
         journal = Journal(work, "development", True)
         study = read_design()
         member = ("collegemsg", "M1", 27611)
         clock = {"example": True}
+        tables = {"sources": [{"dataset": member[0]}]}
+        source = {
+            "identity": dict(
+                source["identity"],
+                design=_digest(source_design()),
+                freeze_sha256=FREEZE,
+            ),
+            "tables": tables,
+            "summary_sha256": _digest(tables),
+        }
+        chronology = [
+            canonical([index, digest([]), []]).decode()
+            for index in _original(study, member, "production")
+        ]
         decision = {
             "schema": "aai-admission-v1",
             "namespace": "production",
@@ -206,6 +220,8 @@ class TestAdmissions(unittest.TestCase):
             ),
             "code": _implementation(),
             "database": pin,
+            "source_summary": digest(source),
+            "chronological": digest(chronology),
             "clock": clock,
         }
         receipt = {
@@ -213,6 +229,7 @@ class TestAdmissions(unittest.TestCase):
             "decision": digest(decision),
             "nodes": 2,
             "catalog": digest(catalog),
+            "chronology": chronology,
             "warmup": 2,
             "events": 1,
         }
@@ -221,6 +238,17 @@ class TestAdmissions(unittest.TestCase):
         record.write_bytes(canonical(decision))
         (work / "sources").mkdir()
         (work / "sources/collegemsg.json").write_bytes(canonical(source))
+        (work / "sources/index.json").write_bytes(
+            canonical(
+                {
+                    "design": study.spec["id"],
+                    "freeze_sha256": FREEZE,
+                    "sources": ["collegemsg.json"],
+                    "missing_or_invalid": {},
+                    "summaries": {"collegemsg": _digest(source)},
+                }
+            )
+        )
         witness = journal.base / "admission" / digest(member)
         witness.parent.mkdir()
         for path, obj in ((journal.base / "clock", clock), (witness, receipt)):
@@ -230,6 +258,7 @@ class TestAdmissions(unittest.TestCase):
             view = open_case(work, member)
             self.assertIs(verify_sealed(view), view)
             self.assertFalse(hasattr(view, "op"))
+            self.assertEqual(view.chronology, tuple(chronology))
             with self.assertRaisesRegex(ValueError, "unissued"):
                 verify_case(view)
             with self.assertRaisesRegex(ValueError, "unissued"):

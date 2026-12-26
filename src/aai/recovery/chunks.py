@@ -127,3 +127,24 @@ def open_rows(store, key, record):
     if isinstance(result, dict) and isinstance(result.get("groups"), dict):
         result["groups"] = Rows(store, key, result["groups"])
     return record
+
+
+def interrupted_rows(store, key):
+    """Only for accounting. An unfinished chain cannot establish completion."""
+    folder = store.base / (key + ".groups")
+    if not folder.exists():
+        return
+    candidates = list(folder.iterdir())
+    require(len(candidates) == 1, "ambiguous interrupted chain")
+    nonce = candidates[0].name
+    require(
+        len(nonce) == 32 and bytes.fromhex(nonce).hex() == nonce, "invalid chain path"
+    )
+    parent = _EMPTY
+    i = 0
+    while store.has(f"{key}.groups/{nonce}/{i}"):
+        data = store.get(f"{key}.groups/{nonce}/{i}", binary=True)
+        require(data.startswith(_HEAD.pack(i, parent)), "interrupted chain order")
+        parent = sha256(data).digest()
+        yield json.loads(zlib.decompress(data[_HEAD.size :]), object_pairs_hook=unique)
+        i += 1

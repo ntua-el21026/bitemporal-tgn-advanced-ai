@@ -4,7 +4,7 @@ The state, order and dependency definitions follow M. A. Peppas, Part A v1.3,
 sections 6–7. The caller supplies live observations, before serialization.
 """
 
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import combinations
 from math import hypot, isfinite
 
@@ -106,6 +106,61 @@ def compare_state(actual, reference, nodes, model):
     }
 
 
+def divergence_sets(changed):
+    """Partition the original owner union, including JODIE role-specific labels."""
+    incidence, other, retrieved = set(), set(), set()
+    for owner, fields in changed.items():
+        for field in fields:
+            (incidence if field.rsplit(".", 1)[-1] == "incidence" else other).add(owner)
+            if field == "retrieved":
+                retrieved.add(owner)
+    only = incidence - other
+    require(
+        only | other == changed.keys() and len(only) + len(other) == len(changed),
+        "owner partition does not close",
+    )
+    return {
+        "incidence_only": only,
+        "other": other,
+        "overlap": incidence & other,
+        "retrieved": retrieved,
+    }
+
+
+def retrieval_sets(left, right):
+    """Registered query-level support and flattened, ordered physical IDs by owner."""
+    support = {
+        owner
+        for trace in (left, right)
+        for owner, fields in trace["components"].items()
+        if "neighbors" in fields or owner in trace["retrieved"]
+    }
+    a, b = left["retrieved"], right["retrieved"]
+    changed = {i for i in a.keys() | b.keys() if a.get(i) != b.get(i)}
+    require(changed <= support, "retrieval change outside observed support")
+    return support, changed
+
+
+def lookup_changes(left, right):
+    """Supplementary comparison preserving each indexed lookup and its cutoff.
+
+    The history sampler records cache misses. Repeated uses of the same
+    cached result do not count as additional retrievals. TGN exposes one
+    ordered loader row per requested owner, common to all chunks.
+    """
+
+    def boundaries(trace):
+        lookups = defaultdict(list)
+        for owner, tick, events in trace.get("lookups", ()):
+            lookups[str(owner)].append((tick, tuple(events)))
+        return lookups
+
+    a, b = boundaries(left), boundaries(right)
+    if not (a or b):
+        return retrieval_sets(left, right)[1]
+    return {i for i in a.keys() | b.keys() if a.get(i) != b.get(i)}
+
+
 def state_counts(changed, applicable):
     """Exclusive patterns and their nonempty inclusive intersections."""
     components = dict.fromkeys(applicable, 0)
@@ -119,7 +174,12 @@ def state_counts(changed, applicable):
         for size in range(2, len(names) + 1):
             for subset in combinations(names, size):
                 intersections["+".join(subset)] += n
+    sets = divergence_sets(changed)
+    require(
+        all(n <= applicable[k] for k, n in components.items()), "component denominator"
+    )
     return {
+        **{key: len(sets[key]) for key in ("incidence_only", "other", "overlap")},
         "affected": len(changed),
         "changed": changed,
         "applicable": dict(applicable),
@@ -137,7 +197,8 @@ def read_fields(trace):
     }
 
 
-def differences_read(trace, changed):
+def potential_differences_read(trace, changed):
+    """Stored field changes at queried addresses, before temporal selection."""
     observed = read_fields(trace)
     return [
         [int(owner), field]
@@ -147,27 +208,90 @@ def differences_read(trace, changed):
     ]
 
 
-def _footprint(step):
-    reads, writes = read_fields(step), set()
+def differences_read(trace, changed):
+    """Direct score inputs. The paired caller adds actual retrieved differences.
+
+    An indexed history access need not return the entire stored neighborhood.
+    An untruncated TGN loader read uses the live bounded row directly.
+    """
+    fields = potential_differences_read(trace, changed)
+    if trace.get("lookups"):
+        return [r for r in fields if r[1] not in ("neighbors", "indexes")]
+    return fields
+
+
+def _coordinates_of(mapping):
+    return {(owner, field) for owner, fields in mapping.items() for field in fields}
+
+
+def _stored(step, side, coord):
+    owner, field = coord
+    if field == "rng":
+        return step["rng_" + side]
+    row = step[side][owner]
+    if field.startswith("messages."):
+        return row["messages"][("messages.source", "messages.destination").index(field)]
+    return row[field]
+
+
+def _mutations(step):
+    """Changes within one operation, independently of its declared writes."""
+    changes = set()
+    require(step["before"].keys() == step["after"].keys(), "trace owner alignment")
     for owner, before in step["before"].items():
         after = step["after"][owner]
-        require(set(before) == set(after), "trace component alignment")
-        for name, value in after.items():
-            if before[name] != value or int(owner) in step["writes"]:
-                writes.add((owner, name))
+        require(before.keys() == after.keys(), "trace component alignment")
+        for field, value in before.items():
+            if field == "messages":
+                for role, a, b in zip(
+                    ("source", "destination"), value, after[field], strict=True
+                ):
+                    if a != b:
+                        changes.add((owner, "messages." + role))
+            elif value != after[field]:
+                changes.add((owner, field))
+    if step["rng_before"] != step["rng_after"]:
+        changes.add(("-1", "rng"))
+    return changes
+
+
+def _footprint(step):
+    reads, writes = read_fields(step), _coordinates_of(step["write_fields"])
+    maintenance = _coordinates_of(step.get("maintenance", {}))
+    possible = _coordinates_of(step.get("potential_messages", {}))
     if step["rng_before"] != step["rng_after"]:
         writes.add(("-1", "rng"))
         reads.add(("-1", "rng"))
-    # A global cursor is both consumed and advanced by an insertion.
-    reads.update(p for p in writes if p[0] == "-1")
-    return reads, writes
+    changes = _mutations(step)
+    require(changes <= writes, "mutation outside operation writes")
+    return reads, maintenance, possible, writes, changes
+
+
+def _changed(a, b, x, y, side):
+    def value(step, key):
+        if side == "maintenance":
+            return step[side][key[0]][key[1]]
+        return _stored(step, side, key)
+
+    return (x ^ y) | {k for k in x & y if value(a, k) != value(b, k)}
+
+
+def _observation(eid, after, coords):
+    # Sorting is only for serialization. No ordering within an operation is observed.
+    return {
+        "event": eid,
+        "after": after,
+        "fields": sorted({field for _, field in coords}),
+        "coordinates": [[int(owner), field] for owner, field in sorted(coords)],
+    }
 
 
 def dependency(reference, swapped):
-    """Compare operations by identity rather than by their two changed positions.
+    """Compare identical events in swapped-path order.
 
-    Trace both paths. Disjoint endpoints are insufficient for independence.
-    Report an access conflict even when it happens to leave a value unchanged.
+    Conflicts include an attempted write even when the value is unchanged.
+    Potential conflicts additionally allow every role slot at an endpoint.
+    Neither access criterion by itself establishes an effect on an answer.
     """
     base, branch = dict(reference), dict(swapped)
     require(
@@ -181,41 +305,49 @@ def dependency(reference, swapped):
         "expected one adjacent swap",
     )
     pair = list(base)[differing[0] : differing[1] + 1]
-    conflicts = set()
-    first = None
+    conflicts, potential = set(), set()
+    first = dict.fromkeys(
+        (
+            "first_changed_read",
+            "first_owner_read",
+            "first_global_read",
+            "first_maintenance_read",
+        )
+    )
     changed_writes, replacements, affected = [], [], set()
+    storage_changes = owner_storage_changes = 0
+    witnesses = []
     for steps in (base, branch):
-        (r1, w1), (r2, w2) = [_footprint(steps[i]) for i in pair]
-        conflicts |= (w1 & (w2 | r2)) | (w2 & r1)
-    for eid, b in branch.items():
+        path = {eid: _footprint(step) for eid, step in steps.items()}
+        witnesses.append(path)
+        (r1, m1, p1, w1, _), (r2, m2, p2, w2, _) = [path[i] for i in pair]
+        conflicts |= (w1 & (w2 | r2 | m2)) | (w2 & (r1 | m1))
+        potential |= (w1 & p2) | (w2 & p1)
+    for position, (eid, b) in enumerate(branch.items()):
         a = base[eid]
-        reads, writes = _footprint(a)
-        other_reads, other_writes = _footprint(b)
-        for role, coords, side in (
-            ("read", reads | other_reads, "before"),
-            ("write", writes | other_writes, "after"),
+        reads, maintenance, _, writes, _ = witnesses[0][eid]
+        other_reads, other_maintenance, _, other_writes, changed = witnesses[1][eid]
+        storage_changes += len(changed)
+        owner_storage_changes += sum(owner != "-1" for owner, _ in changed)
+        inputs = _changed(a, b, reads, other_reads, "before")
+        copied = _changed(a, b, maintenance, other_maintenance, "maintenance")
+        outputs = _changed(a, b, writes, other_writes, "after")
+        global_inputs = {k for k in inputs if k[0] == "-1"}
+        for label, coords in (
+            ("first_changed_read", inputs),
+            ("first_global_read", global_inputs),
+            ("first_owner_read", inputs - global_inputs),
+            ("first_maintenance_read", copied),
         ):
-            for owner, name in sorted(coords):
-
-                def value(step, side=side, name=name, owner=owner):
-                    return (
-                        step["rng_" + side]
-                        if name == "rng"
-                        else step[side].get(owner, {}).get(name)
-                    )
-
-                changed_support = (
-                    ((owner, name) in reads) != ((owner, name) in other_reads)
-                    if role == "read"
-                    else ((owner, name) in writes) != ((owner, name) in other_writes)
+            if coords and first[label] is None:
+                first[label] = _observation(
+                    eid, max(0, position - differing[1]), coords
                 )
-                if changed_support or value(a) != value(b):
-                    item = {"event": eid, "owner": int(owner), "field": name}
-                    affected.add(int(owner))
-                    if role == "read" and first is None:
-                        first = item
-                    if role == "write":
-                        changed_writes.append(item)
+        affected.update(int(i) for i, _ in inputs | copied | outputs if i != "-1")
+        changed_writes.extend(
+            {"event": eid, "owner": int(owner), "field": name}
+            for owner, name in sorted(outputs)
+        )
         if a["evicted"] != b["evicted"] or a["retrieved"] != b["retrieved"]:
             replacements.append(
                 {
@@ -227,15 +359,18 @@ def dependency(reference, swapped):
                 }
             )
     require(
-        conflicts or not (first or changed_writes or replacements),
+        conflicts or not (any(first.values()) or changed_writes or replacements),
         "unexplained independent change",
     )
     return {
+        **first,
         "independent": not conflicts,
         "conflicts": [list(x) for x in sorted(conflicts)],
-        "first_changed_read": first,
+        "potential_conflicts": [list(x) for x in sorted(potential | conflicts)],
         "affected_owners": sorted(affected),
         "changed_writes": changed_writes,
+        "storage_changes": storage_changes,
+        "owner_storage_changes": owner_storage_changes,
         "replacements": replacements,
     }
 
@@ -257,6 +392,7 @@ def controls():
                         "reads": [owner],
                         "writes": [owner],
                         "components": {name: ["value"]},
+                        "write_fields": {name: ["value"]},
                         "before": before,
                         "after": {name: {"value": state[owner]}},
                         "evicted": {},

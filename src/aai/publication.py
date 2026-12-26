@@ -7,7 +7,7 @@ import json
 import struct
 import zlib
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
@@ -100,7 +100,17 @@ def _unit(u, study):
 
 
 def _write(
-    study, units, folder, admitted, status, tables, intervals, namespace, *, root=None
+    study,
+    units,
+    folder,
+    admitted,
+    status,
+    tables,
+    intervals,
+    namespace,
+    *,
+    root=None,
+    fragments=None,
 ):
     prior = history_files(root if namespace == "production" else None)
     if namespace != "design":
@@ -125,7 +135,10 @@ def _write(
             + "\n"
         ).encode()
 
-    files["estimates.json"] = packed({"tables": tables, "grids": intervals})
+    estimates = {"tables": tables, "grids": intervals}
+    if fragments:
+        estimates["fragments"] = fragments
+    files["estimates.json"] = packed(estimates)
     manifest = {
         "schema": "aai-edition-v1",
         "history": fingerprints(prior),
@@ -167,7 +180,14 @@ class Edition:
             == (
                 id(self),
                 digest(
-                    [self.namespace, self.members, self.plan, self.tables, self.grids]
+                    [
+                        self.namespace,
+                        self.members,
+                        self.plan,
+                        self.tables,
+                        self.fragments,
+                        self.grids,
+                    ]
                 ),
             ),
             "changed edition",
@@ -214,7 +234,15 @@ def open_edition(
 
     e.members = list(csv.DictReader(io.StringIO(read("members.csv"))))
     e.plan = list(csv.DictReader(io.StringIO(read("plan.csv"))))
-    tables = json.loads(read("estimates.json"))
+
+    def unique(pairs):
+        data = dict(pairs)
+        require(len(data) == len(pairs), "duplicate derivative key")
+        return data
+
+    tables = json.loads(read("estimates.json"), object_pairs_hook=unique)
+    e.fragments = tables.get("fragments", {})
+    require(set(tables) <= {"tables", "grids", "fragments"}, "extra derivatives")
     e.tables, e.grids = tables["tables"], tables["grids"]
     units = plan(study)
     approved = set()
@@ -243,13 +271,68 @@ def open_edition(
             and (not row["verified"] or u.member in approved),
             "verification coverage",
         )
-        if row["unit"] in e.tables:
-            t = e.tables[u.key]
+        require(
+            row["disposition"]
+            in {"valid", "absent", "undefined", "missing", "partial", "failed"}
+            and (row["verified"] == 0)
+            == (u.key not in e.tables and u.key not in e.fragments)
+            and (row["disposition"] != "missing" or row["acquired"] == 0),
+            "unaccounted observations",
+        )
+        partial = u.key in e.fragments
+        if row["unit"] in e.tables or partial:
+            t = e.fragments[u.key] if partial else e.tables[u.key]
             expected = positions(study, u, development)
             special = u.family in ("catalog", "intervention")
+            if partial:
+                indices = tuple(g["group"] for g in t["groups"])
+                observed = set(indices)
+                require(
+                    not special
+                    and not t["trace"]
+                    and not t["strata"]
+                    and 0 < row["verified"] == len(indices) < len(expected)
+                    and (
+                        indices == tuple(i for i in expected if i in observed)
+                        if u.family == "isolated"
+                        else indices == expected[: len(indices)]
+                        and row["verified"] == row["acquired"]
+                    ),
+                    "invalid partial evidence",
+                )
+            else:
+                require(
+                    row["acquired"]
+                    == row["verified"]
+                    == (1 if special else len(expected))
+                    and (special or tuple(g["group"] for g in t["groups"]) == expected),
+                    "incomplete exhibit",
+                )
+                disposition = (
+                    "absent"
+                    if u.family == "intervention" and not t["extra"]
+                    else "undefined"
+                    if not special and not any(g["weight"] for g in t["groups"])
+                    else "valid"
+                )
+                require(row["disposition"] == disposition, "contradictory support")
+            if u.regime == "no_delay" and u.family in ("controls", "dense"):
+                common = positions(study, replace(u, family="controls"), development)
+                for g in t["groups"]:
+                    if g["group"] in common:
+                        require(
+                            g["historical_queries"] == g["offered"]
+                            and g["historical_terminal"] is (g["group"] == common[-1]),
+                            "incomplete historical comparison",
+                        )
+                    else:
+                        require(
+                            "historical_queries" not in g
+                            and "historical_terminal" not in g,
+                            "unregistered historical comparison",
+                        )
             require(
-                row["acquired"] == row["verified"] == (1 if special else len(expected))
-                and t["parents"] == list(u.parents)
+                t["parents"] == list(u.parents)
                 and all(
                     t[k] == getattr(u, k)
                     for k in (
@@ -261,9 +344,8 @@ def open_edition(
                         "training_seed",
                         "arrival_seed",
                     )
-                )
-                and (special or tuple(g["group"] for g in t["groups"]) == expected),
-                "incomplete exhibit",
+                ),
+                "exhibit condition",
             )
     known = {
         r["unit"]
@@ -271,7 +353,12 @@ def open_edition(
         if r["disposition"] in ("valid", "undefined", "absent")
     }
     require(
-        set(e.tables) == known and all(set(units[k].parents) <= known for k in known),
+        set(e.tables) == known
+        and set(e.fragments)
+        == {
+            r["unit"] for r in e.plan if r["disposition"] == "partial" and r["verified"]
+        }
+        and all(set(units[k].parents) <= known for k in known | e.fragments.keys()),
         "unverified or orphan outcomes",
     )
     require(
@@ -286,11 +373,27 @@ def open_edition(
         ),
         "observations in design",
     )
-    e._seal = (id(e), digest([e.namespace, e.members, e.plan, e.tables, e.grids]))
+    if e.namespace == "production":
+        from .statistics import reconcile
+
+        reconcile(
+            study,
+            units,
+            e.tables,
+            e.fragments,
+            e.grids,
+            history_rows(prior, "n01/sources.csv"),
+        )
+    else:
+        require(e.grids == [], "empirical grid outside production")
+    e._seal = (
+        id(e),
+        digest([e.namespace, e.members, e.plan, e.tables, e.fragments, e.grids]),
+    )
     return e
 
 
-def _record(result, study, unit, parents):
+def _record(result, study, unit, parents, *, partial=False):
     from .descriptive import describe
     from .exposure import controls
 
@@ -309,7 +412,11 @@ def _record(result, study, unit, parents):
         "nominal": result.mapping["nominal"],
         "disorder": result.mapping["disorder"],
     }
-    if unit.family == "original" and unit.regime.startswith("node-correlated/"):
+    if (
+        not partial
+        and unit.family == "original"
+        and unit.regime.startswith("node-correlated/")
+    ):
         independent = unit.key.replace("node-correlated/", "independent/")
         if independent in parents:
             ref = parents[independent]
@@ -327,7 +434,7 @@ def _record(result, study, unit, parents):
     if result.post:
         scale = study.spec["streams"][unit.dataset]["ticks_per_second"]
         parent = parents[unit.parents[0]] if unit.family == "isolated" else None
-        row.update(describe(result, scale, parent=parent))
+        row.update(describe(result, scale, parent=parent, partial=partial))
         for g, exposure in zip(row["groups"], result.exposures, strict=True):
             g["exposure"] = exposure
         row["ticks_per_second"] = scale
@@ -358,6 +465,7 @@ class _Review:
     mapping: dict = field(default_factory=dict)
     status: dict = field(default_factory=dict)
     tables: dict = field(default_factory=dict)
+    fragments: dict = field(default_factory=dict)
     post: dict = field(default_factory=dict)
 
     def reject(self, u, error, child=None):
@@ -465,6 +573,10 @@ def _review_member(worker, owned, review, *, dispatch=False):
             if not dispatch:
                 if complete:
                     review.tables[u.key] = _record(series, study, u, cache)
+                elif series.post:
+                    review.fragments[u.key] = _record(
+                        series, study, u, cache, partial=True
+                    )
                 if series.post and u.family in ("original", "isolated", "dense"):
                     review.post[u] = [compact(g) for g in series.post]
             row["verified"] = len(series.pins)
@@ -485,6 +597,8 @@ def _review_member(worker, owned, review, *, dispatch=False):
         except _INVALID as exc:
             review.reject(u, exc)
             review.tables.pop(u.key, None)
+            review.fragments.pop(u.key, None)
+            review.post.pop(u, None)
             cache.pop(u.key, None)
 
 
@@ -586,7 +700,13 @@ def reduce_store(
     if dispatch:
         return list(review.queue(study, development))
     atomic(root / "n03" / ns / "withheld.json", json.dumps(review.errors).encode())
-    estimates = [] if development else list(grids(study, review.post))
+    estimates = []
+    if not development:
+        from .statistics import reconcile
+
+        sources = history_rows(history_files(root), "n01/sources.csv")
+        estimates = list(grids(study, review.post, sources))
+        reconcile(study, units, review.tables, review.fragments, estimates, sources)
     _write(
         study,
         units,
@@ -597,6 +717,7 @@ def reduce_store(
         estimates,
         ns,
         root=root,
+        fragments=review.fragments,
     )
     return {
         "namespace": ns,

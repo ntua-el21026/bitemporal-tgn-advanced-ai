@@ -71,6 +71,11 @@ class Frame:
         self.catalog = case.catalog
         self.dev = case.namespace == "development"
         self.positions = positions(study, unit, self.dev)
+        self.chronological_positions = (
+            positions(study, replace(unit, family="controls"), self.dev)
+            if unit.regime == "no_delay" and unit.family in ("controls", "dense")
+            else ()
+        )
         self.stream = s = study.spec["streams"][unit.dataset]
         self.params = parameters(study, unit)
         # Truncate only at a complete physical horizon, never at the sampled requests.
@@ -235,7 +240,10 @@ def disorder(events, order, params, warm, cutoff):
         "absolute": absolute,
         "max_displacement": maximum if n else None,
         "max_tie_group": max(Counter(e.tick for e in events).values(), default=None),
-        "max_actor_share": max(counts.values()) / len(marked) if marked else None,
+        "peak_marked_count": max(counts.values(), default=0),
+        "max_marked_source_share": max(counts.values()) / len(marked)
+        if marked
+        else None,
         "mean_displacement": absolute / n if n else None,
         "actors": len(counts),
         "concentration": sum((c / len(marked)) ** 2 for c in counts.values())

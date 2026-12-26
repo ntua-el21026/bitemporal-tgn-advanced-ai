@@ -15,13 +15,13 @@ from time import time_ns
 
 from .. import admission
 from ..design import read_design, require
-from ..evidence import read
+from ..evidence import current_summary, read
 from ..fleet import budget, capsule
 from ..journal import Journal
 from ..lineage import digest, fields, pins
 from ..sealed import open_case
 from ..worker import Worker
-from . import commands, gates, host, inputs, workload
+from . import acceptance, commands, gates, host, inputs, workload
 from .store import Store
 
 _DIAGNOSTIC = ("mooc", "M1", 27611)
@@ -112,6 +112,7 @@ def authorize(store):
     require(
         receipt["isolation"] == isolation
         and digest(inventory) == proof["manifest"]
+        and inventory["publication"] == acceptance.cut(store)
         and inventory["paths"] == _logical_paths(store.root)
         and inventory["code"] == sha256(Path(__file__).read_bytes()).hexdigest(),
         "unknown restore point or changed exercise implementation",
@@ -125,11 +126,13 @@ def _paths(root):
     case = digest(read(admission.decision_path(root, _DIAGNOSTIC)))
     folder = root / "n03/production/members" / case
     source = root / "sources/mooc.json"
-    db = Path(read(source)["identity"]["database"][0])
+    db = Path(current_summary(root / "sources", "mooc")["identity"]["database"][0])
     return [
         root / "n03/production",
         root / "n04/production/primary",
         root / "admissions",
+        root / "fleet/control.sqlite",
+        root / "sources/index.json",
         root / "fleet/decisions",
         root / "fleet/reviewer.pem",
         source,
@@ -195,14 +198,18 @@ def _inventory(primary, disks, target=None):
     )
     case = open_case(primary.root, _DIAGNOSTIC)
     reader = Worker(read_design(), case, primary.journal, readonly=True)
+    cut = acceptance.cut(primary)
+    comparison = _comparison(primary)
+    require(cut == acceptance.cut(primary), "concurrent primary publication")
     return {
+        "publication": cut,
         "primary_disks": sorted(disks),
         "paths": _logical_paths(primary.root),
         "capsule": digest(capsule.manifest(primary.journal, case.key)),
         "code": sha256(Path(__file__).read_bytes()).hexdigest(),
         "diagnosis": _diagnosis(reader),
         "decision": case.key,
-        "comparison": _comparison(primary),
+        "comparison": comparison,
         "records": _copy_records(primary, target),
     }
 

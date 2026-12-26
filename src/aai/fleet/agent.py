@@ -11,7 +11,7 @@ from .. import admission
 from ..design import read_design, require
 from ..journal import Journal, atomic, private_dir
 from ..lineage import digest, fields
-from ..recovery import commands, host
+from ..recovery import acceptance, commands, host
 from ..recovery.store import Store
 from . import budget, capsule, graph, transport
 
@@ -62,7 +62,11 @@ class Agent:
             self.resident = None
             store = Store(job, self.ns)
             commands.execute(
-                store, t["key"], release=g["release"], decision=g["decision"]
+                store,
+                t["key"],
+                release=g["release"],
+                decision=g["decision"],
+                assignment=acceptance.assignment(g),
             )
             return False
         from ..worker import Worker
@@ -150,8 +154,13 @@ class Agent:
         signal.setitimer(
             signal.ITIMER_REAL, max(1e-6, (g["stop"] - time.time_ns()) / 1e9)
         )
+        closure = None
         try:
             reused = self.run(g, job)
+            if t["exclusive"]:
+                store = Store(job, self.ns)
+                index = len(commands._locations(store, t["key"])) - 1
+                closure = acceptance.closure(store, t["key"], index)
         except (
             KeyboardInterrupt,
             OSError,
@@ -177,6 +186,7 @@ class Agent:
             "generation": g["generation"],
             "at": time.time_ns(),
             "error": error,
+            "closure": closure,
             "interruption": interruption,
             "reused": reused,
             "elapsed_ns": time.monotonic_ns() - started,

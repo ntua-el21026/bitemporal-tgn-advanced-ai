@@ -566,7 +566,7 @@ def _check_midpoint(p, mid, reference):
     )
 
 
-def verify(w, policy, pool_bytes, measured, audit, reference):
+def verify(w, policy, pool_bytes, measured, audit, reference, *, exposure=None):
     """Fail closed on an absent answer, changed queue, wrong branch or altered support."""
     config = rules(w, policy, pool_bytes)
     require(
@@ -600,6 +600,9 @@ def verify(w, policy, pool_bytes, measured, audit, reference):
         )
     else:
         require(measured["profile"] is None, "profile in minimal timing")
+    from .ledger import Ledger
+
+    ledger = Ledger(w, config)
     p = Policy(w, config, _Readback())
     midpoint = False
     for g, row, rep, ref in zip(
@@ -616,17 +619,20 @@ def verify(w, policy, pool_bytes, measured, audit, reference):
             "pre-repair backlog",
         )
         p.repair()
+        observed_steps = positions(row["steps"])
         require(
             row["tick"] == ref["tick"] == g.tick
             and row["index"] == ref["index"] == g.index
             and p.committed == ref["positions"] == _history(w, g.tick)
-            and p.effects.steps == positions(row["steps"])
+            and p.effects.steps == observed_steps
             and digest(p.actions) == digest(row["actions"])
             and digest(row["state"]) == digest(ref["state"])
             and digest(row["answers"]) == digest(ref["answers"]),
             "incorrect service",
         )
-        p.finish(_check_answers(g, row["answers"]))
+        eligible = _check_answers(g, row["answers"])
+        ledger.check(g, row, observed_steps, eligible)
+        p.finish(eligible)
         require(digest(p.snapshot()) == digest(row["post"]), "post-score accounting")
     terminal = {
         "native": reference["terminal"],
@@ -644,6 +650,9 @@ def verify(w, policy, pool_bytes, measured, audit, reference):
         and digest(p.counts) == digest(measured["counts"]) == digest(audit["counts"]),
         "terminal state or totals",
     )
+    result = ledger.finish(measured)
+    if exposure is not None and result is not None:
+        exposure.update(result)
     return p.counts
 
 

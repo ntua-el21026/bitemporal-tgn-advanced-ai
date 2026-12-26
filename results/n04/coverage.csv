@@ -1,7 +1,7 @@
-role,planned,attempted,complete,served,verified,eligible,failed,missing,undefined,reasons,offered_queries,served_queries,verified_queries,attempt_count,disturbed_attempts,failed_attempts
-total,208,0,0,0,0,0,0,208,0,"{""missing"":208}",0,0,0,0,0,0
-minimal,160,0,0,0,0,0,0,160,0,"{""missing"":160}",0,0,0,0,0,0
-profile,32,0,0,0,0,0,0,32,0,"{""missing"":32}",0,0,0,0,0,0
-native,8,0,0,0,0,0,0,8,0,"{""missing"":8}",0,0,0,0,0,0
-diagnostic,8,0,0,0,0,0,0,8,0,"{""missing"":8}",0,0,0,0,0,0
-audit,192,0,0,0,0,0,0,192,0,"{""audit_failure"":0,""missing"":192}",0,0,0,0,0,0
+role,planned,attempted,started,start_unknown,complete,served,verified,eligible,failed,missing,undefined,reasons,offered_queries,offered_unknown,served_queries,served_unknown,served_partial,verified_queries,verified_unknown,verified_partial,attempt_count,disturbed_attempts,failed_attempts
+total,208,0,0,0,0,0,0,0,0,208,0,"{""missing"":208}",0,0,0,0,0,0,0,0,0,0,0
+minimal,160,0,0,0,0,0,0,0,0,160,0,"{""missing"":160}",0,0,0,0,0,0,0,0,0,0,0
+profile,32,0,0,0,0,0,0,0,0,32,0,"{""missing"":32}",0,0,0,0,0,0,0,0,0,0,0
+native,8,0,0,0,0,0,0,0,0,8,0,"{""missing"":8}",0,0,0,0,0,0,0,0,0,0,0
+diagnostic,8,0,0,0,0,0,0,0,0,8,0,"{""missing"":8}",0,0,0,0,0,0,0,0,0,0,0
+audit,192,0,0,0,0,0,0,0,0,192,0,"{""audit_failure"":0,""ineligible_parent"":0,""missing"":192}",0,0,0,0,0,0,0,0,0,0,0

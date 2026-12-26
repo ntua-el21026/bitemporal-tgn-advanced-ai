@@ -9,18 +9,20 @@ from collections import defaultdict
 from fractions import Fraction
 from functools import lru_cache
 from itertools import pairwise, product
-from math import fsum
+from math import fsum, inf, isclose, nextafter
 from random import Random
 from statistics import variance
 
 from .design import require
-from .outcomes import validate
+from .lineage import digest
+from .outcomes import PARTITION, validate
 
 TRAINING = tuple(range(27611, 27616))
 ARRIVALS = tuple(range(7611, 7616))
 GRID = tuple(product(TRAINING, ARRIVALS))
 DRAWS = 2000
 SEED = 27611
+STATE = ("state", *PARTITION)
 
 
 def _mean(values):
@@ -76,9 +78,9 @@ def _interval(draws):
     }
 
 
-def _seed_checks(points):
+def _seed_checks(points, resample=True):
     """Fixed responses. No request is removed from execution."""
-    draws = _draws(1)
+    draws = _draws(1) if resample else ()
     sample = [
         _mean(points[i * 5 + j] for i in train for j in arrival)
         for train, arrival, _ in draws
@@ -96,10 +98,10 @@ def _seed_checks(points):
     }
 
 
-def _bootstrap(matrix, groups, dense):
+def _bootstrap(matrix, groups, dense, resample=True):
     """One block draw per sampled arrival occurrence across all its checkpoints."""
     points = [_ratio(rows) for rows in matrix]
-    result = _seed_checks(points)
+    result = _seed_checks(points, resample)
     result["point"] = _mean(points)
     result["omit_group"] = {
         str(group): _mean(_ratio(rows[:j] + rows[j + 1 :]) for rows in matrix)
@@ -117,6 +119,8 @@ def _bootstrap(matrix, groups, dense):
             "synchronized": None,
             "reason": "fixed_dense_calendar",
         }
+    if not resample:
+        return result | {"reason": None}
     sections = _partition(len(groups))
     blocks = [
         [(fsum(v[0] for v in rows[s]), fsum(v[1] for v in rows[s])) for s in sections]
@@ -135,7 +139,13 @@ def _bootstrap(matrix, groups, dense):
     return result | _interval(ordinary) | {"synchronized": _interval(synchronized)}
 
 
+def _validated(cells):
+    return {key: [validate(g) for g in groups] for key, groups in cells.items()}
+
+
 def _operands(g, endpoint):
+    if endpoint in PARTITION:
+        return g[endpoint], g["nodes"]
     if endpoint == "state":
         return g["affected"], g["nodes"]
     require(endpoint == "delta", "unknown outcome")
@@ -162,7 +172,6 @@ def _prepare(cells, endpoint, *, against=None, expected=None, isolated=False):
                 all(a["group"] < b["group"] for a, b in pairwise(series)), "group order"
             )
             for g in series:
-                validate(g)
                 require(
                     g["phase"] == "post"
                     and (g["training_seed"], g["arrival_seed"]) == key,
@@ -184,13 +193,18 @@ def _prepare(cells, endpoint, *, against=None, expected=None, isolated=False):
                 if against is not None:
                     family, level = regime.split("/")
                     require(
-                        endpoint == "state"
+                        endpoint in STATE
                         and family == ("independent" if arm else "node-correlated"),
                         "mechanism direction",
                     )
                     regime = level
                 signatures.add((g["dataset"], g["model"], regime, g["nodes"]))
-                identity = (g["tick"], g["layout_id"], g["offered"], g["weight"])
+                identity = (
+                    g.get("tick"),
+                    g.get("layout_id"),
+                    g["offered"],
+                    g["weight"],
+                )
                 require(
                     support.setdefault(idx, identity) == identity,
                     "unmatched layout or denominator",
@@ -237,7 +251,7 @@ def _missing(y, mass, total, endpoint):
     """Only bound omitted terms when their eligible mass is independently identified."""
     if mass is None or not total:
         return None
-    lower = 0 if endpoint == "state" else -mass
+    lower = 0 if endpoint in STATE else -mass
     return [(y + lower) / total, (y + mass) / total]
 
 
@@ -247,13 +261,42 @@ def _aggregate_bounds(grid):
     return [_mean(g["bounds"][i] for g in grid) for i in (0, 1)]
 
 
-def crossed(cells, endpoint="state", *, against=None, expected=None):
+def crossed(
+    cells, endpoint="state", *, against=None, expected=None, eligible_mass=None
+):
+    other = None if against is None else _validated(against)
+    return _crossed(
+        _validated(cells),
+        endpoint,
+        against=other,
+        expected=expected,
+        eligible_mass=eligible_mass,
+    )
+
+
+def _crossed(
+    cells,
+    endpoint="state",
+    *,
+    against=None,
+    expected=None,
+    eligible_mass=None,
+    resample=True,
+    catalog=None,
+):
     """One model, stream, schedule and regime. For RQ2 supply the independent comparison."""
     series, support, nodes = _prepare(
         cells, endpoint, against=against, expected=expected
     )
+    nodes = _node_count(nodes, catalog)
     groups = sorted(expected if expected is not None else support)
     out = _empty()
+    if eligible_mass is not None:
+        require(
+            set(eligible_mass) == set(groups)
+            and all(eligible_mass[i] == identity[3] for i, identity in support.items()),
+            "observed mass contradicts the directed layout",
+        )
     matrix = []
     for key, rows in series.items():
         missing = [g for g in groups if g not in rows]
@@ -272,8 +315,11 @@ def crossed(cells, endpoint="state", *, against=None, expected=None):
         if reason is None:
             matrix.append(ordered)
         known = None
-        if endpoint == "state" and nodes is not None:
-            known = len(missing) * nodes
+        if endpoint in STATE:
+            if nodes is not None:
+                known = len(missing) * nodes
+        elif eligible_mass is not None:
+            known = fsum(eligible_mass[g] for g in missing)
         elif all(g in support for g in missing):
             known = fsum(support[g][3] for g in missing)
         bounds = _missing(
@@ -288,6 +334,7 @@ def crossed(cells, endpoint="state", *, against=None, expected=None):
                 "arrival_seed": key[1],
                 "numerator": y,
                 "denominator": x,
+                "missing_mass": known,
                 "missing": missing,
                 "reason": reason,
                 "value": value,
@@ -295,8 +342,15 @@ def crossed(cells, endpoint="state", *, against=None, expected=None):
             }
         )
     if len(matrix) == len(GRID):
-        sample = next(iter(cells.values()))[0]
-        out.update(_bootstrap(matrix, groups, sample["schedule"] == "dense"))
+        if endpoint in PARTITION:
+            out.update(
+                point=_mean(r["value"] for r in out["grid"]), reason="descriptive"
+            )
+        else:
+            sample = cells[GRID[0]][0]
+            out.update(
+                _bootstrap(matrix, groups, sample["schedule"] == "dense", resample)
+            )
     else:
         out["bounds"] = _aggregate_bounds(out["grid"])
     return out
@@ -336,6 +390,40 @@ def _survey(records, design, residual, known=None):
     return ratios, totals, fsum(contributions)
 
 
+def _primary_mass(study, ds, sources):
+    """A directed target occupies one position and cannot mask a negative.
+
+    Even if every other contact at the tick has the same source and a
+    different destination in the sampled list, one competitor must remain.
+    """
+    if study.spec.get("id") != "AAI-A-1.0":
+        return None
+    (source,) = [r for r in sources if r["dataset"] == ds]
+    rule = study.spec["evaluation"]
+    require(
+        source["direction"] == "directed"
+        and rule["candidate_key"] == "development-query-v1"
+        and rule["max_negatives"] == 100
+        and int(source["test"]) == study.spec["streams"][ds]["test"],
+        "uncertified primary source",
+    )
+    width = min(rule["max_negatives"], int(source["destinations"]) - 1)
+    mass = {}
+    for g in study.primary:
+        if g["dataset"] == ds:
+            require(
+                0 < g["queries"] == g["contacts"] <= width
+                and g["group_index"] not in mass,
+                "cannot certify eligible mass",
+            )
+            mass[g["group_index"]] = g["queries"]
+    require(
+        sum(mass.values()) == study.spec["streams"][ds]["offered_queries"],
+        "primary coverage",
+    )
+    return mass
+
+
 def _directed_mass(study):
     """Establish CollegeMsg query mass without forecasts or sampled outcomes.
 
@@ -366,7 +454,29 @@ def _directed_mass(study):
     return {"full": full, "original": first, "tail": full - first}
 
 
+def _node_count(observed, known):
+    require(
+        known is None or observed is None or known == observed,
+        "wrong real-node catalog",
+    )
+    return known if known is not None else observed
+
+
 def isolated(cells, study, endpoint="state", *, known_denominator=None):
+    return _isolated(
+        _validated(cells), study, endpoint, known_denominator=known_denominator
+    )
+
+
+def _isolated(
+    cells,
+    study,
+    endpoint="state",
+    *,
+    known_denominator=None,
+    resample=True,
+    catalog=None,
+):
     """All three domains. Only certainty and sample positions carry survey weights."""
     ext = study.spec["diagnosis"]["extension"]
     primary = {
@@ -374,6 +484,7 @@ def isolated(cells, study, endpoint="state", *, known_denominator=None):
     }
     expected = {r["group_index"]: r["queries"] for r in study.extension}
     series, support, nodes = _prepare(cells, endpoint, expected=expected, isolated=True)
+    nodes = _node_count(nodes, catalog)
     for rows in cells.values():
         for g in rows:
             require(
@@ -414,7 +525,7 @@ def isolated(cells, study, endpoint="state", *, known_denominator=None):
         ("tail", stop, frame),
     ):
         known = (known_denominator or {}).get(domain)
-        if endpoint == "state" and nodes is not None:
+        if endpoint in STATE and nodes is not None:
             known = nodes * (hi - lo)
         out = _empty()
         out["population_denominator"] = known
@@ -428,11 +539,11 @@ def isolated(cells, study, endpoint="state", *, known_denominator=None):
             y = fsum(observed[g][0] / pi for g, (_, pi) in design.items())
             x = fsum(observed[g][1] / pi for g, (_, pi) in design.items())
             mass = None
-            if nodes is not None and endpoint == "state":
+            if nodes is not None and endpoint in STATE:
                 mass = fsum(nodes / design[g][1] for g in missing)
             elif directed is not None:
                 mass = fsum(expected[g] / design[g][1] for g in missing)
-            elif all(g in support for g in missing):
+            elif endpoint == "delta" and all(g in support for g in missing):
                 mass = fsum(support[g][3] / design[g][1] for g in missing)
             denominator = (
                 known if known is not None else (x + mass if mass is not None else None)
@@ -454,6 +565,7 @@ def isolated(cells, study, endpoint="state", *, known_denominator=None):
                     "reason": reason,
                     "numerator": y,
                     "denominator": denominator,
+                    "missing_mass": mass,
                     "value": None if reason else y / denominator,
                     "bounds": _missing(y, mass, denominator, endpoint),
                 }
@@ -462,18 +574,25 @@ def isolated(cells, study, endpoint="state", *, known_denominator=None):
             ratios, totals, var = _survey(records, design, residual, known)
             for record, (y, x), ratio in zip(out["grid"], totals, ratios, strict=True):
                 record.update(numerator=y, denominator=x, value=ratio)
-            out.update(
-                point=_mean(ratios), variance=var, reason=None, **_seed_checks(ratios)
-            )
+            out.update(point=_mean(ratios), variance=var, reason=None)
+            if endpoint in PARTITION:
+                out["reason"] = "descriptive"
+            else:
+                out.update(_seed_checks(ratios, resample))
         else:
             out["bounds"] = _aggregate_bounds(out["grid"])
         estimates[domain] = out
     return estimates
 
 
-def grids(study, series):
+def grids(study, series, sources=()):
+    checked = _validated(series)
+    yield from _grids(study, checked, sources, resample=True)
+
+
+def _grids(study, series, sources, *, resample):
     """Read verified post-score summaries keyed by plan.Unit. Exclude controls and auxiliaries."""
-    if not series:
+    if not series and study.spec.get("id") != "AAI-A-1.0":
         return
     spec = study.spec
     policy = spec["analysis"]
@@ -486,6 +605,25 @@ def grids(study, series):
         "unregistered uncertainty policy",
     )
     ext = spec["diagnosis"]["extension"]
+    catalogs = {}
+    if spec.get("id") == "AAI-A-1.0":
+        from .analysis import source_checks
+
+        source_checks(study, sources, (), ())
+        for row in sources:
+            ds = row["dataset"]
+            if ds not in spec["streams"]:
+                continue
+            # One person namespace in CollegeMsg. The other two maps
+            # allocate separate source and destination roles.
+            actors, targets = int(row["sources"]), int(row["destinations"])
+            require(
+                (row["src_role"] == row["dst_role"]) == (ds == "collegemsg"),
+                "catalog role mismatch",
+            )
+            if ds == "collegemsg":
+                require(actors == targets, "inconsistent shared roles")
+            catalogs[ds] = targets if ds == "collegemsg" else actors + targets
     registry = defaultdict(dict)
     for unit, groups in series.items():
         if (
@@ -509,30 +647,42 @@ def grids(study, series):
         original = {
             r["group_index"]: r["queries"] for r in study.primary if r["dataset"] == ds
         }
+        mass = _primary_mass(study, ds, sources)
+        policy_args = {"catalog": catalogs.get(ds), "resample": resample}
         identity = {"dataset": ds, "model": model, "domain": None}
         for regime in spec["diagnosis"]["regimes"]:
             data = registry[ds, model, regime, "original"]
             header = identity | {"regime": regime, "schedule": "original"}
-            for endpoint in ("state", "delta"):
+            for endpoint in (*STATE, "delta"):
                 yield (
                     header
                     | {"endpoint": endpoint}
-                    | crossed(data, endpoint, expected=original)
+                    | _crossed(
+                        data,
+                        endpoint,
+                        expected=original,
+                        eligible_mass=mass,
+                        **policy_args,
+                    )
                 )
             if regime.startswith("node-correlated/"):
                 lower = regime.replace("node-correlated", "independent")
                 contrast = regime.replace(
                     "node-correlated", "node-correlated-minus-independent"
                 )
-                yield (
-                    header
-                    | {"endpoint": "paired_state", "regime": contrast}
-                    | crossed(
-                        data,
-                        against=registry[ds, model, lower, "original"],
-                        expected=original,
+                for endpoint in STATE:
+                    yield (
+                        header
+                        | {"endpoint": "paired_" + endpoint, "regime": contrast}
+                        | _crossed(
+                            data,
+                            endpoint,
+                            against=registry[ds, model, lower, "original"],
+                            expected=original,
+                            eligible_mass=mass,
+                            **policy_args,
+                        )
                     )
-                )
             if (ds, model) != (ext["dataset"], ext["model"]):
                 continue
             children = registry[ds, model, regime, "isolated"]
@@ -543,12 +693,179 @@ def grids(study, series):
             }
             dense = registry[ds, model, regime, "dense"]
             union = {r["group_index"]: r["queries"] for r in study.extension}
-            for endpoint in ("state", "delta"):
+            for endpoint in (*STATE, "delta"):
                 label = header | {"endpoint": endpoint}
                 yield (
                     label
                     | {"schedule": "dense"}
-                    | crossed(dense, endpoint, expected=union)
+                    | _crossed(
+                        dense,
+                        endpoint,
+                        expected=union,
+                        eligible_mass=union if mass else None,
+                        **policy_args,
+                    )
                 )
-                for domain, estimate in isolated(combined, study, endpoint).items():
+                for domain, estimate in _isolated(
+                    combined, study, endpoint, **policy_args
+                ).items():
                     yield label | {"schedule": "isolated", "domain": domain} | estimate
+
+
+def _released(unit, row, catalogs):
+    """Reconstruct only aggregate operands. Private tick and layout checks precede release."""
+    groups = row["groups"]
+    for g in groups:
+        n = g["nodes"]
+        w = g["weight"]
+        require(
+            type(n) is int
+            and n > 0
+            and catalogs.setdefault(unit.dataset, n) == n
+            and all(
+                type(g[k]) is int and 0 <= g[k] <= n
+                for k in ("affected", *PARTITION, "lookup_support")
+            )
+            and g["incidence_only"] + g["other"] == g["affected"]
+            and g["overlap"] <= g["other"]
+            and g["state"] == g["affected"] / n
+            and (
+                0 <= g["lookup_count"] <= g["lookup_support"]
+                if g["lookup_support"]
+                else g["lookup_count"] is None
+            ),
+            "owner denominators or decomposition",
+        )
+        require(
+            w == g["eligible"] == g["offered"] > 0
+            and g["excluded"] == 0
+            and g["reason"] is None
+            and g["gains"] + g["losses"] == g["rank_changed"]
+            and g["rank_changed"] + g["unchanged"] == w
+            and g["rank_changed"] + g["score_only"] == g["score_changed"] <= w
+            and g["delta"] == g["delta_sum"] / w
+            and -1 <= g["delta"] <= 1
+            and isclose(g["D"] - g["CA"], g["delta"], abs_tol=2e-15, rel_tol=0),
+            "inconsistent directed query totals",
+        )
+    t = row["trace"]
+    if t:
+        require(
+            t["groups"] == len(groups)
+            and all(
+                t[k] == sum(g[k] for g in groups)
+                for k in (
+                    "affected",
+                    "nodes",
+                    *PARTITION,
+                    "eligible",
+                    "offered",
+                    "weight",
+                    "rank_changed",
+                    "score_changed",
+                    "changed_reads",
+                    "lookup_support",
+                )
+            )
+            and t["delta_sum"] == fsum(g["delta_sum"] for g in groups)
+            and t["state"] == t["affected"] / t["nodes"]
+            and all(t[k + "_fraction"] == t[k] / t["nodes"] for k in PARTITION)
+            and t["delta"] == t["delta_sum"] / t["weight"]
+            and all(
+                t[k + "_fraction"] == t[k] / t["eligible"]
+                for k in ("rank_changed", "score_changed")
+            )
+            and t["lookup_count"]
+            == (
+                sum(g["lookup_count"] or 0 for g in groups)
+                if t["lookup_support"]
+                else None
+            )
+            and t["lookup_fraction"]
+            == (
+                t["lookup_count"] / t["lookup_support"] if t["lookup_support"] else None
+            ),
+            "trace disagrees with released groups",
+        )
+    return [
+        dict(
+            (
+                (k, g[k])
+                for k in (
+                    "group",
+                    "affected",
+                    "nodes",
+                    *PARTITION,
+                    "offered",
+                    "weight",
+                    "delta_sum",
+                )
+            ),
+            dataset=unit.dataset,
+            model=unit.model,
+            regime=unit.regime,
+            schedule=unit.schedule,
+            training_seed=unit.training_seed,
+            arrival_seed=unit.arrival_seed,
+            phase="post",
+        )
+        for g in groups
+    ]
+
+
+def _check_interval(sample, lo, hi):
+    # Every certified position has strictly positive mass. Every draw is defined.
+    require(
+        sample["attempted"] == sample["defined"] == DRAWS
+        and sample["undefined"] == 0
+        and sample["reason"] is None
+        and type(sample["interval"]) is list
+        and len(sample["interval"]) == 2
+        and lo <= sample["interval"][0] <= sample["interval"][1] <= hi,
+        "contradictory interval support",
+    )
+
+
+def reconcile(study, units, tables, fragments, rows, sources):
+    """Check all coordinates, paired ratios, bounds and support without resampling."""
+    records, catalogs = {}, {}
+    for key, t in (tables | fragments).items():
+        u = units[key]
+        if (
+            u.family in ("original", "isolated", "dense")
+            and u.regime in study.spec["diagnosis"]["regimes"]
+        ):
+            require(
+                bool(t["trace"]) == (u.family != "isolated" and key in tables),
+                "trace support disagrees with observation status",
+            )
+            records[u] = _released(u, t, catalogs)
+    expected = _grids(study, records, sources, resample=False)
+    for actual, ref in zip(rows, expected, strict=True):
+        checked = actual.copy()
+        if ref["seed_only"] is not None:
+            lo = 0 if ref["endpoint"] == "state" else -1
+            # A normalized survey total may exceed unity when estimated query
+            # mass differs from the known frame mass. Seed draws remain convex.
+            values = [g["value"] for g in ref["grid"]]
+            _check_interval(
+                checked.pop("seed_only"),
+                nextafter(min(values), -inf),
+                nextafter(max(values), inf),
+            )
+            ref.pop("seed_only")
+            if ref["schedule"] == "original":
+                _check_interval(checked, lo, 1)
+                _check_interval(checked.pop("synchronized"), lo, 1)
+                for k in (
+                    "attempted",
+                    "defined",
+                    "undefined",
+                    "interval",
+                    "synchronized",
+                ):
+                    checked[k] = ref[k]
+        require(
+            digest(checked) == digest(ref),
+            "statistical grid disagrees with observations",
+        )

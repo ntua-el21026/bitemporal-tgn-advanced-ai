@@ -86,6 +86,12 @@ def panel_offsets(groups: int) -> tuple[int, int, int]:
     return 0, (groups - 16) // 2, groups - 16
 
 
+def _panel_actor_share(members):
+    """Part A v1.3 counts source occurrences in the entire directed panel."""
+    counts = Counter(src for _, src, _, _ in members)
+    return max(counts.values()) / len(members)
+
+
 def _panels(dataset, historical, params, counts, members):
     """Match the four historical observations per panel without regenerating marks."""
     design = historical["training_design"]
@@ -131,6 +137,7 @@ def _panels(dataset, historical, params, counts, members):
         _check(
             r["membership"] == _digest(members[offset])
             and r["n"] == sum(subset)
+            and r["max_actor_share"] == _panel_actor_share(members[offset])
             and r["max_tie_group"] == max(subset)
             and r["distinct_timestamps"] == 16,
             "Historical calibration panel membership mismatch",
@@ -607,7 +614,7 @@ def _one(name, storage, freeze, register, design, private):
                 saved["summary_sha256"] == _digest(saved["tables"]),
                 "Damaged summary cache",
             )
-            return saved["tables"]
+            return saved
     with closing(
         sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)
     ) as db:
@@ -616,11 +623,22 @@ def _one(name, storage, freeze, register, design, private):
     _check(
         _identity(database) == identity["database"], "Projection changed during read"
     )
-    _write(
-        cache,
-        dict(identity=identity, summary_sha256=_digest(result["tables"]), **result),
+    summary = dict(
+        identity=identity, summary_sha256=_digest(result["tables"]), **result
     )
-    return result["tables"]
+    _write(cache, summary)
+    return summary
+
+
+def source_design(root=Path("design")):
+    """The exact specification and raw schedule rows used by the N01 scan."""
+    spec = json.loads((root / "part-a.json").read_text())
+    _check(spec["id"] == "AAI-A-1.0", "Incompatible design")
+    design = {"spec": spec}
+    for key in ("original", "extension", "recovery"):
+        with (root / spec["files"][key]).open(encoding="utf-8") as f:
+            design["primary" if key == "original" else key] = list(csv.DictReader(f))
+    return design
 
 
 def main():
@@ -643,32 +661,46 @@ def main():
     private.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check(private.stat().st_mode & 0o077 == 0, "Private directory must be owner-only")
     output.mkdir(parents=True, exist_ok=True)
+    names = (*FRAMES, "email-eu", "googlelocal", "highschool2013")
+    commitments = {}
+    failures = dict.fromkeys(names, "refresh pending")
+
+    def index():
+        # A failed or interrupted scan cannot leave an older success in force.
+        _write(
+            private / "index.json",
+            {
+                "version": 2,
+                "design": "AAI-A-1.0",
+                "freeze_sha256": FREEZE,
+                "sources": [name + ".json" for name in commitments],
+                "missing_or_invalid": failures,
+                "summaries": commitments,
+            },
+        )
+
+    index()
     register = _pinned(freeze / "freeze.json", FREEZE)
-    spec = json.loads((args.design / "part-a.json").read_text())
-    _check(spec["id"] == "AAI-A-1.0", "Incompatible design")
-    design = {"spec": spec}
-    for key in ("original", "extension", "recovery"):
-        with (args.design / spec["files"][key]).open(encoding="utf-8") as f:
-            design["primary" if key == "original" else key] = list(csv.DictReader(f))
+    design = source_design(args.design)
     tables = {}
-    failures = {}
-    for name in (*FRAMES, "email-eu", "googlelocal", "highschool2013"):
+    for name in names:
         try:
-            records = _one(name, storage, freeze, register, design, private)
-        except (OSError, sqlite3.Error, ValueError, KeyError) as error:
+            summary = _one(name, storage, freeze, register, design, private)
+        except (
+            OSError,
+            sqlite3.Error,
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+        ) as error:
             failures[name] = str(error)
-            continue
-        for key, records_for_table in records.items():
-            tables.setdefault(key, []).extend(records_for_table)
-    _write(
-        private / "index.json",
-        {
-            "design": spec["id"],
-            "freeze_sha256": FREEZE,
-            "sources": [r["dataset"] + ".json" for r in tables.get("sources", [])],
-            "missing_or_invalid": failures,
-        },
-    )
+        else:
+            for key, records_for_table in summary["tables"].items():
+                tables.setdefault(key, []).extend(records_for_table)
+            commitments[name] = _digest(summary)
+            del failures[name]
+        index()
     if failures:
         raise SystemExit(
             f"Source projections withheld: {failures}. Unaffected summaries retained privately."

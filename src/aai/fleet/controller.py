@@ -16,7 +16,7 @@ from ..evidence import read
 from ..journal import Journal, atomic, encode, private_dir
 from ..lineage import digest, fields
 from ..plan import plan
-from ..recovery import gates
+from ..recovery import acceptance, gates
 from ..recovery.store import Store
 from . import budget, graph, transport
 
@@ -27,6 +27,7 @@ CREATE TABLE tasks(id PRIMARY KEY,state,generation,ready,remaining,release);
 CREATE TABLE attempts(token PRIMARY KEY,id,generation,lane,grant,started,expires,
     status,beat,receipt,output,reason,ended, UNIQUE(id,generation));
 CREATE UNIQUE INDEX one_live ON attempts(lane) WHERE ended IS NULL;
+CREATE TABLE recovery_publications(token PRIMARY KEY,signature BLOB NOT NULL);
 CREATE TABLE events(seq INTEGER PRIMARY KEY,at,event,detail);
 """
 
@@ -719,19 +720,36 @@ class Controller:
                 == 1,
                 "fenced",
             )
+            if self.graph[row["id"]]["exclusive"]:
+                acceptance.seal(self.db, self.journal, token)
             self.log(state, token=token, reason=detail)
 
     def publish(self, row, job):
+        # A duplicate notification may refer to a previously completed generation.
+        current = self.db.execute(
+            "select * from attempts where token=?", (row["token"],)
+        ).fetchone()
+        require(current is not None, "unknown publication")
+        if current["ended"] is not None:
+            return
+        require(
+            current["status"] == "publishing"
+            and current["receipt"] == row["receipt"]
+            and current["grant"] == row["grant"],
+            "stale publication",
+        )
         g = json.loads(row["grant"])
         t = g["task"]
         receipt = json.loads(row["receipt"])
         start = monotonic_ns()
         try:
             if t["exclusive"]:
-                size, output, retry = transport.recovery(self.root, job, g, self.ns)
+                size, output, retry = transport.recovery(
+                    self.root, job, g, self.ns, receipt
+                )
                 state = "disturbed" if retry else "accepted"
                 left = None
-                detail = None
+                detail = json.dumps(output["excluded"]) if output["excluded"] else None
             else:
                 size, output, failed = transport.diagnostic(
                     self.root, job, g, self.ns, self._reader(t)
@@ -786,6 +804,13 @@ class Controller:
             RuntimeError,
             OSError,
         ) as exc:
+            if (
+                t["exclusive"]
+                and isinstance(exc, OSError)
+                and not isinstance(exc, FileNotFoundError)
+            ):
+                # The durable receipt and generation stay in "publishing".
+                raise
             self.finish(
                 row,
                 "failed",
@@ -875,8 +900,11 @@ class Controller:
                         "update attempts set beat=?,expires=? where token=?",
                         (beat["at"], expiry, row["token"]),
                     )
-        if (job / "receipt").exists():
-            result = transport.receive(job / "receipt", link)
+        # A pre-expiry absence cannot justify fencing after the clock advances.
+        observed = time_ns()
+        exclusive = g["task"]["exclusive"]
+        if (job / "receipt").exists() and not (exclusive and (job / "fenced").exists()):
+            result = transport.receive(job / "receipt", link, timestamp=exclusive)
             fields(
                 result,
                 grant=digest(g),
@@ -884,7 +912,9 @@ class Controller:
                 generation=row["generation"],
             )
             require(row["started"] <= result["at"] <= time_ns(), "publication time")
-            if result["at"] <= expiry:
+            if exclusive:
+                require(row["started"] <= result["written_ns"], "stale receipt")
+            if max(result["at"], result.get("written_ns", 0)) <= expiry:
                 with self.db:
                     self.db.execute(
                         "update attempts set status='publishing',receipt=? where token=? and ended is null",
@@ -897,11 +927,25 @@ class Controller:
                     job,
                 )
                 return
-        if time_ns() >= expiry:
+        if observed >= expiry:
             # A lease never authorizes reuse of an unclosed clean block.
             transport.send(job / "fenced", link, {"token": row["token"]})
             if g["task"]["exclusive"]:
                 transport.retain_interruption(self.root, job, g, self.ns)
+                if (job / "receipt").exists():
+                    # Preserve a late receipt without admitting it.
+                    with self.db:
+                        self.db.execute(
+                            "update attempts set receipt=? where token=?",
+                            (
+                                encode(
+                                    transport.receive(
+                                        job / "receipt", link, timestamp=True
+                                    )
+                                ),
+                                row["token"],
+                            ),
+                        )
                 self.finish(
                     row, "failed", detail="expired timing reservation, excluded"
                 )

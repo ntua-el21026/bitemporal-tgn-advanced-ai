@@ -9,13 +9,14 @@ from collections import Counter
 from math import fsum
 
 from .design import require
-from .outcomes import ARMS, HEURISTICS, runs, stratify, trace, validate
+from .outcomes import ARMS, HEURISTICS, PARTITION, runs, stratify, trace, validate
 
 
 def _duration_table(post, scale):
     counts = Counter()
-    for r in runs(post, scale):
+    for r in runs(post, scale, decompose=True):
         counts[
+            r["measure"],
             r["first"],
             r["last"],
             r["decisions"],
@@ -33,6 +34,7 @@ def _duration_table(post, scale):
             else None,
         ] += 1
     keys = (
+        "measure",
         "first",
         "last",
         "decisions",
@@ -85,10 +87,14 @@ def _group(pre, post, gap):
         for k in (
             "group",
             "affected",
+            *PARTITION,
+            "lookup_count",
+            "lookup_support",
             "nodes",
             "exposed",
             "affected_exposed",
             "changed_reads",
+            "potential_changes",
             "current",
             "offered",
             "eligible",
@@ -106,6 +112,9 @@ def _group(pre, post, gap):
             "absent",
         )
     }
+    for k in ("historical_queries", "historical_terminal"):
+        if k in post:
+            row[k] = post[k]
     valid = [q for q in post["queries"] if q["reason"] is None]
     w = post["weight"]
     row.update(
@@ -163,7 +172,7 @@ def _group(pre, post, gap):
     return row
 
 
-def describe(series, scale, parent=None):
+def describe(series, scale, parent=None, *, partial=False):
     """For isolated requests, optional parent supplies the actual preceding decisions."""
     require(
         type(scale) is int and scale > 0 and series.post,
@@ -196,9 +205,11 @@ def describe(series, scale, parent=None):
             anchors.append(p["tick"])
         require(anchors == sorted(set(anchors)), "duplicate or disordered parent")
     result = {
-        "trace": {} if isolated else trace(series.post),
-        "strata": stratify(series.post, series.pre),
-        "runs": [] if isolated else _duration_table(series.post, scale),
+        "trace": {} if isolated or partial else trace(series.post),
+        "strata": [] if partial else stratify(series.post, series.pre),
+        "runs": []
+        if isolated
+        else _duration_table([*series.post, None] if partial else series.post, scale),
         "groups": [],
         "components": [],
         "intersections": [],
@@ -229,7 +240,7 @@ def describe(series, scale, parent=None):
                     row["applicable"] = post["applicable"][name]
                     row.update(post["errors"].get(name, {}))
                 result[table].append(row)
-    if not isolated:
+    if not isolated and not partial:
         summary = result["trace"]
         for method in HEURISTICS:
             key = method + "_minus_CA"

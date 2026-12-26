@@ -193,6 +193,34 @@ def prediction(query, scores):
     }
 
 
+def chronological_response(index, prefix, layout, vectors):
+    """Preserve score words, including signed zeros, and identities of eligible ties."""
+    rows = [
+        asdict(evaluate(query, scores))
+        for query, scores in zip(layout, vectors, strict=True)
+    ]
+    return canonical([index, prefix.hexdigest(), rows]).decode("utf-8")
+
+
+def compare_chronology(reference, group, history, layout, arms):
+    """Compare only after independent validation of physical inputs and arm histories."""
+    prefix = sha256()
+    for eid, tick, available in history:
+        require(tick == available, "delayed chronological operand")
+        prefix.update(struct.pack(">Qq", eid, tick))
+    vectors = arms["D"]["scores"]
+    require(
+        chronological_response(group, prefix, layout, vectors) == reference,
+        f"historical chronological response at group {group}",
+    )
+    words = canonical(vectors)
+    for name in ("CA", "CP", "CH"):
+        require(
+            canonical(arms[name]["scores"]) == words,
+            f"historical score words for {name} at group {group}",
+        )
+
+
 class AuthenticatedStream:
     """Hash the compressed wire bytes as gzip consumes them."""
 
@@ -209,19 +237,35 @@ class AuthenticatedStream:
 
 
 def read_predictions(
-    file, info: dict, events: tuple, catalog: tuple, expected: dict | None
+    file,
+    info: dict,
+    events: tuple,
+    catalog: tuple,
+    expected: dict | None,
+    *,
+    positions: tuple[int, ...] = (),
+    references: dict[int, str] | None = None,
 ):
     """Validate every query against the physical source and the pinned producer totals.
 
     The caller may omit expected totals only for newly generated examples.
     Return first-group score words for an independent restored continuation.
+    Release sparse reference operands only after full stream authentication.
     """
+    requested = set(positions)
+    require(
+        not references and (not positions or references is not None),
+        "reference destination",
+    )
+    retained = {}
+    prefix = sha256()
     wire = AuthenticatedStream(file)
     layouts, scores, first = sha256(), sha256(), sha256()
     values = array("d")
     groups = queries_seen = count = 0
     with gzip.GzipFile(fileobj=wire, mode="rb") as rows:
-        for _, requests in contexts(events, catalog):
+        for index, (group, requests) in enumerate(contexts(events, catalog)):
+            vectors = []
             groups += 1
             for query in requests:
                 line = rows.readline(1_000_000)
@@ -246,12 +290,21 @@ def read_predictions(
                 frame = canonical([query.query_id, vector, pred["rr"]]) + b"\n"
                 layouts.update(canonical(labels) + b"\n")
                 scores.update(frame)
+                if index in requested:
+                    vectors.append(vector)
                 if groups == 1:
                     first.update(frame)
                 queries_seen += 1
                 count += len(vector)
                 if pred["rr"] is not None:
                     values.append(query.weight * pred["rr"])
+            if index in requested:
+                retained[index] = chronological_response(
+                    index, prefix, requests, vectors
+                )
+            if requested:
+                for e in group:
+                    prefix.update(struct.pack(">Qq", e.eid, e.tick))
         require(groups > 0 and not rows.read(1), "unexpected or absent prediction rows")
     fields(info, sha256=wire.sha.hexdigest(), bytes=wire.size)
     denominator = float(len(values))
@@ -274,4 +327,7 @@ def read_predictions(
             digest(observed) == digest(expected),
             "changed chronological support or prediction evidence",
         )
+    require(tuple(retained) == positions, "incomplete chronological positions")
+    if references is not None:
+        references.update(retained)
     return observed, first.hexdigest()

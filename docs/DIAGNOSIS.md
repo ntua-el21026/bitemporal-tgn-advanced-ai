@@ -28,6 +28,8 @@ Order arrivals by availability tick and then stable event ID. The arrival order 
 
 For each mapping report marked fraction, realized delay quantiles, arrivals behind a later event, inversion count, displacement, source concentration, and realized clustering. Include both the full assigned suffix and decision-specific exposure with their denominators. A positive delay need not cause an inversion.
 
+The historical panel statistic `max_actor_share` divides the largest directed source count by **all** events in the panel. In the diagnostic assignment, `max_marked_source_share` divides the largest marked source count by the number marked. The concentration in F14 sums the squares of the marked source shares. Both marked-event statistics are undefined when no event is marked.
+
 ## 2. Original requests
 
 The [primary calendar](../design/primary.csv) lists every requested timestamp group. The test prefix has a cap equal to the ceiling of half the physical test count. Use the last complete group at or below it. All nonrequested events still enter the history when admissible. The exact request list is fixed independently of the model and delay assignment.
@@ -46,6 +48,8 @@ The ten pairs cross five trained predictors and five arrival seeds (7611–7615)
 
 For every diagnostic predictor retain a chronological run without delay and a zero-delay run that permutes only simultaneous events. Use the same draw rule with `[7611,["tie",event_id]]` as the secondary arrival key in the latter, retaining stable order on equal keys. The first control should agree with chronological replay. The second can reveal a genuine response to a permutation. A tie permutation is a separate intervention.
 
+A comparison of two current executions cannot exclude a shared implementation error. The historical evaluation reader saves the ordered responses for the original requests during its existing pass. At each common no-delay decision, including the final comparable request, check the ordered prefix, query identity, layout, mask, score words, signs, tied IDs, rank, and reciprocal rank. Require exact agreement on each arm. The dense chronological control repeats this check only at common positions. A failure withholds the affected evidence. The matched subset does not establish historical equivalence at unobserved decisions.
+
 ### Delay components
 
 On TGN/MOOC and TGN/Wikipedia, use training seed 27611, arrival seed 7611, and the node-correlated lower condition as the common anchor. Halve and double each of probability, depth, and window width separately. Scale probabilities as rational numbers. For tick parameters round down with a minimum of one tick. For the seventh contrast preserve the delay multiset inside each original window. Assign the delays in event-ID order to recipients sorted by the SHA-256 digest of compact JSON `[7611,window,event_id]`, then by event ID. These 14 contrasts have a single seed pair.
@@ -55,6 +59,12 @@ On TGN/MOOC and TGN/Wikipedia, use training seed 27611, arrival seed 7611, and t
 Use the same two TGN pairs and seed pair under higher node-correlated delay. Inspect requests in chronological order. Within the canonically ordered available suffix, scan adjacent pairs backward, reserving at least eight later operations. Search equal-time pairs before different-time pairs, separately. In each class retain the first pair and the first nonoverlapping pair with the opposite shared-endpoint status. Stop at the first qualifying pair of examples. If none exists, report the missing exposure.
 
 Run the chronological sequence and two single-swap branches. Keep membership, features, clocks, weights, starting random state, query, and subsequent operations fixed. Trace both executions immediately after each intervention, after eight operations, and at the decision. Record changed reads, writes, pending messages, evictions, and the first changed score or rank. Distinct endpoints alone do not prove independence. Inspect shared counters, random streams, and indirect dependencies. Retain separate constructed positive, independent negative, and discarded-branch isolation controls. An unexplained change in a genuinely independent control invalidates that mechanism claim.
+
+**Access evidence.** The first operation with a changed input can have several differing coordinates. Report them jointly. The field list has no temporal order. Separate global cursor reads, owner inputs, and maintenance of bounded rows. Potential conflicts identify addresses that may interact. Actual read and write sets identify operations. A write can preserve a value. Compare each store before and after the operation and compare outputs of matched events across paths.
+
+TGN and DyRep write the incoming message role before reading the two stores. A replaced old value is absent from the message inputs. Record the incoming and retained roles that enter aggregation and the entries selected by the native reducer. Report retrieval at the relevant operation. DyRep consults attention during an update and scores from memory. JODIE reads role-specific state and has no neighborhood lookup. TGAT and DyGFormer use sorted history indexes, so a change at an indexed address need not change the selected events.
+
+F12 compares ordered rows at matched cuts. Within each owner, compare the relative order of common physical interaction and peer pairs, preserving multiplicity. Distinguish lost incidences from peers that disappear entirely and from evictions observed during insertion on each path. The message comparison counts changed owners by source and destination store. A changed retrieval, a changed score vector, and a changed rank are separate observations.
 
 ### Candidate sensitivity
 

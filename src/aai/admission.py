@@ -24,6 +24,7 @@ from typing import Any
 from .design import read_design, require
 from .evidence import read, save
 from .lineage import digest, fields, numerical_class
+from .plan import Unit, positions
 from .readback import (
     Event,
     canonical,
@@ -52,6 +53,7 @@ class Case:
     key: str
     namespace: str
     role: str
+    chronology: tuple[str, ...]
 
 
 # The guard is local to the reader. A copied object or locally rehashed JSON
@@ -171,12 +173,27 @@ def _probe(op, events, catalog, expected_first, continuation=None):
     return {"initial": live, "post_score": history, "terminal": a.identity()}
 
 
-def _issue(namespace, role, ident, op, events, warm, catalog, proof, study):
+def _original(study, ident, namespace):
+    unit = Unit(*ident, None, "no_delay", "controls")
+    return positions(study, unit, development=namespace == "development")
+
+
+def _issue(
+    namespace, role, ident, op, events, warm, catalog, proof, study, chronology=()
+):
     ds, model, seed = ident
     require(
         ident in study.roster(role) and role in ("diagnosis", "recovery"),
         "undeclared member",
     )
+    if role == "diagnosis":
+        require(
+            type(chronology) is tuple
+            and len(chronology) == len(_original(study, ident, namespace))
+            and all(type(row) is str for row in chronology)
+            and digest(chronology) == proof["chronological"],
+            "unbound historical reference operands",
+        )
     decision = {
         "schema": "aai-admission-v1",
         "design": study.spec["id"],
@@ -203,6 +220,7 @@ def _issue(namespace, role, ident, op, events, warm, catalog, proof, study):
         key,
         namespace,
         role,
+        chronology,
     )
     _issued[case] = (
         key,
@@ -210,6 +228,7 @@ def _issue(namespace, role, ident, op, events, warm, catalog, proof, study):
         id(events),
         id(warm),
         id(catalog),
+        id(chronology),
         op.nodes,
         role,
         namespace,
@@ -228,6 +247,7 @@ def verify_case(case: Case):
             id(case.events),
             id(case.warmup),
             id(case.catalog),
+            id(case.chronology),
             case.nodes,
             case.role,
             case.namespace,
@@ -315,8 +335,19 @@ def generated(
     require(op.identity() == initial, "generated reference altered warm state")
     info = {"sha256": sha256(output.getbuffer()).hexdigest(), "bytes": output.tell()}
     output.seek(0)
-    metrics, first = read_predictions(output, info, events, catalog, None)
+    references = {}
+    metrics, first = read_predictions(
+        output,
+        info,
+        events,
+        catalog,
+        None,
+        positions=_original(study, ident, "development"),
+        references=references,
+    )
+    chronology = tuple(references.values())
     proof = {
+        "chronological": digest(chronology),
         "runtime": runtime,
         "initial_state": state,
         "weights": op.weights_hash,
@@ -330,7 +361,9 @@ def generated(
         "evaluator": digest(metrics),
         "live": _probe(op, events, catalog, first),
     }
-    return _issue("development", role, ident, op, events, warm, catalog, proof, study)
+    return _issue(
+        "development", role, ident, op, events, warm, catalog, proof, study, chronology
+    )
 
 
 def _production(private: Path, ident: Member, role: str):
@@ -381,16 +414,26 @@ def _production(private: Path, ident: Member, role: str):
     )
     warm, events, catalog = population(target, docs["population"]["features"], op)
     entry = item["files"]["pcore"]["rows"]
+    references = {}
     with Path(entry["paths"][0]).open("rb") as file:
         metrics, first = read_predictions(
-            file, docs["pcore"]["rows"], events, catalog, docs["pcore"]["metrics"]
+            file,
+            docs["pcore"]["rows"],
+            events,
+            catalog,
+            docs["pcore"]["metrics"],
+            positions=_original(index.study, ident, "production"),
+            references=references,
         )
+    chronology = tuple(references.values())
     proof = {
+        "chronological": digest(chronology),
         "clock": clock,
         "target": target.identity,
         "sources": target.sources,
         "runtime": runtime,
         "database": target.stream.data["processed_sha256"],
+        "source_summary": digest(target.stream.source),
         "freeze": target.freeze,
         "feature_transform": state["feature_transform_id"],
         "warmup": state["warmup"]["ordered_ids_sha256"],
@@ -407,7 +450,16 @@ def _production(private: Path, ident: Member, role: str):
     }
     require(require_clock(private) == clock, "clock changed during qualification")
     return _issue(
-        "production", role, ident, op, events, warm, catalog, proof, index.study
+        "production",
+        role,
+        ident,
+        op,
+        events,
+        warm,
+        catalog,
+        proof,
+        index.study,
+        chronology,
     )
 
 

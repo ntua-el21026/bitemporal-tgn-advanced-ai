@@ -25,14 +25,20 @@ def send(path, secret, row):
     atomic(path, hmac.digest(secret, data, "sha256") + data)
 
 
-def receive(path, secret):
+def receive(path, secret, *, timestamp=False):
     require(not path.is_symlink() and path.is_file(), "invalid handoff")
-    raw = path.read_bytes()
+    with path.open("rb") as stream:
+        raw = stream.read()
+        stamp = os.fstat(stream.fileno())
     require(
         hmac.compare_digest(raw[:32], hmac.digest(secret, raw[32:], "sha256")),
         "handoff signature",
     )
-    return json.loads(raw[32:])
+    result = json.loads(raw[32:])
+    if timestamp:
+        # The write time can belong to a staging file before its atomic rename.
+        result["written_ns"] = max(stamp.st_ctime_ns, stamp.st_mtime_ns)
+    return result
 
 
 def secure(path, base):
@@ -287,7 +293,7 @@ def diagnostic(root, job, grant, namespace, reader):
     return count, successful, rejected
 
 
-def recovery(root, job, grant, namespace):
+def recovery(root, job, grant, namespace, receipt):
     """Only controller-side verification can accept a replicate or authorize replacement."""
     source, target = Store(job, namespace), Store(root, namespace)
     t = grant["task"]
@@ -302,14 +308,15 @@ def recovery(root, job, grant, namespace):
     paths = commands._locations(target, key)
     if paths and not target.has(paths[-1] + "/end"):
         commands.reconcile(target, key)
-    rows = commands.verify(target, key)
+    rows = commands.proposed(target, grant, receipt)
     require(rows, "missing attempt")
     index = max(r["block_attempt"] for r in rows)
     last = [r for r in rows if r["block_attempt"] == index]
     require(
         [r["slot"] for r in last] == t["groups"]
         and all(
-            r["stratum"] == grant["stratum"]
+            r["publication"] == "provisional"
+            and r["stratum"] == grant["stratum"]
             and r["release"] == grant["release"]
             and r["decision"] == grant["decision"]
             for r in last
@@ -327,18 +334,36 @@ def recovery(root, job, grant, namespace):
             for r in last
         )
     )
+    # Commit a closed block's disposition even if one policy intrinsically
+    # failed. Only its individually verified slots can form matched pairs.
     valid = all(
-        r["eligible"] or r["status"] == "unsupported" and t["family"] == "native"
+        r["block_valid"] and r["attempted_position"] == r["actual_position"]
         for r in last
     )
-    require(retry or valid, "; ".join(str(r["reason"]) for r in last))
-    return count, {r["slot"]: r["attempt"] for r in last}, retry
+    require(retry or valid, ", ".join(str(r["reason"]) for r in last))
+    return (
+        count,
+        {
+            "attempts": {r["slot"]: r["attempt"] for r in last},
+            "block": last[0]["block_id"],
+            "reservation": last[0]["reservation"],
+            "eligible": [r["slot"] for r in last if r["would_qualify"]],
+            "excluded": {
+                r["slot"]: r["reason"] for r in last if not r["would_qualify"]
+            },
+        },
+        retry,
+    )
 
 
 def retain_interruption(root, job, grant, namespace):
     """Preserve expired work, including tickets and incomplete audit streams."""
     source, target = Store(job, namespace), Store(root, namespace)
     key = grant["task"]["key"]
+    ref = "references/" + key.split("/")[0]
+    if not target.has(ref):
+        for prefix in (ref + ".groups", ref):
+            tree(source, target, prefix)
     for prefix in ("attempts/" + key, "cost", "preflight"):
         tree(source, target, prefix)
     commands.reconcile(target, key)

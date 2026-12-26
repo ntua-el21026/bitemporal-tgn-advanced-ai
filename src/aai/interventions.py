@@ -4,13 +4,14 @@ The positions follow Peppas, Part A v1.3. Only the acquisition functions
 call a model. Readers reconstruct effects from private paired observations.
 """
 
+from collections import Counter, defaultdict
 from dataclasses import asdict, replace
 from statistics import fmean
 
 from .assignment import words
 from .design import require
 from .evaluation import evaluate, in_band
-from .exposure import compare_state, dependency, read_fields
+from .exposure import compare_state, dependency, retrieval_sets
 from .lineage import digest
 from .outcomes import reduce_probe
 
@@ -324,7 +325,91 @@ def swaps(case, frame, group, available):
     return result
 
 
-def _verify_path(path, tail, layout):
+def _verify_update(step, event, events):
+    """Check the TGN witness against the retained physical and native records."""
+    src, dst = event.src, event.dst
+    endpoints = sorted({src, dst})
+    before, after = step["before"], step["after"]
+    require(
+        step["capacity"] == 10 and not step["retrieved"] and not step["lookups"],
+        "unexpected TGN insertion",
+    )
+    reads = defaultdict(set)
+    reads["-1"].add("cursor")
+    writes = {"-1": {"cursor"}}
+    overwritten, maintenance, evictions, expected = [], {}, {}, []
+    for n in endpoints:
+        key = str(n)
+        a, b = before[key], after[key]
+        writes[key] = {"memory", "clock", "neighbors", "indexes", "incidence"}
+        reads[key].update(("memory", "clock"))
+        width = 1 + (src == dst)
+        copied = {k: a[k][: 10 - width] for k in ("neighbors", "indexes")}
+        maintenance[key] = copied
+        require(
+            b["incidence"] == a["incidence"] + [event.eid] * width
+            and b["neighbors"] == [event.eid] * width + copied["neighbors"]
+            and b["indexes"] == [dst if n == src else src] * width + copied["indexes"],
+            "inconsistent neighborhood insertion",
+        )
+        lost = Counter(a["neighbors"]) - Counter(b["neighbors"])
+        if lost:
+            evictions[key] = list(lost.elements())
+    for slot, (role, current) in enumerate((("source", src), ("destination", dst))):
+        for n in endpoints:
+            key = str(n)
+            old = before[key]["messages"][slot]
+            incoming = current == n
+            identity = event.eid if incoming else old
+            require(after[key]["messages"][slot] == identity, "role store transition")
+            if incoming:
+                writes[key].add("messages." + role)
+                if old != -1:
+                    overwritten.append({"owner": n, "role": role, "event": old})
+            elif old != -1:
+                reads[key].add("messages." + role)
+            if identity != -1:
+                expected.append(
+                    (n, role, identity, "incoming" if incoming else "retained")
+                )
+    rows = step["message_inputs"]
+    for row, fields in zip(rows, expected, strict=True):
+        n, role, identity, _origin = fields
+        require(
+            (row["owner"], row["role"], row["event"], row["origin"]) == fields
+            and type(row["selected"]) is bool,
+            "misattributed role input",
+        )
+        if identity in events:
+            e = events[identity]
+            pair = (e.src, e.dst) if role == "source" else (e.dst, e.src)
+            require(
+                (n, row["peer"]) == pair and row["tick"] == e.tick,
+                "wrong message value",
+            )
+        reads[str(row["peer"])].add("memory")
+    for n in endpoints:
+        group = [r for r in rows if r["owner"] == n]
+        latest = max(r["tick"] for r in group)
+        require(
+            [r["tick"] for r in group if r["selected"]] == [latest]
+            and after[str(n)]["clock"] == latest,
+            "inconsistent native aggregation",
+        )
+    require(
+        step["components"] == {k: sorted(v) for k, v in reads.items()}
+        and step["reads"] == sorted(int(k) for k in reads if k != "-1")
+        and step["write_fields"] == {k: sorted(v) for k, v in writes.items()}
+        and step["overwritten"] == overwritten
+        and step["maintenance"] == maintenance
+        and step["evicted"] == evictions
+        and step["potential_messages"]
+        == {str(n): ["messages.destination", "messages.source"] for n in endpoints},
+        "incorrect intervention access witness",
+    )
+
+
+def _verify_path(path, tail, layout, events):
     require(
         [entry[0] for entry in path["trace"]] == [e.eid for e in tail]
         and set(path["cuts"]) == {"2", "10", str(len(tail))},
@@ -339,6 +424,7 @@ def _verify_path(path, tail, layout):
             and step["before"]["-1"]["cursor"] + 1 == step["after"]["-1"]["cursor"],
             "changed intervention random stream or update",
         )
+        _verify_update(step, e, events)
         for owner, value in step["before"].items():
             if owner in previous:
                 require(previous[owner] == value, "broken update continuation")
@@ -353,23 +439,105 @@ def _verify_path(path, tail, layout):
             )
             for q, a in zip(layout, cut["answers"], strict=True):
                 _check_answer(q, a)
+                expected = {
+                    str(n): cut["state"][str(n)]["neighbors"]
+                    for n in {q.input.source, *q.input.candidates}
+                }
+                support, _ = retrieval_sets(a["access"], a["access"])
+                require(
+                    support == expected.keys()
+                    and a["access"]["retrieved"]
+                    == {k: v for k, v in expected.items() if v},
+                    "unverified intervention retrieval",
+                )
     return initial
 
 
-def _owner_read(reference, branch):
-    """Retain the first owner read separately from changes in the global cursor."""
-    base = dict(reference)
-    for j, (eid, right) in enumerate(branch):
-        left = base[eid]
-        a, b = read_fields(left), read_fields(right)
-        for owner, field in sorted(a | b):
-            if owner == "-1":
-                continue
-            if (owner, field) not in a & b or left["before"][owner][field] != right[
-                "before"
-            ][owner][field]:
-                return field, max(0, j - 1)
-    return "none", None
+def _retained(sequence, common):
+    counts = common.copy()
+    for entry in sequence:
+        if counts[entry]:
+            counts[entry] -= 1
+            yield entry
+
+
+def neighborhood_changes(reference, branch):
+    """Count owners and lost incidences separately, including self contacts.
+
+    Movement induced solely by an insertion or deletion is not a change of
+    relative order. A physical interaction can leave while its peer remains.
+    """
+    counts = dict.fromkeys(
+        (
+            "ordered_changed",
+            "reordered",
+            "removed",
+            "removals",
+            "peer_removals",
+            "source_messages",
+            "destination_messages",
+        ),
+        0,
+    )
+    require(reference.keys() == branch.keys(), "unaligned intervention owners")
+    for owner, a in reference.items():
+        if owner == "-1":
+            continue
+        b = branch[owner]
+        for j, field in enumerate(("source_messages", "destination_messages")):
+            counts[field] += a["messages"][j] != b["messages"][j]
+        x, y = [
+            list(zip(row["neighbors"], row["indexes"], strict=True)) for row in (a, b)
+        ]
+        if x == y:
+            continue
+        counts["ordered_changed"] += 1
+        left, right = Counter(x), Counter(y)
+        common = left & right
+        counts["reordered"] += list(_retained(x, common)) != list(_retained(y, common))
+        lost = (left - right).total()
+        counts["removed"] += lost > 0
+        counts["removals"] += lost
+        counts["peer_removals"] += len(set(a["indexes"]) - set(b["indexes"]))
+    return counts
+
+
+def _access_summary(data, base, branch):
+    row = {}
+    for key, prefix in (
+        ("first_changed_read", "first"),
+        ("first_owner_read", "first_owner"),
+        ("first_global_read", "first_global"),
+        ("first_maintenance_read", "first_maintenance"),
+    ):
+        witness = data[key]
+        row[prefix + "_read"] = witness["fields"] if witness else []
+        row[prefix + ("_read_after" if prefix == "first" else "_after")] = (
+            witness["after"] if witness else None
+        )
+    messages = [r for _, step in branch for r in step["message_inputs"]]
+    retained = [r for r in messages if r["origin"] == "retained"]
+
+    def evictions(path):
+        return sum(len(v) for _, s in path for v in s["evicted"].values())
+
+    return row | {
+        "conflicts": len(data["conflicts"]),
+        "owner_conflicts": sum(owner != "-1" for owner, _ in data["conflicts"]),
+        "potential_conflicts": len(data["potential_conflicts"]),
+        "changed_writes": len(data["changed_writes"]),
+        "owner_changed_writes": sum(r["owner"] != -1 for r in data["changed_writes"]),
+        "owner_storage_changes": data["owner_storage_changes"],
+        "access_affected": len(data["affected_owners"]),
+        "storage_changes": data["storage_changes"],
+        "overwritten": sum(len(step["overwritten"]) for _, step in branch),
+        "message_inputs": len(messages),
+        "retained_messages": len(retained),
+        "selected_retained": sum(r["selected"] for r in retained),
+        "replacements": len(data["replacements"]),
+        "evictions": evictions(branch),
+        "base_evictions": evictions(base),
+    }
 
 
 def _swap_rows(result, frame, group, available, positions):
@@ -379,14 +547,15 @@ def _swap_rows(result, frame, group, available, positions):
         and result["history"] == words(available),
         "intervention input",
     )
+    events = {e.eid: e for e in available}
     rows = []
     for i, pair in zip(positions, result["pairs"], strict=True):
         require(pair["position"] == i, "selection changed")
         tail = list(available[i:])
         base, branch = pair["base"], pair["branch"]
-        initial = _verify_path(base, tail, layout)
+        initial = _verify_path(base, tail, layout, events)
         tail[0], tail[1] = tail[1], tail[0]
-        other = _verify_path(branch, tail, layout)
+        other = _verify_path(branch, tail, layout, events)
         require(
             all(initial[k] == other[k] for k in initial.keys() & other.keys()),
             "intervention roots differ",
@@ -403,8 +572,12 @@ def _swap_rows(result, frame, group, available, positions):
             divergence = compare_state(
                 right["state"], left["state"], result["nodes"], "M1"
             )
+            changed, support = set(), set()
             different = moved = eligible = 0
             for a, b in zip(left["answers"], right["answers"], strict=True):
+                owners, changed_owners = retrieval_sets(a["access"], b["access"])
+                support.update(owners)
+                changed.update(changed_owners)
                 different += digest(a["scores"]) != digest(b["scores"])
                 if a["outcome"]["reason"] is None:
                     eligible += 1
@@ -413,16 +586,6 @@ def _swap_rows(result, frame, group, available, positions):
                 first_score = phase
             if moved and first_rank is None:
                 first_rank = phase
-            first = data["first_changed_read"]
-            field, after = _owner_read(base["trace"][:n], branch["trace"][:n])
-            count = next(
-                (
-                    max(0, j - 1)
-                    for j, (eid, _) in enumerate(branch["trace"][:n])
-                    if first and first["event"] == eid
-                ),
-                None,
-            )
             branch_rows.append(
                 {
                     "dataset": frame.unit.dataset,
@@ -433,20 +596,14 @@ def _swap_rows(result, frame, group, available, positions):
                     "checkpoint": phase,
                     "nodes": result["nodes"],
                     "affected": divergence["affected"],
-                    "first_read": first["field"] if first else "none",
-                    "first_read_after": count,
-                    "first_owner_read": field,
-                    "first_owner_after": after,
+                    "incidence_only": divergence["incidence_only"],
+                    "other": divergence["other"],
+                    "overlap": divergence["overlap"],
+                    **_access_summary(data, base["trace"][:n], branch["trace"][:n]),
+                    **neighborhood_changes(left["state"], right["state"]),
                     "message_changes": divergence["components"]["messages"],
-                    "displaced_neighbors": divergence["components"]["neighbors"],
-                    "conflicts": len(data["conflicts"]),
-                    "changed_writes": len(data["changed_writes"]),
-                    "replacements": len(data["replacements"]),
-                    "evictions": sum(
-                        len(v)
-                        for _, s in branch["trace"][:n]
-                        for v in s["evicted"].values()
-                    ),
+                    "retrieval_support": len(support),
+                    "retrieval_changes": len(changed) if support else None,
                     "offered": len(layout),
                     "eligible": eligible,
                     "score_changed": different,

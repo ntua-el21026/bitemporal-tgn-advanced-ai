@@ -4,6 +4,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from ..design import require
 from .graph import TemporalGraphOperator
 from .jodie import JodieOperator
 
@@ -100,7 +101,7 @@ def dependencies(op, *, event=None, query=None, lookups=()):
         for n in ids:
             fields[n].add("memory")
             if update:
-                fields[n].update(("messages", "clock", "neighbors", "indexes"))
+                fields[n].add("clock")
             # DyRep consumes the attention frame when updating. TGN does so when scoring.
             if update == op.dyrep:
                 fields[n].update(("neighbors", "indexes"))
@@ -109,11 +110,12 @@ def dependencies(op, *, event=None, query=None, lookups=()):
                     fields[peer].update(("memory", "clock"))
             if update:
                 # The new role message replaces the old one before the two stores are read.
-                for attr, current in (
-                    (op.pending_src, event.src),
-                    (op.pending_dst, event.dst),
+                for role, attr, current in (
+                    ("source", op.pending_src, event.src),
+                    ("destination", op.pending_dst, event.dst),
                 ):
                     if n != current and n in attr:
+                        fields[n].add("messages." + role)
                         old = op.events[attr[n]]
                         fields[old.src].add("memory")
                         fields[old.dst].add("memory")
@@ -141,3 +143,63 @@ def dependencies(op, *, event=None, query=None, lookups=()):
         "retrieved": dict(retrieved),
         "lookups": list(lookups),
     }
+
+
+def update_witness(op, event, trace):
+    """Distinguish addresses written from pre-existing values actually used.
+
+    The native singleton insertion copies up to K - width live incidences.
+    These copies maintain the loader independently of attention or recurrence.
+    """
+    writes = {n: {"incidence"} for n in trace["writes"]}
+    writes[-1] = {"cursor"}
+    for owner in trace["writes"]:
+        if isinstance(op, (TemporalGraphOperator, JodieOperator)):
+            writes[owner].update(("memory", "clock"))
+        if not isinstance(op, JodieOperator):
+            writes[owner].update(("neighbors", "indexes"))
+    if isinstance(op, JodieOperator):
+        writes[event.src].add("previous_item")
+    if isinstance(op, TemporalGraphOperator):
+        overwritten = []
+        maintenance = {}
+        capacity = op.loader.size
+        width = min(capacity, 1 + (event.src == event.dst))
+        for owner in trace["writes"]:
+            before = trace["before"][str(owner)]
+            maintenance[str(owner)] = {
+                name: before[name][: capacity - width]
+                for name in ("neighbors", "indexes")
+            }
+        for j, (role, current) in enumerate(
+            (("source", event.src), ("destination", event.dst))
+        ):
+            writes[current].add("messages." + role)
+            old = trace["before"][str(current)]["messages"][j]
+            if old != -1:
+                overwritten.append({"owner": current, "role": role, "event": old})
+        retained = {
+            (str(row["owner"]), "messages." + row["role"])
+            for row in trace["message_inputs"]
+            if row["origin"] == "retained"
+        }
+        require(
+            retained
+            == {
+                (owner, field)
+                for owner, fields in trace["components"].items()
+                for field in fields
+                if field.startswith("messages.")
+            },
+            "native role consumption differs from the semantic read set",
+        )
+        trace.update(
+            maintenance=maintenance,
+            capacity=capacity,
+            overwritten=overwritten,
+            potential_messages={
+                str(n): ["messages.destination", "messages.source"]
+                for n in trace["writes"]
+            },
+        )
+    trace["write_fields"] = {str(n): sorted(names) for n, names in writes.items()}

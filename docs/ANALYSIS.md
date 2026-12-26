@@ -28,6 +28,20 @@ An owner contributes at most once to the union at each decision. Show component 
 
 On continuous paths report runs of observed disagreement, elapsed event time, intervening events, and observed reads and writes. A transition between checks is interval-censored. A discrepancy at the first or last observation is left- or right-censored. A missing check breaks the run. Two positive observations may conceal recovery and renewed divergence.
 
+### Supplementary decomposition registered December 26, 2026
+
+Before any trained delay observation, define $I_g$ as owners whose physical incidence sequence differs, including either JODIE role. Let $O_g$ contain owners with at least one other differing applicable field. The latter includes the original per-query ordered retrieval comparison whenever applicable. For each group report
+
+$$
+|I_g\cup O_g|=|I_g\setminus O_g|+|O_g|,\qquad |I_g\cap O_g|\le |O_g|.
+$$
+
+The intersection describes overlap and contributes no extra term. Check the equality in integer counts before dividing each term by the same real-node denominator. Sum counts over decisions for a continuous trace. Carry all three components through the same complete seed positions and the same correlated-minus-independent pairing as $E$. Use the registered domains and inclusion weights for isolated descriptions. These are descriptive decompositions without additional bootstrap intervals or tests. The primary fraction, its paired contrast, and their uncertainty calculations remain fixed.
+
+The incidence record preserves application order after an identical suffix. Other fields can enter future computations, but some stored differences are never used. Report the changed and applicable counts for each field. In addition to the registered retrieval comparison, compare ordered lookups with their separate cutoff boundaries. Count each queried owner once per decision over the union of both arms' lookup supports. For each eligible query count changes of the entire score vector and of the exact rank separately. These denominators differ from node visits. A missing component or an empty lookup support has no discrepancy rate.
+
+Tabulate separate runs for the union, incidence alone, other fields, their overlap, and differing ordered lookups. A run of incidence alone can end because another field changes. A run of lookup discrepancies cannot extend through an unqueried owner. Only adjacent supported observations bracket a transition. A verified continuous prefix that ends before its scheduled last observation ends at a gap, with no return interval. Count the observed span only. Isolated children have no joint duration.
+
 ## 3. Mechanisms and associations
 
 For RQ2 subtract the independent result from the node-correlated result at the same nominal intensity and seed pair. Keep all 25 paired contrasts, including cases with no inversion. Describe realized disorder, shared endpoints, active-window concentration, history differences, and activity measured during warmup. The assignment contrast allows the available set to change across assignments. Only the controlled swaps hold event membership and subsequent operations fixed.
@@ -43,6 +57,12 @@ Use the ordered eligible destination catalog under the original zero-based mappi
 `["development-query-v1",event_id,"forward",source_index,target_index,decision_tick]`.
 
 Draw up to 100 indices without replacement from the remaining sorted pool. Prepend the target, shuffle with the same generator, and score in consecutive chunks of 32 with the final partial chunk preserved. Keep the original interpreter and candidate order for reproduction. The predictor receives no target indicator, event label, or current edge attributes. After scoring, mask other simultaneous positives for the same source. Keep the target. Exclude a query with no eligible negative and record the reason.
+
+### Eligible weight before observing any outcome
+
+At each of the 48 original positions the group has $q$ physical events and $q$ directed, unit-weight targets. For a destination catalog of size $D$, the negative layout contains $m=\min(100,D-1)$ distinct IDs. At most $q-1$ can be other positives for this source at this tick. Repeated targets only reduce the number masked. The [registered groups](../design/primary.csv) have $q\le4$ and the [catalogs](DATA.md) have $m\ge96$, leaving at least 93 competitors. The eligible group weight is therefore $q$ even if that group is missing at every seed pair. Check the observed query identities, layouts, and masks during readback and reject contradictory weights.
+
+For observed signed sum $y$, observed weight $x$, and separately identified missing weight $u$, the trace bounds are $[(y-u)/(x+u),(y+u)/(x+u)]$. For a single state fraction replace the lower numerator by $y$. For a paired difference use the signed rule and count a missing pair once. Average bounds with equal weight across the 25 positions. Withhold the point and interval when any required contribution is missing. A bound imputes no observation.
 
 ### Primary contrast
 

@@ -6,6 +6,7 @@ from typing import ClassVar
 import torch
 
 from .common import Operator, integer_tick
+from .message_trace import constructed
 from .tgb.decoder import LinkPredictor
 from .tgb.dyrep_memory import DyRepMemory
 from .tgb.emb_module import GraphAttentionEmbedding
@@ -30,6 +31,11 @@ def _check_message(row, count, width, device):
 
 
 class _EmptyRoleStores:
+    def _compute_msg(self, n_id, msg_store, msg_module, *args, **kwargs):
+        result = super()._compute_msg(n_id, msg_store, msg_module, *args, **kwargs)
+        constructed(self, msg_store, result)
+        return result
+
     def _reset_message_store(self):
         # The native empty stores already share these two zero-element tensors.
         # Their tuple is immutable; replacing any mapping entry stays role-local.

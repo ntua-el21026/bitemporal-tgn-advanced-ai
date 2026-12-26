@@ -87,7 +87,18 @@ def calibration_checks(study: Study, calibration, panels, schedules):
         require(
             int(row["L"]) == stream["L"] and int(row["t0"]) == stream["t0"], "window"
         )
+    panels_seen = {}
     for row in panels:
+        size, share = int(row["n"]), float(row["max_actor_share"])
+        peak = round(size * share)
+        panel = row["dataset"], row["panel"]
+        identity = row["group_offset"], size, peak
+        require(
+            0 < peak <= size
+            and peak / size == share
+            and panels_seen.setdefault(panel, identity) == identity,
+            "all-event panel source concentration",
+        )
         require(
             row["dataset"] in study.spec["streams"]
             and row["seed"] == "7611"

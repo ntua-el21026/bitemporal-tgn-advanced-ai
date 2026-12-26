@@ -29,6 +29,7 @@ def seal(root, case):
         "decision": case.decision,
         "config": case.op.op.config,
         "catalog": case.catalog,
+        "chronology": case.chronology,
         "nodes": case.nodes,
         "warm": len(case.warmup),
         "test": len(case.events),
@@ -147,6 +148,7 @@ def install(j, key, member):
         tuple(row["catalog"]),
         proof,
         read_design(),
+        tuple(row["chronology"]),
     )
     require(case.key == key, "changed admission")
     return admission.verify_case(case)

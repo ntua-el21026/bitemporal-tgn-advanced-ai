@@ -20,7 +20,7 @@ from ..publication import (
     reduce_store,
 )
 from ..readback import canonical
-from . import reduction
+from . import acceptance, reduction
 
 FOLDER = Path("results/n04")
 
@@ -34,6 +34,8 @@ def _support(edition, data):
         (
             "nodes",
             "affected",
+            "incidence_only",
+            "other",
             "eligible",
             "gains",
             "losses",
@@ -52,6 +54,7 @@ def _support(edition, data):
         require(
             row["verified"] == len(groups) > 0
             and all(0 <= g["affected"] <= g["nodes"] and g["nodes"] > 0 for g in groups)
+            and trace["incidence_only"] + trace["other"] == trace["affected"]
             and trace["state"] == trace["affected"] / trace["nodes"]
             and all(trace[k] == sum(g[k] for g in groups) for k in totals),
             "equal-history state and query denominators",
@@ -124,6 +127,8 @@ def _support(edition, data):
             "cells": cells("state"),
             "nodes": totals.pop("nodes"),
             "affected": totals.pop("affected"),
+            "incidence_only": totals.pop("incidence_only"),
+            "other": totals.pop("other"),
         },
         "rq2": {
             "planned": sum("node-correlated/" in r["unit"] for r in primary),
@@ -215,6 +220,12 @@ def _project(rows):
                 "eligible",
                 "audit",
                 "audit_attempted",
+                "publication",
+                "started",
+                "audit_served",
+                "served_exact",
+                "verified_exact",
+                "checkpoint",
                 "block_valid",
                 "disturbed",
                 "offered",
@@ -243,7 +254,7 @@ def _project(rows):
                 )
         row["launch"] = {"elapsed_ns": (raw.get("launch") or {}).get("elapsed_ns")}
         if not raw["eligible"]:
-            for key in ("counts", "profile", "service_ns"):
+            for key in ("counts", "profile", "service_ns", "checkpoint"):
                 row.pop(key, None)
         else:
             row["timing"] = {
@@ -271,6 +282,11 @@ def _csv(rows):
 
 
 def _tables(study, rows, edition):
+    if edition.namespace == "production":
+        require(
+            all(not r["eligible"] or r.get("publication") == "accepted" for r in rows),
+            "uncommitted production evidence",
+        )
     data = reduction.reduce_attempts(rows, study)
     data["context"] = synthesis(study, edition, data)
     files = {
@@ -285,6 +301,7 @@ def _tables(study, rows, edition):
     }
     for key, name in (
         ("resources", "F23"),
+        ("checkpoints", "checkpoints"),
         ("profiles", "profiles"),
         ("attempts", "attempts"),
     ):
@@ -293,7 +310,7 @@ def _tables(study, rows, edition):
     return data, files
 
 
-def _write(folder, rows, edition, producer, assessment=None):
+def _write(folder, rows, edition, producer, assessment=None, publication=None):
     study = read_design()
     data, files = _tables(study, rows, edition)
     files["operands.json"] = canonical(rows) + b"\n"
@@ -307,9 +324,11 @@ def _write(folder, rows, edition, producer, assessment=None):
         "context": data["context"],
         "inputs": fingerprints(files),
     }
+    if publication is not None:
+        manifest["publication"] = publication
     for name, value in files.items():
         atomic(folder / name, value)
-    for name in ("F23", "profiles", "attempts"):
+    for name in ("F23", "profiles", "attempts", "checkpoints"):
         require(
             name + ".csv" in files or not (folder / (name + ".csv")).exists(),
             "use a fresh edition directory",
@@ -370,9 +389,13 @@ def issue(store, folder):
                 study, plan(study), store.root, True, predecessor, observed_only=True
             )
             edition = open_edition(study, predecessor, development=True)
-        coverage, manifest = _write(
-            folder, list(_project(verify(store))), edition, store.version, seal
+        cut = acceptance.cut(store) if store.namespace == "production" else None
+        rows = list(_project(verify(store)))
+        require(
+            cut is None or cut == acceptance.cut(store),
+            "concurrent recovery publication",
         )
+        coverage, manifest = _write(folder, rows, edition, store.version, seal, cut)
         require(
             store.once("reports/" + digest(manifest), lambda: manifest) == manifest,
             "signed report generation",
@@ -404,7 +427,8 @@ def open_report(folder=FOLDER, *, development=False, store=None):
                 and namespace == store.namespace == "production"
                 and folder.resolve().is_relative_to(store.root)
                 and store.version == manifest["producer"]
-                and store.get("reports/" + digest(manifest)) == manifest,
+                and store.get("reports/" + digest(manifest)) == manifest
+                and acceptance.cut(store) == manifest["publication"],
                 "private report authority",
             )
             assessment = store.get("assessment")
@@ -422,6 +446,8 @@ def open_report(folder=FOLDER, *, development=False, store=None):
     )
     raw = (folder / "operands.json").read_bytes()
     rows = json.loads(raw)
+    if namespace == "production":
+        require(manifest.get("publication"), "missing publication ledger commitment")
     require(
         manifest["design"] == digest(asdict(study))
         and (namespace != "design" or not rows and manifest["producer"] is None),
@@ -451,9 +477,14 @@ def render(view, number=None):
     )
     folder = Path(view["folder"])
     for identifier in [number] if number else ("F22", "F23", "F24"):
-        count = 0
+        current = set()
         for name, fig, caption in panels(view, identifier):
             exhibit(fig, folder, name, caption)
-            count += 1
-        if not count:
-            withdraw(folder, identifier)
+            current.add(name)
+        previous = {identifier} | {
+            p.stem
+            for p in folder.glob(identifier + "-*.svg")
+            if p.stem.removeprefix(identifier + "-").isdigit()
+        }
+        for name in previous - current:
+            withdraw(folder, name)

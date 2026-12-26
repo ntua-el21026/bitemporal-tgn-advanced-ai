@@ -30,6 +30,9 @@ def _row(slot, raw=None):
     r = raw or {}
     fields = (
         "attempt",
+        "started",
+        "publication",
+        "audit_served",
         "block_attempt",
         "block_id",
         "stratum",
@@ -58,8 +61,11 @@ def _row(slot, raw=None):
         block_valid=r.get("block_valid") is True,
         disturbed=r.get("disturbed") is True or r.get("status") == "disturbed",
         offered=r.get("offered", 0),
-        served=r.get("served", 0),
-        verified=r.get("verified", 0),
+        served=r.get("served"),
+        served_exact=r.get("served_exact", r.get("status") == "complete"),
+        verified=r.get("verified"),
+        verified_exact=r.get("verified_exact", r.get("status") == "complete"),
+        checkpoint=r.get("checkpoint") or {},
         counts=r.get("counts") or {},
         process_ns=(r.get("launch") or {}).get("elapsed_ns"),
         installation_ns=r.get("installation_ns"),
@@ -73,9 +79,15 @@ def _row(slot, raw=None):
     if not raw:
         _invalid(row, "missing")
         return row
+    if row["publication"] not in (None, "accepted", "standalone"):
+        _invalid(row, "controller_disposition")
     if row["status"] != "complete" or not row["eligible"] or row["reason"]:
         _invalid(row, row["status"] if row["status"] != "complete" else "unverified")
-    if not all(_integer(row[k]) for k in ("offered", "served", "verified")):
+    if (
+        not row["served_exact"]
+        or not row["verified_exact"]
+        or not all(_integer(row[k]) for k in ("offered", "served", "verified"))
+    ):
         _invalid(row, "invalid_support")
     if slot.audit:
         if not row["audit"]:
@@ -193,27 +205,41 @@ def _choose(slots, all_rows):
     return selected
 
 
+def _totals(records, audit=False):
+    totals = {}
+    for key in ("offered", "served", "verified"):
+        field = "audit_served" if audit and key == "served" else key
+        values = [r[field] for r in records if _integer(r[field])]
+        totals[key + "_queries"] = sum(values) if values or not records else None
+        totals[key + "_unknown"] = len(records) - len(values)
+        if key != "offered":
+            totals[key + "_partial"] = sum(
+                _integer(r[field]) and not (r["audit"] if audit else r[key + "_exact"])
+                for r in records
+            )
+    return totals
+
+
 def _coverage(rows):
     observed = [r for r in rows if r["attempt"]]
     return {
         "planned": len(rows),
         "attempted": len(observed),
+        "started": sum(r["started"] is True for r in observed),
+        "start_unknown": sum(r["started"] is None for r in observed),
         "complete": sum(r["status"] == "complete" for r in observed),
         "served": sum(
-            r["offered"] > 0 and r["served"] == r["offered"] for r in observed
+            bool(r["offered"]) and r["served"] == r["offered"] for r in observed
         ),
         "verified": sum(
-            r["offered"] > 0 and r["verified"] == r["offered"] for r in observed
+            bool(r["offered"]) and r["verified"] == r["offered"] for r in observed
         ),
         "eligible": sum(r["eligible"] for r in observed),
         "failed": sum(r["status"] not in ("complete", "unsupported") for r in observed),
         "missing": len(rows) - len(observed),
         "undefined": sum(not r["eligible"] for r in observed),
         "reasons": dict(Counter(r["reason"] for r in rows if not r["eligible"])),
-        **{
-            k + "_queries": sum(r[k] for r in observed)
-            for k in ("offered", "served", "verified")
-        },
+        **_totals(observed),
     }
 
 
@@ -222,20 +248,27 @@ def _audits(rows):
     passed = sum(r["audit"] for r in attempts)
     failed = len(attempts) - passed
     absent = len(rows) - len(attempts)
+    eligible = sum(r["audit"] and r["eligible"] for r in attempts)
     return {
         "planned": len(rows),
         "attempted": len(attempts),
+        "started": sum(r["audit_served"] is not None for r in attempts),
+        "start_unknown": sum(r["audit_served"] is None for r in attempts),
         "complete": passed,
-        "eligible": passed,
-        "served": passed,
+        "eligible": eligible,
+        "served": sum(
+            bool(r["offered"]) and r["audit_served"] == r["offered"] for r in attempts
+        ),
         "verified": passed,
         "failed": failed,
         "missing": absent,
-        "undefined": failed,
-        "reasons": {"missing": absent, "audit_failure": failed},
-        "offered_queries": sum(r["offered"] for r in attempts),
-        "served_queries": sum(r["verified"] for r in attempts),
-        "verified_queries": sum(r["verified"] for r in attempts),
+        "undefined": len(attempts) - eligible,
+        "reasons": {
+            "missing": absent,
+            "audit_failure": failed,
+            "ineligible_parent": passed - eligible,
+        },
+        **_totals(attempts, audit=True),
     }
 
 
@@ -243,7 +276,16 @@ def _public(r):
     row = {
         k: v
         for k, v in r.items()
-        if k not in ("timing", "counts", "gaps", "calendar", "semantic", "profile")
+        if k
+        not in (
+            "timing",
+            "counts",
+            "gaps",
+            "calendar",
+            "semantic",
+            "profile",
+            "checkpoint",
+        )
     }
     ns = r["service_ns"] if r["eligible"] else None
     row["service_ns"] = ns
@@ -256,6 +298,21 @@ def _public(r):
 
 def _resource(r):
     row = _public(r)
+    for name in (
+        "creation_ceiling",
+        "stride",
+        "slots",
+        "retained",
+        "terminal_retained",
+        "creations_with_retained",
+        "fifo_opportunities",
+        "slot_pressure",
+        "byte_pressure",
+        "restore_opportunities",
+        "repairs_with_checkpoint",
+        "invalidation_opportunities",
+    ):
+        row[name] = r["checkpoint"].get(name)
     for name in COUNTS:
         k = {"pool_bytes": "retained_bytes", "eligible": "ranking_eligible"}.get(
             name, name
@@ -368,6 +425,13 @@ def _schedules(study, selected):
                     "verified",
                     "eligible",
                     "attempted",
+                    "started",
+                    "start_unknown",
+                    "served_partial",
+                    "served_unknown",
+                    "verified_partial",
+                    "verified_unknown",
+                    "offered_unknown",
                     "failed",
                     "missing",
                     "served_queries",
@@ -406,6 +470,10 @@ def reduce_attempts(attempts, study=None):
     for row in records:
         if tokens[row["attempt"]] != 1:
             _invalid(row, "duplicate_attempt")
+    if any(r["publication"] == "accepted" for r in records):
+        for row in records:
+            if row["eligible"] and row["publication"] != "accepted":
+                _invalid(row, "different_publication_scope")
     selected = _choose(slots, records)
     rows = list(selected.values())
     # One physical assignment per schedule. Different hosts may form separate strata.
@@ -457,6 +525,11 @@ def reduce_attempts(attempts, study=None):
         "pairs": [pair for pair, _, _ in pairs],
         "summary": list(_summaries(pairs)),
         "resources": list(resources.values()),
+        "checkpoints": [
+            _resource(r)
+            for r in rows
+            if r["role"] == "minimal" and r["policy"] == "B" and r["eligible"]
+        ],
         "profiles": [
             _resource(r) for r in rows if r["role"] == "profile" and r["eligible"]
         ],
