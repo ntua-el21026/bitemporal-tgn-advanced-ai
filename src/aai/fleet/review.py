@@ -373,10 +373,18 @@ def valid_issue(c, g, now):
         )
     if doc.get("profile") == authority.PROFILE:
         now = time_ns()
-        if "generation" not in g:
-            g["transfer_until"] = policy.transfer_cutoff(doc, g["lane"], live, now)
+        # Preparation already consumed part of the one signed delivery
+        # allowance. Rechecking placement cannot restart that allowance.
+        cutoff = g["transfer_until"]
         require(
-            now < g["transfer_until"] <= offer["stop"] - doc["reserve_ns"],
+            now < cutoff <= offer["stop"] - doc["reserve_ns"]
+            and ("transfer_ns" not in offer or cutoff <= now + offer["transfer_ns"])
+            and all(
+                k == g["task"]["key"]
+                or r["collect_until"] <= now
+                or cutoff <= r["stop"]
+                for k, r in live["reservations"].items()
+            ),
             "controller transfer deadline",
         )
     budget.fresh(doc, now, g["cut_id"])

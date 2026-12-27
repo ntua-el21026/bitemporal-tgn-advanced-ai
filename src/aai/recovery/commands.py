@@ -359,9 +359,8 @@ def _semantic(result):
     )
 
 
-def _obligation(store, prefix, slot, ticket):
+def _obligation(identity, slot, ticket):
     """The child issues a distinct audit identity only after installing its answers."""
-    identity = store.get(prefix + "/obligation")
     fields(identity, key=slot.audit, ticket=digest(ticket))
     attempt = identity["attempt"]
     require(
@@ -392,7 +391,7 @@ def _answers(store, w, slot, budget, prefix, ticket, row, source):
         "measurement scope",
     )
     row["service_ns"] = timing["service_ns"]
-    identity = _obligation(store, prefix, slot, ticket)
+    identity = _obligation(store.get(prefix + "/obligation"), slot, ticket)
     row["audit_attempted"] = True
     audit = store.get(prefix + "/audit")
     fields(audit, identity=identity)
@@ -562,6 +561,37 @@ def _disposition(store, row, record, slot, *, ticket, present):
                     if r["schedule"] == slot.schedule
                 )
             )
+
+
+def _child_signals(store, prefix, slot, ticket, row, anomalies):
+    """Read each child witness separately before checking the parent receipt."""
+    marker = False
+    for name in ("started", "obligation") if slot.audit else ("started",):
+        key = prefix + "/" + name
+        try:
+            if not store.has(key):
+                continue
+            witness = store.get(key)
+        except INVALID:
+            # Only a missing reference permits this accounting-only path.
+            if anomalies is None:
+                raise
+            anomalies.append("unreadable_" + name)
+            continue
+        try:
+            if name == "started":
+                fields(witness, ticket=digest(ticket))
+                marker = True
+            else:
+                identity = _obligation(witness, slot, ticket)
+                row.update(audit_attempted=True, audit_id=identity["attempt"])
+        except READ_ERROR:
+            # An authenticated but conflicting identity cannot be treated as loss.
+            if anomalies is not None:
+                anomalies.append("invalid_" + name + "_identity")
+            raise
+        row["started"] = True
+    return marker
 
 
 def _launch(receipt, ticket, q, grant, w, last, end, pos, interruption):
@@ -796,6 +826,7 @@ def _records(store, key, slots, cache, proposal, committed):
                     gaps=schedule["gaps"],
                     ticks_per_second=w.ticks_per_second,
                 )
+            anomalies = [] if reference_error else None
             authenticated = False
             try:
                 # A position can exist before the first atomic installation. Its
@@ -833,17 +864,7 @@ def _records(store, key, slots, cache, proposal, committed):
                     _check_time(w, ticket["at"])
                     last = max(last, ticket["at"])
                 authenticated = True
-                marker = store.has(prefix + "/started")
-                if marker:
-                    fields(store.get(prefix + "/started"), ticket=digest(ticket))
-                    row["started"] = True
-                if slot.audit and store.has(prefix + "/obligation"):
-                    obligation = _obligation(store, prefix, slot, ticket)
-                    row.update(
-                        started=True,
-                        audit_attempted=True,
-                        audit_id=obligation["attempt"],
-                    )
+                marker = _child_signals(store, prefix, slot, ticket, row, anomalies)
                 if not context or (
                     reference_error and not store.has(prefix + "/receipt")
                 ):
@@ -952,6 +973,8 @@ def _records(store, key, slots, cache, proposal, committed):
                     _disposition(
                         store, row, record, slot, ticket=authenticated, present=present
                     )
+                if anomalies:
+                    row["reason"] = "+".join([row["reason"], *anomalies])
         if prior and any(
             r["status"] == "failed" and not (r.get("launch") or {}).get("sync_failure")
             for r in rows

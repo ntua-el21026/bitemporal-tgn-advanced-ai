@@ -21,6 +21,7 @@ from ..plan import plan
 from ..recovery import acceptance, gates
 from ..recovery.store import Store
 from . import authority, budget, graph, review, storage, transport
+from .deadline import check_write, writes_before
 
 SCHEMA = """
 CREATE TABLE handoff(token PRIMARY KEY,failures,next_ns,detail);
@@ -45,30 +46,45 @@ CREATE TRIGGER phase AFTER UPDATE OF assessment ON control BEGIN UPDATE progress
 """
 
 
-@contextmanager
-def _transfer_window(grant):
-    """Interrupt a late synchronous dispatch. Retain the original limit on restart."""
-    from .deadline import writes_before
+class _Boundary(Exception):
+    """Interrupt synchronous work without treating it as invalid evidence."""
 
-    end = min(grant["stop"], grant.get("decision_until", grant["stop"]))
-    if "transfer_until" not in grant:
-        with writes_before(end):
-            yield
+
+@contextmanager
+def _controller_window(end):
+    """Bound one serial operation inside the existing process supervisor."""
+    if end is None:
+        yield
         return
 
     def expired(*_):
-        raise TimeoutError("signed transfer deadline")
+        # A transport reader may handle ordinary OSError and TimeoutError.
+        raise _Boundary("controller window elapsed")
 
-    end = min(end, grant["transfer_until"])
-    with writes_before(end):
-        require(not signal.getitimer(signal.ITIMER_REAL)[0], "controller timer busy")
-        old = signal.signal(signal.SIGALRM, expired)
-        try:
-            signal.setitimer(signal.ITIMER_REAL, max(1e-6, (end - time_ns()) / 1e9))
+    require(not signal.getitimer(signal.ITIMER_REAL)[0], "controller timer busy")
+    old = signal.signal(signal.SIGALRM, expired)
+    try:
+        remaining = end - time_ns()
+        if remaining <= 0:
+            expired()
+        signal.setitimer(signal.ITIMER_REAL, max(1e-6, remaining / 1e9))
+        with writes_before(end):
             yield
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, old)
+    except TimeoutError:
+        if time_ns() >= end:
+            expired()
+        raise
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def _delivery_stop(grant):
+    return min(
+        grant["stop"],
+        grant.get("decision_until", grant["stop"]),
+        grant.get("transfer_until", grant["stop"]),
+    )
 
 
 def _placement(slot):
@@ -139,7 +155,7 @@ def status(root):
                 "select at,event,detail from events where event in ('wait','invalid authority','wait deadline','review accepted') order by seq desc limit 1"
             ).fetchone(),
             "latest": db.execute(
-                "select at,event,detail from events order by seq desc limit 1"
+                "select at,event,detail from events where event!='controller' order by seq desc limit 1"
             ).fetchone(),
         }
 
@@ -576,15 +592,25 @@ class Controller:
 
         unit = self.units[t["unit"]]
         if self.reader is None or self.reader[0] != unit.member:
+            start = monotonic_ns()
             self.reader = None
-            if self.dev:
-                w = campaign.worker(self.study, self.root, unit, True)
-            else:
-                case = open_case(
-                    self.root, (unit.dataset, unit.model, unit.training_seed)
-                )
-                w = Worker(self.study, case, self.journal, readonly=True)
-            self.reader = unit.member, w
+            try:
+                if self.dev:
+                    w = campaign.worker(self.study, self.root, unit, True)
+                else:
+                    case = open_case(
+                        self.root, (unit.dataset, unit.model, unit.training_seed)
+                    )
+                    w = Worker(self.study, case, self.journal, readonly=True)
+                self.reader = unit.member, w
+            finally:
+                with self.db:
+                    self.log(
+                        "reader",
+                        key=t["key"],
+                        loaded=self.reader is not None,
+                        elapsed_ns=monotonic_ns() - start,
+                    )
         return self.reader[1]
 
     def clock(self):
@@ -604,8 +630,8 @@ class Controller:
     def admit(self, at, offers):
         return review.admit(self, offers, self.clock(), at)
 
-    def schedule(self):
-        from .policy import Replan, timing
+    def _proposal(self):
+        from .policy import timing
 
         changed = (
             self.db.execute(
@@ -767,6 +793,24 @@ class Controller:
                 self.wait("placement changed", "review remaining eligible lanes")
                 return []
             self.waiting = None
+        return grants, budget_doc
+
+    def schedule(self):
+        from .policy import Replan
+
+        # A pending collection also protects against a slow placement probe,
+        # proposal check or local approval read. Delivery has its own guard.
+        boundary = self._next_collection()
+        if boundary is not None and time_ns() >= boundary:
+            return []
+        try:
+            with _controller_window(boundary):
+                proposal = self._proposal()
+        except _Boundary:
+            return []
+        if not proposal:
+            return []
+        grants, budget_doc = proposal
         issued = []
         delayed = None
         schedules = set()
@@ -823,9 +867,65 @@ class Controller:
         except (OSError, ValueError, TypeError, KeyError):
             return False
 
+    def _next_collection(self):
+        return self.db.execute(
+            """select min(json_extract(cast(grant as text),'$.stop'))
+               from attempts where ended is null"""
+        ).fetchone()[0]
+
     def claim(self, lane, t, doc):
-        slot = self.slots[lane]
+        """Arm delivery before any projection, qualification or generation change."""
+        from . import policy
+
+        boundary = self._next_collection()
+        now = time_ns()
+        if boundary is not None and now >= boundary:
+            raise policy.Replan("collection due before preparation")
+        transfer = None
+        if self.reviewed:
+            require(
+                doc
+                and doc["slots"] == self.slots
+                and doc["wave"][lane]["key"] == t["key"],
+                "changed placement",
+            )
+            offer = doc["wave"][lane]
+            end = min(offer["stop"] - doc["reserve_ns"], doc["expires_ns"])
+            if doc.get("profile") == authority.PROFILE:
+                # The controller is the sole writer of live reservations.
+                active = {
+                    k: json.loads(raw)
+                    for k, raw in self.db.execute(
+                        "select token,grant from attempts where ended is null"
+                    )
+                }
+                transfer = policy.transfer_cutoff(
+                    doc, lane, {"reservations": active}, now
+                )
+                end = min(end, transfer)
+        else:
+            end = self.slots[lane]["until_ns"] - 10**9
+        if boundary is not None:
+            end = min(end, boundary)
         token = secrets.token_hex(16)
+        try:
+            with _controller_window(end):
+                return self._claim(lane, t, doc, transfer, token)
+        except _Boundary as exc:
+            # Delivery may already be visible. Reconcile the original token
+            # before scheduling again, including after a lost acknowledgment.
+            if self.db.execute(
+                "select 1 from attempts where token=?", (token,)
+            ).fetchone():
+                raise TimeoutError("dispatch interrupted after reservation") from exc
+            if transfer is not None and time_ns() >= transfer:
+                # A measured overrun needs a revised bound. Reissuing the same
+                # proposal would keep repeating an expensive cold read.
+                raise TimeoutError("delivery limit reached before reservation") from exc
+            raise policy.Replan("collection due before reservation") from exc
+
+    def _claim(self, lane, t, doc, transfer, token):
+        slot = self.slots[lane]
         deadline = slot["until_ns"]
         grant = {
             "token": token,
@@ -865,12 +965,8 @@ class Controller:
                 "unqualified member runtime",
             )
         if self.reviewed:
-            require(
-                doc
-                and doc["slots"] == self.slots
-                and doc["wave"][lane]["key"] == t["key"],
-                "changed placement",
-            )
+            if transfer is not None:
+                grant["transfer_until"] = transfer
             budget.fresh(doc, time_ns(), doc["cut_id"])
             offer = doc["wave"][lane]
             grant.update(
@@ -892,6 +988,7 @@ class Controller:
             k = t["key"]
             if self.reviewed:
                 review.valid_issue(self, grant, time_ns())
+            check_write()
             gen = self.db.execute(
                 "update tasks set state='active',generation=generation+1 where id=? and state='ready' returning generation",
                 (k,),
@@ -945,10 +1042,7 @@ class Controller:
         )["runtime"]
 
     def dispatch(self, g):
-        with (
-            _transfer_window(g),
-            transport.mounted(Path(self.slots[g["lane"]]["root"]), self.ns) as base,
-        ):
+        with transport.mounted(Path(self.slots[g["lane"]]["root"]), self.ns) as base:
             self._dispatch(g, base)
 
     def _dispatch(self, g, base):
@@ -966,7 +1060,7 @@ class Controller:
         with transport.meter() as stats:
             try:
                 size = transport.transfer(self.root, job, g, self.ns)
-            except OSError:
+            except (OSError, _Boundary):
                 with self.db:
                     self.log(
                         "transfer_interrupted",
@@ -1011,6 +1105,7 @@ class Controller:
                 if self.reviewed:
                     review.valid_issue(self, g, time_ns())
             transport.send(base / "grant", self.link(g["lane"]), g)
+            self.log("delivered", token=g["token"])
 
     def finish(
         self, row, state, *, detail=None, output=None, remaining=None, release=None
@@ -1083,6 +1178,33 @@ class Controller:
         g = json.loads(row["grant"])
         t = g["task"]
         receipt = json.loads(row["receipt"])
+        # Restart uses the captured inode time and the lease at capture.
+        # A fenced prefix can only support untimed diagnostic recovery.
+        if "fence_ns" in receipt:
+            require(
+                not t["exclusive"]
+                and receipt
+                == {
+                    "error": "lease lost",
+                    "interruption": True,
+                    "fence_ns": current["expires"],
+                },
+                "invalid diagnostic fence",
+            )
+        else:
+            fields(
+                receipt,
+                grant=digest(g),
+                token=current["token"],
+                generation=current["generation"],
+            )
+            require(
+                current["started"] <= min(receipt["at"], receipt["written_ns"])
+                and max(receipt["at"], receipt["written_ns"])
+                <= current["expires"]
+                <= g["stop"],
+                "receipt outside captured lease",
+            )
         start = monotonic_ns()
         try:
             if t["exclusive"]:
@@ -1128,6 +1250,7 @@ class Controller:
             ):
                 state = "failed"
                 detail = "earlier child failure"
+            check_write()
             with self.db:
                 self.log(
                     "readback",
@@ -1181,6 +1304,8 @@ class Controller:
                 + " where token=? and generation=? and status=? and ended is null",
                 (*updates.values(), row["token"], row["generation"], row["status"]),
             )
+            if updates.get("status") == "issued":
+                self.log("recovered grant", token=row["token"])
             return self._active(row)
 
     def _unavailable(self, row, error):
@@ -1219,10 +1344,19 @@ class Controller:
                 failures=count,
             )
 
-    def reconcile(self):
-        from .deadline import writes_before
+    def _pending(self):
+        return self.db.execute(
+            """select a.*, h.next_ns from attempts a left join handoff h using(token)
+               where a.ended is null
+               order by json_extract(cast(a.grant as text),'$.stop'), a.token"""
+        ).fetchall()
 
-        for row in list(self.db.execute("select * from attempts where ended is null")):
+    def reconcile(self):
+        # Due collections precede all speculative work, including a transfer
+        # retry. Elsewhere capture leases and authenticated receipts first.
+        handled = set()
+        capture_until = None
+        for row in self._pending():
             g = json.loads(row["grant"])
             now = time_ns()
             if now >= transport.deadline(g):
@@ -1232,38 +1366,66 @@ class Controller:
                     detail="collection cutoff reached, retain pending evidence",
                 )
                 continue
-            retry = self.db.execute(
-                "select next_ns from handoff where token=?", (row["token"],)
-            ).fetchone()
-            if retry and now < retry[0]:
+            if now >= g["stop"]:
+                if not row["next_ns"] or now >= row["next_ns"]:
+                    self._handoff(row, transport.deadline(g))
+                handled.add(row["token"])
+                if self._active(row) is not None:
+                    # Only use a backoff gap for metadata, never for a
+                    # transfer or for another owner's publication.
+                    retry = self.db.execute(
+                        "select next_ns from handoff where token=?", (row["token"],)
+                    ).fetchone()
+                    capture_until = min(
+                        transport.deadline(g), retry[0] if retry else now
+                    )
                 continue
-            with transport.meter() as stats:
-                start = monotonic_ns()
-                try:
-                    with writes_before(transport.deadline(g)):
-                        self._receive(row)
-                except OSError as exc:
-                    self._unavailable(row, exc)
-                    if any(stats.values()):
-                        with self.db:
-                            self.log(
-                                "incomplete_io",
-                                token=row["token"],
-                                elapsed_ns=monotonic_ns() - start,
-                                **stats,
-                            )
-                except (
-                    TypeError,
-                    KeyError,
-                    ValueError,
-                    IndexError,
-                    RuntimeError,
-                ) as exc:
-                    current = self._active(row)
-                    if current is not None:
-                        self.finish(
-                            current, "failed", detail="handoff rejected: " + str(exc)
-                        )
+            capture_until = min(capture_until or g["stop"], g["stop"])
+            if now >= capture_until:
+                break
+            # Capture cannot run across the next owner's boundary either.
+            if (
+                row["status"] in ("transfer", "issued")
+                and now >= (row["next_ns"] or 0)
+                and not self._handoff(row, capture_until, capture=True)
+            ):
+                handled.add(row["token"])
+
+        # Read back SQLite after capture. A persisted publishing row has the
+        # same priority and bounds whether it arose here or before a restart.
+        protected = None
+        for row in self._pending():
+            g = json.loads(row["grant"])
+            now = time_ns()
+            due = g["stop"]
+            end = transport.deadline(g)
+            if now >= end:
+                self.finish(
+                    row,
+                    "unresolved",
+                    detail="collection cutoff reached, retain pending evidence",
+                )
+                continue
+            if row["token"] not in handled and now >= (row["next_ns"] or 0):
+                if now >= due:
+                    self._handoff(row, end)
+                elif row["status"] == "publishing":
+                    # Never bill early verification against another owner.
+                    # Use the full collection allowance even for a partial copy.
+                    limit = now + (end - due)
+                    if protected is None or limit <= protected:
+                        self._handoff(row, limit)
+                elif row["status"] == "transfer":
+                    # A lost delivery acknowledgment still needs a mailbox
+                    # check after the delivery limit. Never renew that limit.
+                    limit = _delivery_stop(g)
+                    if limit <= now:
+                        limit = due
+                    if protected is None or limit <= protected:
+                        self._handoff(row, limit)
+            if protected is None and self._active(row) is not None:
+                protected = due
+
         if (
             self.row()["mode"] == "drain"
             and not self.db.execute(
@@ -1274,7 +1436,38 @@ class Controller:
                 self.db.execute("update control set mode='paused'")
                 self.log("paused")
 
-    def _receive(self, row):
+    def _handoff(self, row, limit, *, capture=False):
+        with transport.meter() as stats:
+            start = monotonic_ns()
+            try:
+                with _controller_window(limit):
+                    self._receive(row, capture=capture)
+                return True
+            except (OSError, _Boundary) as exc:
+                self._unavailable(row, exc)
+                if any(stats.values()) or not capture:
+                    with self.db:
+                        self.log(
+                            "incomplete_io",
+                            token=row["token"],
+                            elapsed_ns=monotonic_ns() - start,
+                            **stats,
+                        )
+            except (
+                TypeError,
+                KeyError,
+                ValueError,
+                IndexError,
+                RuntimeError,
+            ) as exc:
+                current = self._active(row)
+                if current is not None:
+                    self.finish(
+                        current, "failed", detail="handoff rejected: " + str(exc)
+                    )
+        return False
+
+    def _receive(self, row, *, capture):
         g = json.loads(row["grant"])
         name = row["lane"]
         link = self.link(name)
@@ -1295,9 +1488,9 @@ class Controller:
                 grant=digest(g),
             )
         with transport.mounted(Path(self.slots[name]["root"]), self.ns) as base:
-            self._collect(row, g, base, link)
+            self._collect(row, g, base, link, capture=capture)
 
-    def _collect(self, row, g, base, link):
+    def _collect(self, row, g, base, link, *, capture):
         job = transport.secure(base / "jobs" / row["token"], base)
         if row["status"] == "transfer":
             # SQLite may have rolled back after an atomic mailbox rename.
@@ -1305,25 +1498,27 @@ class Controller:
             if (base / "grant").exists() and transport.receive(
                 base / "grant", link
             ) == g:
-                if self._change(
+                row = self._change(
                     row,
                     status="issued",
                     expires=g["stop"] if g["task"]["exclusive"] else row["expires"],
-                ):
-                    with self.db:
-                        self.log("recovered grant", token=row["token"])
-                return
-            if self.row()["mode"] != "running" or time_ns() >= min(
-                g["stop"],
-                g.get("decision_until", g["stop"]),
-                g.get("transfer_until", g["stop"]),
-            ):
+                )
+                if row is None:
+                    return
+                if time_ns() < g["stop"]:
+                    # A published mailbox ends delivery. The receiver must
+                    # obtain a collection window before examining the output.
+                    if g["task"]["exclusive"]:
+                        return
+                    capture = True
+            elif self.row()["mode"] != "running" or time_ns() >= _delivery_stop(g):
                 self.finish(row, "interrupted", detail="transfer stopped before issue")
                 return
-            # Reopen the original assignment. Dispatch rechecks the current
-            # authority, deadline, and progress cut after the transfer.
-            self.dispatch(g)
-            return
+            else:
+                # The original transfer cutoff includes any earlier copying.
+                if not capture:
+                    self.dispatch(g)
+                return
         if row["status"] == "publishing":
             self.publish(row, job)
             return
@@ -1360,7 +1555,7 @@ class Controller:
             and max(result["at"], result["written_ns"]) <= expiry
         ):
             row = self._change(row, status="publishing", receipt=encode(result))
-            if row is not None:
+            if row is not None and not capture:
                 self.publish(row, job)
             return
         if observed < expiry:
@@ -1380,13 +1575,48 @@ class Controller:
             # Never import a late suffix as an authorized checkpoint.
             result = {"error": "lease lost", "interruption": True, "fence_ns": expiry}
             row = self._change(row, status="publishing", receipt=encode(result))
-            if row is not None:
+            if row is not None and not capture:
                 self.publish(row, job)
         else:
             self.finish(row, "expired", detail="lease lapsed before start")
 
+    def wakeup(self, since, until):
+        """Keep a past lease from masking a nearer retry or collection."""
+        next_at = until
+        for row in self._pending():
+            grant = json.loads(row["grant"])
+            boundaries = [grant["stop"], transport.deadline(grant), row["next_ns"]]
+            if row["status"] == "issued":
+                boundaries.append(row["expires"])
+            elif row["status"] == "transfer":
+                boundaries.append(_delivery_stop(grant))
+            for boundary in boundaries:
+                if boundary and since < boundary < next_at:
+                    next_at = boundary
+        return next_at
+
     def step(self):
+        # Aggregate scans between ledger changes. Sleep and asynchronous
+        # decision latency do not occupy the serial dispatcher.
+        before = self.db.total_changes
+        start = monotonic_ns()
         self.reconcile()
+        collected = monotonic_ns()
+        try:
+            return self._issue()
+        finally:
+            self.busy_ns = getattr(self, "busy_ns", 0) + monotonic_ns() - start
+            self.collection_ns = getattr(self, "collection_ns", 0) + collected - start
+            if self.db.total_changes != before:
+                with self.db:
+                    self.log(
+                        "controller",
+                        elapsed_ns=self.busy_ns,
+                        collection_ns=self.collection_ns,
+                    )
+                self.busy_ns = self.collection_ns = 0
+
+    def _issue(self):
         if self.row()["mode"] != "running":
             return []
         if self.config.get("profile") != authority.PROFILE:

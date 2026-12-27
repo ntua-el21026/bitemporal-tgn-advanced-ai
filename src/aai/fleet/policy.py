@@ -422,10 +422,17 @@ def _wave(database, row, lanes, jobs, now):
         # was in flight. Leave its collection to the dispatcher. An earlier
         # lost lease or missed collection deadline still invalidates issue.
         retry = None
-        for key, expiry in c.db.execute(
-            "select id,expires from attempts where ended is null and expires<=?", (now,)
+        for key, expiry, status in c.db.execute(
+            "select id,expires,status from attempts where ended is null and expires<=?",
+            (now,),
         ):
             owner = row["cut"]["reservations"][key]
+            if status == "publishing":
+                # A captured receipt ends worker activity. The original lease
+                # is retained for attribution, not renewed for the controller.
+                expiry = owner["stop"]
+                if now < expiry:
+                    continue
             require(
                 expiry == owner["stop"] and now < owner["collect_until"],
                 "expired reservation",

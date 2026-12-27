@@ -151,7 +151,7 @@ def dispatch(c, until):
             # No polling during a clean bracket. Only the local notice or
             # reservation boundary enables a read of that timing host.
             delay = 0.1 if issued else min(5.0, delay * 2)
-            stop = min(until, active if active and active > now else until)
+            stop = c.wakeup(now, until) if active is not None else until
             for retry in (getattr(c, "retry_ns", None), getattr(c, "next_open", None)):
                 if retry and retry > now:
                     stop = min(stop, retry)
