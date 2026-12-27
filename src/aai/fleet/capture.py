@@ -137,7 +137,13 @@ def stage(c, row, g, job, receipt):
     )
     # Leave existing disk-only captures intact under memory or space pressure.
     if (
-        held + demand > min(terms["bytes"], terms["memory"], _memory())
+        held + demand > terms["bytes"]
+        or demand
+        > (
+            pool.available_bytes()
+            if pool is not None
+            else min(terms["memory"], _memory())
+        )
         or storage.available(c.root) < terms["reserve"] + demand + charge["temporary"]
     ):
         raise OSError("capture backpressure")
@@ -232,6 +238,8 @@ class _Readers:
         self.idle = {}
         self.retry = {}
         self.failures = {}
+        self.assignment = None
+        self.blocked = set()
         self.detached_only = False
         self.service = {}
         self.epoll = select.epoll()
@@ -452,6 +460,48 @@ def _claims(answer, expected, groups, rejected):
     return output, failed
 
 
+def _matching(pool, c, grants):
+    """Match free processes only. Earlier deadlines retain priority on contention."""
+    busy = {ch.spec["name"] for ch in pool.active.values()}
+    edges = {}
+    for token, g in grants.items():
+        edges[token] = [
+            name
+            for name in pool.available(c, g)
+            if name not in busy
+            and name not in pool.failures.get(token, ())
+            and (token, name) not in pool.blocked
+        ]
+        edges[token].sort(
+            key=lambda name: (
+                name not in pool.idle
+                or ("projection", g["admission"]) not in pool.idle[name].index,
+                pool.service.get(name, 0),
+                name,
+            )
+        )
+    owners = {}
+
+    def augment(token, visited):
+        for name in sorted(edges[token], key=owners.__contains__):
+            if name in visited:
+                continue
+            visited.add(name)
+            if name not in owners or augment(owners[name], visited):
+                owners[name] = token
+                return True
+        return False
+
+    def urgency(token):
+        g = grants[token]
+        service = min((pool.service.get(n, 0) for n in edges[token]), default=0)
+        return transport.deadline(g) - service, transport.deadline(g), len(edges[token])
+
+    for token in sorted(grants, key=urgency):
+        augment(token, set())
+    return {token: name for name, token in owners.items()}
+
+
 def verify(c, row, g):
     start = monotonic_ns()
     token = row["token"]
@@ -471,6 +521,14 @@ def verify(c, row, g):
         ]
         busy = {active.spec["name"] for active in pool.active.values()}
         free = [name for name in candidates if name not in busy]
+        if pool.assignment is not None:
+            chosen = pool.assignment.get(token)
+            if chosen is not None:
+                if chosen not in free:
+                    return None
+                free = [chosen]
+            elif free:
+                return None
         if not free and (candidates or pool.detached_only):
             return None
     body, mac = c.db.execute(
@@ -563,6 +621,9 @@ def verify(c, row, g):
                 reason = str(exc)
             with c.db:
                 c.log("reader unavailable", token=token, reader=name, reason=reason)
+            if pool.assignment is not None:
+                pool.blocked.add((token, name))
+                return None
         if pool.detached_only or saturated:
             return None
         # A disconnected transport or oversized snapshot cannot attest to
@@ -623,27 +684,46 @@ def drain(c):
         for r in pending
         for g in (grants[r["token"]],)
     )
-    pending.sort(
-        key=lambda r: (
-            r["token"] not in pool.active,
-            transport.deadline(grants[r["token"]]),
-        )
-    )
-    for row in pending:
-        if row["status"] != "captured" or (row["next_ns"] or 0) > now:
-            continue
-        ch = pool.active.get(row["token"])
-        if ch is not None and ch.response is None:
-            continue
-        g = grants[row["token"]]
-        now = time_ns()
-        end = min(transport.deadline(g), now + transport.deadline(g) - g["stop"])
-        if now >= stop:
-            break
-        pool.detached_only = end > stop
+    rows = {
+        row["token"]: row
+        for row in pending
+        if row["status"] == "captured" and (row["next_ns"] or 0) <= now
+    }
+
+    def handoff(token, *, detached=False):
+        g = grants[token]
+        at = time_ns()
+        end = min(transport.deadline(g), at + transport.deadline(g) - g["stop"])
+        pool.detached_only = detached or end > stop
         try:
-            c._handoff(row, min(end, stop))
+            if at < stop:
+                c._handoff(rows[token], min(end, stop))
         finally:
             pool.detached_only = False
-        if not pool.active and ch is None:
+
+    for token in sorted(rows, key=lambda t: transport.deadline(grants[t])):
+        if token in pool.active:
+            if pool.active[token].response is not None:
+                handoff(token)
+            del rows[token]
+    pool.blocked.clear()
+    # Admit a single matched edge, then recompute against actual reservations.
+    # A rejected edge is considered at most once in this inventory pass.
+    while rows and time_ns() < stop:
+        plan = _matching(pool, c, {t: grants[t] for t in rows})
+        if not plan:
             break
+        token = min(plan, key=lambda t: transport.deadline(grants[t]))
+        size = len(pool.blocked)
+        pool.assignment = plan
+        try:
+            handoff(token, detached=True)
+        finally:
+            pool.assignment = None
+        if len(pool.blocked) == size:
+            del rows[token]
+    # Stream at most one fallback after all viable detached placements.
+    # Never occupy the writer on an early read while a channel needs it.
+    if rows and not pool.active:
+        token = min(rows, key=lambda t: transport.deadline(grants[t]))
+        handoff(token)

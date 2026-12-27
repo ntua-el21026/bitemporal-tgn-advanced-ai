@@ -489,6 +489,7 @@ class Controller:
 
         reservations = {}
         retained = Counter()
+        diagnostic = Counter()
         intrinsic = []
         references = set()
         for row in self.db.execute(
@@ -523,11 +524,14 @@ class Controller:
                 }
             else:
                 for h, v in g.get("charge", {}).items():
-                    retained[h] += v["retained"]
+                    amount = v["retained"]
                     # After an interruption even the temporary copy can remain
                     # allocated. No reclamation follows merely from lease loss.
                     if row["status"] not in ("accepted", "continued") or row["reason"]:
-                        retained[h] += v["temporary"]
+                        amount += v["temporary"]
+                    retained[h] += amount
+                    if not t["exclusive"]:
+                        diagnostic[h] += amount
                 if t["exclusive"] and row["status"] == "accepted":
                     if t["audits"]:
                         references.add(row["id"][:3])
@@ -639,6 +643,9 @@ class Controller:
             ).fetchone()[0],
             costs=costs,
         )
+        if result["assessment"] and self.config.get("settlement"):
+            result["diagnostic_nominal"] = dict(diagnostic)
+            result["settlement"] = self.config["settlement"]
         if getattr(self, "standing", None):
             inventory = physical.retained(self)
             if inventory:
@@ -1080,7 +1087,9 @@ class Controller:
 
     def _next_collection(self):
         return self.db.execute(
-            """select min(json_extract(cast(grant as text),'$.stop'))
+            """select min(case when status='captured'
+                      then json_extract(cast(grant as text),'$.collect_until')
+                      else json_extract(cast(grant as text),'$.stop') end)
                from attempts where ended is null"""
         ).fetchone()[0]
 
@@ -1104,12 +1113,17 @@ class Controller:
             end = min(offer["stop"] - doc["reserve_ns"], doc["expires_ns"])
             if doc.get("profile") == authority.PROFILE:
                 # The controller is the sole writer of live reservations.
-                active = {
-                    k: json.loads(raw)
-                    for k, raw in self.db.execute(
-                        "select token,grant from attempts where ended is null"
-                    )
-                }
+                if self.standing:
+                    from . import standing
+
+                    active = standing.cut(self)["reservations"]
+                else:
+                    active = {
+                        k: json.loads(raw)
+                        for k, raw in self.db.execute(
+                            "select token,grant from attempts where ended is null"
+                        )
+                    }
                 prior = self.db.execute(
                     "select * from delivery where sequence=? and lane=?",
                     (doc["sequence"], lane),
@@ -1693,6 +1707,10 @@ class Controller:
                     detail="collection cutoff reached, retain pending evidence",
                 )
                 continue
+            if row["status"] == "captured":
+                # Only the durable inbox now owns this result. The subsequent
+                # joint drain handles it, including already due collections.
+                continue
             if now >= g["stop"]:
                 if not row["next_ns"] or now >= row["next_ns"]:
                     self._handoff(row, transport.deadline(g))
@@ -1732,6 +1750,8 @@ class Controller:
                     "unresolved",
                     detail="collection cutoff reached, retain pending evidence",
                 )
+                continue
+            if row["status"] == "captured":
                 continue
             if row["token"] not in handled and now >= (row["next_ns"] or 0):
                 if now >= due:

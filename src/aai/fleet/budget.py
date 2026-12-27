@@ -918,7 +918,10 @@ def validate(doc, graph, namespace, *, draft=False, planning=False, emit=True):
         keys.add(key)
         profiles.add(t["profile"])
         lanes.add(lane)
-    storage.check(doc["storage"], cut["retained"], charges)
+    retained = cut["retained"]
+    if "settlement" in doc["storage"]["controller"] or "settlement" in cut:
+        retained = storage.recovery_balance(doc)
+    storage.check(doc["storage"], retained, charges)
     windows = sorted(
         [(r["stop"], r["collect_until"]) for r in cut["reservations"].values()]
         + [(o["stop"], o["stop"] + o["collection_ns"]) for o in scoped.values()]

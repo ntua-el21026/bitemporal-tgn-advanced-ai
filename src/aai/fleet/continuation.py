@@ -273,6 +273,12 @@ def _inputs(archive, target, prior, context, prepared, *, subset=False):
     admitted = {}
     versions = {}
     members = {r["member"] for r in prior["comparison"].values()}
+    requalified = authority.activation(target / "fleet").get("platform_check", {})
+    if "probe_only" in requalified:
+        require(
+            members.isdisjoint(requalified["members"]),
+            "cannot requalify a previously started history",
+        )
     for ident in study.roster("diagnosis"):
         member = "/".join(map(str, ident))
         if subset and member not in members:

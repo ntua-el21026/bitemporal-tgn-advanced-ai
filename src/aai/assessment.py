@@ -652,6 +652,7 @@ def reduce_members(study, root, roster, journal, transition, contract):
 
     def run(spec):
         results = {}
+        outages = 0
         while True:
             with lock:
                 name = next(ready, None)
@@ -666,6 +667,7 @@ def reduce_members(study, root, roster, journal, transition, contract):
                 result = _read_member(spec, contract, worker, journal, owned)
                 result[2]["admission_ns"] = opened - at
                 del worker
+                outages = 0
             except (*publication._INVALID, EOFError, subprocess.SubprocessError) as exc:
                 result = (
                     None,
@@ -677,6 +679,15 @@ def reduce_members(study, root, roster, journal, transition, contract):
                     },
                 )
                 results[name] = result
+                # Preserve the failed member for an independent owner read.
+                # A single broken pipe need not retire an otherwise available
+                # position. The next session uses a fresh process and nonce.
+                if isinstance(
+                    exc, (EOFError, ConnectionError, subprocess.SubprocessError)
+                ):
+                    outages += 1
+                    if outages < 2 and time_ns() < spec["until_ns"]:
+                        continue
                 return results
             results[name] = result
 
@@ -712,9 +723,21 @@ def reduce_members(study, root, roster, journal, transition, contract):
         else:
             metrics["fallback"] = True
             begin = monotonic_ns()
+            if journal.namespace == "production":
+                require(
+                    _ledger(root, contract["code"]) == contract["ledger"]
+                    and approved(root, contract["clock"])["placement"]
+                    == contract["placement"],
+                    "assessment scope changed before fallback",
+                )
             publication._review_one(
                 study, root, journal, owned, transition, review, False
             )
+            if journal.namespace == "production":
+                require(
+                    review.admissions.get(member) == contract["admissions"][member],
+                    "assessment admission changed during fallback",
+                )
             metrics["serial_ns"] = monotonic_ns() - begin
         audit[member] = metrics
     require(not pending, "unexpected member read")

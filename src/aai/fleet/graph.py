@@ -414,13 +414,37 @@ class DiagnosticIndex:
                     children.setdefault(parent, []).append(key)
 
         self.children = children
+        # These estimates order work only. Eligibility, elapsed deadlines,
+        # and transfer reservations always use the reviewed ceilings.
+        prices = cap.get("standing", {}).get("service_ns")
+        estimates = {}
+        if prices is not None:
+            keys = sorted(k for k, task in jobs.items() if not task["exclusive"])
+            require(
+                prices["order"] == digest(keys)
+                and len(prices["rows"]) == len(keys)
+                and all(
+                    len(pair) == 2
+                    and all(type(n) is int and n >= 0 for n in pair)
+                    and sum(pair) > 0
+                    for pair in prices["rows"]
+                ),
+                "incomplete service estimates",
+            )
+            estimates = dict(zip(keys, prices["rows"], strict=True))
 
         @cache
         def path(key):
             task = jobs[key]
             terms = cap["windows"].get(task["profile"])
             # Use the graph's event-based priority for still unpriced descendants.
-            own = terms["work_ns"] if terms else task["critical"] * 10**6
+            own = (
+                sum(estimates[key])
+                if estimates
+                else terms["work_ns"]
+                if terms
+                else task["critical"] * 10**6
+            )
             return own + max((path(k) for k in children.get(key, ())), default=0)
 
         self.order = {

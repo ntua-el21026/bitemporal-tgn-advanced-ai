@@ -19,8 +19,45 @@ def supplemental(permit, proof):
         return {}
     check = permit["platform_check"]
     identity = check["host"]
-    worker = permit["hosts"][identity]
-    fields(worker, role="worker", protected=True, paid=False)
+    # A short, separate probe boot carries no worker, preparation, or timing
+    # authority. Both signatures must cover it before opening any operand.
+    if "probe_only" in check:
+        worker = check["probe_only"]
+        fields(
+            worker,
+            role="probe",
+            protected=True,
+            paid=False,
+            held=False,
+            provider="google",
+            identity=identity,
+        )
+        boot = worker["boot"]
+        pins(
+            identity,
+            boot,
+            worker["funding"],
+            worker["protection"],
+            worker["scanner"],
+            worker["unstarted"],
+            *worker["runtimes"],
+        )
+        require(
+            identity not in permit["hosts"]
+            and identity not in proof["boots"]
+            and boot not in proof["boots"].values()
+            and worker["until_ns"] <= permit["hard_ns"]
+            and worker["scanner"] == permit["numerical_launch"]["scanner"]
+            and set(worker["unstarted_members"]) == set(check["members"])
+            and set(check["members"]).isdisjoint(
+                permit["carry_from"]["verified_runtimes"]
+            ),
+            "invalid independent probe scope",
+        )
+    else:
+        worker = permit["hosts"][identity]
+        fields(worker, role="worker", protected=True, paid=False)
+        boot = proof["boots"][identity]
     members = check["members"]
     root = Path(check["root"])
     require(
@@ -38,7 +75,7 @@ def supplemental(permit, proof):
     for item in members.values():
         pins(item["decision"], item["runtime"])
         require(item["runtime"] in worker["runtimes"], "unqualified build")
-    return {"platform_check": check | {"boot": proof["boots"][identity]}}
+    return {"platform_check": check | {"boot": boot}}
 
 
 def _scope(root, controller):
@@ -101,7 +138,7 @@ def _peer(target, scope, region):
     return peer
 
 
-def stage(previous, target, ident):
+def stage(previous, target, ident, *, origin=None):
     """The controller authenticates the source, then sends one capsule."""
     scope, region = _scope(target, True)
     base = authority.activation(target / "fleet")["carry_from"]["activation"]
@@ -136,7 +173,36 @@ def stage(previous, target, ident):
         "scope": digest(budget.approved(previous / "fleet", "preparer")),
         "edition": preparation._edition(previous),
     }
-    preparation._receipt(old, ticket, prior)
+    if "probe_only" in region:
+        member = "/".join(map(str, ident))
+        require(
+            origin is not None
+            and member in parent["carry_from"]["members"]
+            and member in region["probe_only"]["unstarted_members"]
+            and not (previous / "fleet/continuation.json").exists(),
+            "missing carried admission lineage",
+        )
+        import fcntl
+
+        with (origin / "evidence/import.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            evidence = capsule._origin_receipt(
+                origin,
+                old,
+                ticket,
+                parent,
+                budget.approved(previous / "fleet", "preparer"),
+                prior,
+                member,
+            )
+        derived = Journal(target, "production")
+        transport.send(
+            derived.base / "probe-source" / key,
+            derived.secret,
+            {"member": member, "ticket": ticket, "evidence": evidence},
+        )
+    else:
+        preparation._receipt(old, ticket, prior)
     require(
         preparation._edition(target) == ticket["edition"], "changed evidence edition"
     )
@@ -173,6 +239,8 @@ def probe(root, ident):
             and all(os.environ.get(k) == v for k, v in host._ENV.items()),
             "unqualified platform runtime",
         )
+        if "probe_only" in region:
+            require(qualification() == region["probe_only"]["scanner"], "probe scanner")
         operators.configure_cpu()
         row = capsule.manifest(journal, key)
         d = row["decision"]
@@ -254,6 +322,16 @@ def accept(previous, target, ident):
     changed = digest(decision)
     fields(result, decision=changed)
     derived = Journal(target, "production")
+    if "probe_only" in region:
+        source = transport.receive(derived.base / "probe-source" / key, derived.secret)
+        fields(source, member="/".join(map(str, ident)), ticket=result["ticket"])
+        fields(source["evidence"]["intermediate"], decision=key)
+        require(
+            authority.activation(target / "fleet")["from_ns"]
+            <= result["at"]
+            < region["until_ns"],
+            "outside probe interval",
+        )
     _publish(old, derived, ident, key, decision)
     transport.relay(peer, derived, "probes/" + key)
     transport.put(admission.decision_path(target, ident), encode(decision))

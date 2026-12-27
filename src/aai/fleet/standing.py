@@ -312,9 +312,9 @@ def cut(c):
         "intrinsic": [],
         "assessment": None,
         "reservations": {
-            k: {"stop": stop, "collect_until": end}
-            for k, stop, end in c.db.execute(
-                """select token,json_extract(cast(grant as text),'$.stop'),
+            k: {"stop": end if status == "captured" else stop, "collect_until": end}
+            for k, status, stop, end in c.db.execute(
+                """select token,status,json_extract(cast(grant as text),'$.stop'),
                           json_extract(cast(grant as text),'$.collect_until')
                    from attempts where ended is null"""
             )
@@ -391,7 +391,7 @@ def plan(c, at, free):
         """select count(*), coalesce(sum(size),0) from captures
            join attempts using(token) where status='captured' and ended is null"""
     ).fetchone()
-    if depth >= terms["depth"] or held >= min(terms["bytes"], terms["memory"]):
+    if depth >= terms["depth"] or held >= terms["bytes"]:
         reason = "capture queue at capacity"
         offers = {}
     else:

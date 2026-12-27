@@ -145,6 +145,12 @@ def _lanes(permit, proof, cap, *, folder=None):
         permit["namespace"],
     )
     extra = {}
+    if "settlement" in cap["storage"]["controller"]:
+        require(
+            cap["pricing"] == "bounded" and "standing" not in cap,
+            "only a bounded recovery may use the drained inventory",
+        )
+        extra["settlement"] = digest(cap["storage"]["controller"]["settlement"])
     if "standing" in cap:
         from . import standing
 

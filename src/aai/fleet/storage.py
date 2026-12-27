@@ -197,6 +197,52 @@ def charge(slot, t):
     return result
 
 
+def recovery_balance(doc):
+    """Use a signed, drained diagnosis inventory once, preserving later charges."""
+    from ..lineage import digest, fields, pins
+
+    cut = doc["cut"]
+    limits = doc["storage"]
+    report = limits["controller"]["settlement"]
+    nominal = cut["diagnostic_nominal"]
+    fields(cut, settlement=digest(report))
+    pins(cut["assessment"], report["inventory"])
+    fields(report, assessment=cut["assessment"], nominal=nominal)
+    active = {"controller", *(s["boot"] for s in doc["slots"].values())}
+    require(
+        "bounded" in doc
+        and doc["scope"]["stage"] == "recovery"
+        and 0 < report["at"] <= doc["issued_ns"]
+        and active == limits.keys()
+        and nominal.keys() | active == report["volumes"].keys(),
+        "incomplete recovery storage baseline",
+    )
+    for boot, volume in report["volumes"].items():
+        require(
+            all(
+                type(volume[k]) is int and volume[k] >= 0 for k in ("allocated", "free")
+            )
+            and (
+                boot not in active
+                or (
+                    limits[boot]["initial"] >= volume["allocated"]
+                    and limits[boot]["limit"] <= volume["allocated"] + volume["free"]
+                )
+            ),
+            "unfunded storage baseline",
+        )
+    # Drained, separately accounted volumes cannot supply new reservations.
+    # A missing boot or later write on such a volume is an accounting error.
+    result = {}
+    require(nominal.keys() <= cut["retained"].keys(), "missing nominal storage")
+    for boot, total in cut["retained"].items():
+        extra = total - nominal.get(boot, 0)
+        require(extra >= 0 and (boot in active or extra == 0), "unsettled write")
+        if boot in active:
+            result[boot] = extra
+    return result
+
+
 def check(limits, previous, concurrent):
     """Prior allocations stay charged. Active and new copies can all overlap."""
     retained = Counter(previous)
