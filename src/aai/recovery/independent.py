@@ -9,9 +9,11 @@ Keep the restored primary records read-only. Only the exercise branch and
 its separate diagnostic journal receive new observations.
 """
 
+import errno
 from hashlib import sha256
 from pathlib import Path
 from time import time_ns
+from uuid import UUID
 
 from .. import admission
 from ..design import read_design, require
@@ -35,19 +37,73 @@ _TRANSFER = (
 )
 
 
-def _disk(device):
+def _whole_disk(device):
+    disk = device.resolve(strict=True)
+    return disk.parent if (disk / "partition").exists() else disk
+
+
+def _gce_witness(disk):
+    """Match one Google SCSI Persistent Disk to its current udev GPT record."""
+    require(
+        (disk / "device/vendor").read_text().strip() == "Google"
+        and (disk / "device/model").read_text().strip() == "PersistentDisk",
+        "unsupported Google storage",
+    )
+    number = (disk / "dev").read_text().strip()
+    require(_whole_disk(Path("/sys/dev/block") / number) == disk, "device changed")
+    path = Path("/run/udev/data") / ("b" + number)
+    info = path.stat()
+    require(
+        info.st_uid == 0 and not info.st_mode & 0o022 and not path.is_symlink(),
+        "untrusted udev metadata",
+    )
+    values = {}
+    for line in path.read_text().splitlines():
+        if line.startswith("E:ID_"):
+            key, value = line[2:].split("=", 1)
+            require(key not in values, "ambiguous disk metadata")
+            values[key] = value
+    fields(
+        values,
+        ID_VENDOR="Google",
+        ID_MODEL="PersistentDisk",
+        ID_SCSI="1",
+        ID_PART_TABLE_TYPE="gpt",
+    )
+    table = UUID(values["ID_PART_TABLE_UUID"])
+    require(
+        table.int and str(table) == values["ID_PART_TABLE_UUID"].lower(), "GPT UUID"
+    )
+    return digest(["gce-pd-gpt-v1", str(table)])
+
+
+def _disk(device, gce_pd=None):
     """Use persistent device identifiers. Kernel major and minor numbers are reusable."""
-    disk = device.resolve()
-    if (disk / "partition").exists():
-        disk = disk.parent
+    disk = _whole_disk(device)
     for name in ("wwid", "device/wwid", "device/serial"):
         path = disk / name
-        if path.is_file() and (identity := path.read_text().strip()):
-            return digest(identity)
-    return None
+        try:
+            if path.is_file() and (identity := path.read_text().strip()):
+                require(gce_pd is None, "native disk identity available")
+                return digest(identity)
+        except OSError as exc:
+            if gce_pd is None or name != "device/wwid" or exc.errno != errno.EINVAL:
+                raise
+    if gce_pd is None:
+        return None
+    # A GPT UUID may be cloned. Require a separately attested provider ID
+    # and reject extra media, including another copy with the same UUID.
+    physical = {
+        _whole_disk(entry)
+        for entry in Path("/sys/class/block").iterdir()
+        if not entry.resolve(strict=True).is_relative_to("/sys/devices/virtual/block")
+    }
+    require(physical == {disk}, "expected one physical controller or restore volume")
+    fields(gce_pd, witness=_gce_witness(disk))
+    return authority.gce_disk(gce_pd)
 
 
-def _media(proof, paths):
+def _media(proof, paths, primary_pd=None):
     primary = set(proof["primary_disks"])
     restored = set(proof["restored_disks"])
     pins(*primary, *restored)
@@ -55,17 +111,31 @@ def _media(proof, paths):
         primary and restored and primary.isdisjoint(restored),
         "independent physical volumes",
     )
-    visible = {_disk(p) for p in Path("/sys/class/block").iterdir()} - {None}
+    devices = {host._mount(path.resolve(strict=True))["device"] for path in paths}
+    if primary_pd is None:
+        require("restored_gce_pd" not in proof, "unexpected volume binding")
+        visible = {_disk(p) for p in Path("/sys/class/block").iterdir()} - {None}
+    else:
+        pd = proof["restored_gce_pd"]
+        require(
+            primary == {authority.gce_disk(primary_pd)}
+            and restored == {authority.gce_disk(pd)}
+            and primary_pd["volume"] != pd["volume"]
+            and primary_pd["witness"] != pd["witness"],
+            "unverified or overlapping Google volumes",
+        )
+    mounted = {
+        _disk(Path("/sys/dev/block") / device, proof.get("restored_gce_pd"))
+        for device in devices
+    }
+    require(mounted <= restored, "dependency outside restored media")
+    if primary_pd is not None:
+        # _disk checks every physical device on this single-volume route.
+        visible = mounted
     require(
         primary.isdisjoint(visible) and restored <= visible,
         "primary present or restored device missing",
     )
-    for path in paths:
-        device = host._mount(path.resolve(strict=True))["device"]
-        require(
-            _disk(Path("/sys/dev/block") / device) in restored,
-            "dependency outside restored media",
-        )
     return visible
 
 
@@ -107,7 +177,9 @@ def _attestation(store, proof=None):
             [store.root / "n03-independent", store.root / "fleet/detached-decisions"]
         )
         originals = _paths(store.root)
-        visible = _media(proof, outputs + originals)
+        permit = authority.activation(store.root / "fleet")
+        pd = permit["hosts"][authority.role(permit, "controller")].get("gce_pd")
+        visible = _media(proof, outputs + originals, pd)
         detached.permissions(originals, outputs)
         detached.evidence(store.root / "fleet", proof, visible, time_ns())
     else:
@@ -283,7 +355,11 @@ def manifest(primary):
         host._mount(p.resolve(strict=True))["device"]
         for p in (primary.root, *_paths(primary.root))
     }
-    disks = {_disk(Path("/sys/dev/block") / device) for device in devices}
+    pd = None
+    if authority.single(primary.root / "fleet"):
+        permit = authority.activation(primary.root / "fleet")
+        pd = permit["hosts"][authority.role(permit, "controller")].get("gce_pd")
+    disks = {_disk(Path("/sys/dev/block") / device, pd) for device in devices}
     require(disks and None not in disks, "unidentified primary device")
     return _inventory(primary, disks)
 

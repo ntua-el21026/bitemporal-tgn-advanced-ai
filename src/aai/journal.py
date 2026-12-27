@@ -59,6 +59,16 @@ def private_dir(root):
     return root
 
 
+def export_lock(stream, mode):
+    """Fence native writers against local flock and NFS whole-file record locks."""
+    fcntl.flock(stream, mode)
+    # A Linux NFS client already translates flock to a record lock. Taking
+    # another on that descriptor could conflict with the client's own lock.
+    # Only the native end takes both. The caller owns this file until close.
+    if physical(Path(stream.name)) == Path(stream.name):
+        fcntl.lockf(stream, mode)
+
+
 def sync_directory(path):
     fd = os.open(path, os.O_DIRECTORY)
     try:
@@ -154,7 +164,7 @@ class Journal:
                     }
                 )
                 with (folder / "attempts.jsonl").open("ab", buffering=0) as f:
-                    fcntl.flock(f, fcntl.LOCK_EX)
+                    export_lock(f, fcntl.LOCK_EX)
                     line = self.sign(data).hex().encode() + b" " + data + b"\n"
                     require(f.write(line) == len(line), "incomplete attempt record")
                     os.fsync(f.fileno())

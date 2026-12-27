@@ -16,7 +16,7 @@ from pathlib import Path
 from ..admission import _implementation
 from ..design import read_design, require
 from ..evidence import unique
-from ..journal import Journal, atomic, physical, private_dir
+from ..journal import Journal, atomic, export_lock, physical, private_dir
 from ..lineage import digest
 from ..readback import canonical
 
@@ -161,7 +161,8 @@ class Store:
         folder = self.base / "locks"
         folder.mkdir(parents=True, mode=0o700, exist_ok=True)
         with (folder / digest(key)).open("a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock = export_lock if key == "handoff" else fcntl.flock
+            lock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield
 
     @contextmanager

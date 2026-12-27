@@ -61,6 +61,13 @@ def _positive(*values):
     return all(type(n) is int and n > 0 for n in values)
 
 
+def gce_disk(record):
+    """Bind the attested provider volume and the guest's GPT witness together."""
+    require(type(record) is dict and set(record) == {"volume", "witness"}, "disk proof")
+    pins(record["volume"], record["witness"])
+    return digest(["gce-pd-v1", record["volume"], record["witness"]])
+
+
 def _permit(doc, operator, delegate):
     from .budget import COURSE_END
 
@@ -137,6 +144,13 @@ def _permit(doc, operator, delegate):
             protected=True,
         )
         pins(identity, h["funding"], h["protection"])
+        if "gce_pd" in h:
+            require(
+                controller == "google"
+                and h["role"] == "controller"
+                and gce_disk(h["gce_pd"]) == doc["google_controller"]["ledger_disk"],
+                "unbound controller volume",
+            )
         require(
             _positive(h["until_ns"], h["storage"])
             and doc["from_ns"] < h["until_ns"] <= doc["hard_ns"],
@@ -173,10 +187,11 @@ def controller_ledger(permit, path):
     selection = permit["google_controller"]
     # Before initialization the directory is the future SQLite volume.
     device = host._mount(path.resolve(strict=True))["device"]
+    pd = permit["hosts"][selection["identity"]].get("gce_pd")
     require(
         not path.is_symlink()
         and host._boot() == selection["boot"]
-        and independent._disk(Path("/sys/dev/block") / device)
+        and independent._disk(Path("/sys/dev/block") / device, pd)
         == selection["ledger_disk"],
         "changed controller boot or ledger volume",
     )
