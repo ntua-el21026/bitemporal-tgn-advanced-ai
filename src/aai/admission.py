@@ -75,9 +75,13 @@ def _implementation():
         "temporal",
     )
     sources = [root / (name + ".py") for name in core]
+    from .scan import SOURCE, qualification
+
+    sources.extend([root / "scan.py", SOURCE])
     sources.extend(sorted((root / "operators").rglob("*.py")))
     return digest(
         {str(p.relative_to(root)): sha256(p.read_bytes()).hexdigest() for p in sources}
+        | {"live_scanner": qualification()}
     )
 
 

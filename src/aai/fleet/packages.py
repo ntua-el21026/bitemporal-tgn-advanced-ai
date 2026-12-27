@@ -282,7 +282,7 @@ class Binding:
         }
 
 
-def verify(worker, package, limits, binding):
+def verify(worker, package, limits, binding, *, receipt=None):
     """Read one immutable return. Report each original obligation separately.
 
     Scope comes from the receiver's expected package, never a worker summary.
@@ -291,10 +291,19 @@ def verify(worker, package, limits, binding):
     """
     limits.stop()
     u, frame, _, parent, _, reservation = binding.resolve(worker, package, limits)
+    if receipt is not None:
+        require(receipt["reservation"] == reservation, "foreign package receipt")
     j = worker.journal
     history = attempts(j, u)
     child = worker.isolated_reader(
-        u, [parent], prepared=(_Layouts(frame), acquire.describe(frame, worker.case))
+        u,
+        [parent],
+        prepared=(_Layouts(frame), acquire.describe(frame, worker.case)),
+        snapshot=(
+            reservation,
+            package.predecessor,
+            tuple(g for part in package.batches for g, _ in part.positions),
+        ),
     )
     verified, missing, rejected = {}, [], {}
     for part in package.batches:
@@ -349,7 +358,7 @@ def execute(worker, package, limits, binding):
             worker, package, limits
         )
         prepared = _Layouts(frame), acquire.describe(frame, worker.case)
-        canonical = Prefixes(worker.case, frame, context, worker.metrics)
+        canonical = Prefixes(worker.case, frame, (context, reservation), worker.metrics)
         resident = _Batch(package.predecessor, original, canonical)
         worker.metrics["batches"] += 1
         completed = []

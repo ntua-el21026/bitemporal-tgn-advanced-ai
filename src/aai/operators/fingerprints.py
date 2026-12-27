@@ -58,7 +58,7 @@ def _feature_encoder():
     return encode
 
 
-def _stream(value, update, *, rows=False):
+def _stream(value, update, *, rows=False, literals=None):
     encode_features = None
 
     def add(tag, data):
@@ -68,7 +68,10 @@ def _stream(value, update, *, rows=False):
 
     def visit(x):
         nonlocal encode_features
-        if torch.is_tensor(x):
+        if literals and id(x) in literals:
+            # Fresh canonical bytes, constructed during this same traversal.
+            update(literals[id(x)])
+        elif torch.is_tensor(x):
             t = x.detach().to("cpu").contiguous()
             add(b"T", canonical([str(t.dtype), list(t.shape)]))
             # The byte span is already contiguous on CPU. hashlib consumes its
@@ -114,10 +117,10 @@ def _stream(value, update, *, rows=False):
         encode_features = None
 
 
-def fingerprint(value):
+def fingerprint(value, *, literals=None):
     """Content identity over nested scalar, tensor and container types."""
     h = hashlib.sha256()
-    _stream(value, h.update)
+    _stream(value, h.update, literals=literals)
     return h.hexdigest()
 
 

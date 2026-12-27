@@ -23,7 +23,24 @@ from ..recovery.store import Store
 from . import authority, budget, graph, review, storage, transport
 from .deadline import check_write, writes_before
 
-SCHEMA = """
+_COSTS = (
+    "transfer",
+    "readback",
+    "transfer_interrupted",
+    "incomplete_io",
+    "handoff yield",
+    "capture",
+    "verification startup",
+    "verification submitted",
+    "verification",
+    "verification lost",
+    "verification discarded",
+    "revalidation",
+    "commit",
+    "receipt",
+)
+
+SCHEMA = f"""
 CREATE TABLE handoff(token PRIMARY KEY,failures,next_ns,detail);
 CREATE TABLE requests(sequence INTEGER PRIMARY KEY,cut,identity UNIQUE,body,until_ns,state);
 CREATE TABLE progress(epoch);
@@ -38,7 +55,7 @@ CREATE UNIQUE INDEX one_live ON attempts(lane) WHERE ended IS NULL;
 CREATE TABLE recovery_publications(token PRIMARY KEY,signature BLOB NOT NULL);
 CREATE TABLE events(seq INTEGER PRIMARY KEY,at,event,detail);
 CREATE TRIGGER charge AFTER INSERT ON events
-WHEN NEW.event IN ('transfer','readback','transfer_interrupted','incomplete_io','handoff yield')
+WHEN NEW.event IN {_COSTS}
 BEGIN UPDATE progress SET epoch=epoch+1; END;
 CREATE TRIGGER reserve AFTER INSERT ON attempts BEGIN UPDATE progress SET epoch=epoch+1; END;
 CREATE TRIGGER transition AFTER UPDATE OF ended,grant,status,output ON attempts BEGIN UPDATE progress SET epoch=epoch+1; END;
@@ -293,8 +310,9 @@ class Controller:
             "insert into events(at,event,detail) values(?,?,?)",
             (time_ns(), event, json.dumps(detail)),
         )
-        if event in ("transfer", "readback"):
+        if event in ("transfer", "readback", "capture"):
             self._payload_seq = cursor.lastrowid
+        return cursor.lastrowid
 
     def _interruption(self, event, token, elapsed, **detail):
         # A mount can fail on exit after its payload was committed. The
@@ -302,12 +320,22 @@ class Controller:
         # Check the row on failure only, since a timer can roll back its insert.
         if self._payload_seq is not None:
             row = self.db.execute(
-                """select detail from events where seq=? and event in ('transfer','readback')
+                """select detail from events where seq=? and event in ('transfer','readback','capture')
                    and json_extract(detail,'$.token')=?""",
                 (self._payload_seq, token),
             ).fetchone()
             if row:
                 elapsed -= json.loads(row["detail"])["elapsed_ns"]
+                if getattr(self, "verification", None) is not None:
+                    # Exclude committed inline subphases from an interrupted
+                    # mount. Detached service can overlap the writer.
+                    elapsed -= self.db.execute(
+                        """select coalesce(sum(json_extract(detail,'$.elapsed_ns')),0)
+                        from events where seq>? and json_extract(detail,'$.token')=? and
+                        (event in ('revalidation','commit') or
+                        (event='verification' and json_extract(detail,'$.submission') is null))""",
+                        (self._payload_seq, token),
+                    ).fetchone()[0]
                 detail["payload_seq"] = self._payload_seq
         with self.db:
             self.log(event, token=token, elapsed_ns=elapsed, **detail)
@@ -524,6 +552,18 @@ class Controller:
             for r in self.db.execute("""select json_extract(detail,'$.token'),count(*),sum(json_extract(detail,'$.elapsed_ns'))
             from events where event in ('transfer_interrupted','incomplete_io') group by 1 order by 1""")
         ]
+        costs = []
+        for record in self.db.execute(f"""select event,count(*),
+                sum(json_extract(detail,'$.elapsed_ns')),sum(json_extract(detail,'$.bytes')),
+                count(json_extract(detail,'$.queue_ns')) filter(where event='verification'),
+                sum(json_extract(detail,'$.queue_ns')) filter(where event='verification')
+            from events where event in {_COSTS} group by event order by event"""):
+            costs.append(list(record[:4]))
+            if record[4]:
+                result["verification_queue"] = {
+                    "observed": record[4],
+                    "elapsed_ns": record[5],
+                }
         unresolved = [
             k
             for (k,) in self.db.execute(
@@ -545,11 +585,7 @@ class Controller:
             charged_ns=self.db.execute(
                 "select coalesce(sum(ended-started),0) from attempts"
             ).fetchone()[0],
-            costs=[
-                list(r)
-                for r in self.db.execute("""select event,count(*),sum(json_extract(detail,'$.elapsed_ns')),sum(json_extract(detail,'$.bytes')) from events
-            where event in ('transfer','readback','transfer_interrupted','incomplete_io','handoff yield') group by event order by event""")
-            ],
+            costs=costs,
         )
         if not self.db.in_transaction:
             self.cached = epoch, result
@@ -1165,6 +1201,8 @@ class Controller:
             token = row["token"]
             if guard is not None and not guard(row):
                 return False
+            if guard is not None:
+                commit_start = monotonic_ns()
             current = self._active(row)
             if current is None or any(
                 current[k] != row[k] for k in ("status", "expires", "beat")
@@ -1212,6 +1250,11 @@ class Controller:
             if self.graph[row["id"]]["exclusive"]:
                 acceptance.seal(self.db, self.journal, token)
             self.log(state, token=token, reason=detail)
+        if guard is not None:
+            with self.db:
+                self.log(
+                    "commit", token=token, elapsed_ns=monotonic_ns() - commit_start
+                )
 
     def publish(self, row, job):
         # A duplicate notification may refer to a previously completed generation.
@@ -1269,7 +1312,9 @@ class Controller:
                 detail = json.dumps(output["excluded"]) if output["excluded"] else None
             else:
                 pool = getattr(self, "verification", None)
-                if pool is not None and not receipt["error"]:
+                if pool is not None and (
+                    row["token"] in pool.pending or not receipt["error"]
+                ):
                     result = pool.diagnostic(row, g, job)
                     if result is None:
                         return
@@ -1421,6 +1466,8 @@ class Controller:
 
     def reconcile(self):
         if getattr(self, "verification", None) is not None:
+            self.verification.parents = None
+            self.verification.sweep += 1
             self.verification.discard_inactive()
         # Due collections precede all speculative work, including a transfer
         # retry. Elsewhere capture leases and authenticated receipts first.
@@ -1514,6 +1561,20 @@ class Controller:
             try:
                 with _controller_window(limit):
                     self._receive(row, capture=capture)
+                    if capture and getattr(self, "verification", None) is not None:
+                        active = self._active(row)
+                        if active is not None and (
+                            active["status"] == "publishing"
+                            or active["beat"] != row["beat"]
+                        ):
+                            with self.db:
+                                self.log(
+                                    "receipt",
+                                    token=row["token"],
+                                    elapsed_ns=monotonic_ns() - start,
+                                    renewal=active["beat"] != row["beat"],
+                                    captured=active["status"] == "publishing",
+                                )
                 return True
             except (OSError, _Boundary) as exc:
                 elapsed = monotonic_ns() - start

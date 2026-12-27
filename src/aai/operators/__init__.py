@@ -213,8 +213,7 @@ class Frozen:
 
     def live(self):
         """Observe actual stores before any export can reconstruct derived indexes."""
-        self.identity()
-        return access.components(self.op)
+        return self._traced_components(range(self.op.nodes))
 
     def fork(self):
         return self.fork_with_identity()[0]

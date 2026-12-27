@@ -39,6 +39,55 @@ def _coordinates(left, right):
         yield left, right
 
 
+def _aligned_words(left, right):
+    """Flat event and neighbor sequences dominate complete history readback."""
+    if (
+        type(left) in (tuple, list)
+        and type(right) in (tuple, list)
+        and left == right
+        and all(type(x) is int for x in left)
+        and all(type(x) is int for x in right)
+    ):
+        return True
+    return _discrete(left) == _discrete(right)
+
+
+def _memory_error(left, right, err):
+    """Keep the original coordinate order, reference tolerance and norm recurrence."""
+    if (
+        type(left) in (tuple, list)
+        and type(right) in (tuple, list)
+        and len(left) == len(right)
+        and all(type(v) is float and isfinite(v) for v in left)
+        and all(type(v) is float and isfinite(v) for v in right)
+    ):
+        # In particular, equal integer and float values cannot use this shortcut.
+        pairs = zip(left, right, strict=True)
+    else:
+        pairs = _coordinates(left, right)
+    n = inside = outside = 0
+    peak, norm, reference = err["max_abs"], err["l2"], err["reference_l2"]
+    for a, b in pairs:
+        n += 1
+        if b:
+            reference = hypot(reference, b)
+        if a == b:
+            continue
+        delta = abs(a - b)
+        require(isfinite(delta), "invalid state subtraction")
+        if in_band(a, b):
+            inside += 1
+        else:
+            outside += 1
+        peak = max(peak, delta)
+        norm = hypot(norm, delta)
+    err["coordinates"] += n
+    err["inside"] += inside
+    err["outside"] += outside
+    err.update(max_abs=peak, l2=norm, reference_l2=reference)
+    return outside == 0
+
+
 def compare_state(actual, reference, nodes, model):
     """Order and indices are discrete. Compare aligned memory coordinates in their own roles."""
     owners = {str(i) for i in range(nodes)}
@@ -77,20 +126,9 @@ def compare_state(actual, reference, nodes, model):
                         "reference_l2": 0.0,
                     },
                 )
-                passed = True
-                for a, b in _coordinates(fields[field], base):
-                    delta = abs(a - b)
-                    require(isfinite(delta), "invalid state subtraction")
-                    ok = in_band(a, b)
-                    passed &= ok
-                    err["coordinates"] += 1
-                    err["inside"] += int(delta > 0 and ok)
-                    err["outside"] += int(not ok)
-                    err["max_abs"] = max(err["max_abs"], delta)
-                    err["l2"] = hypot(err["l2"], delta)
-                    err["reference_l2"] = hypot(err["reference_l2"], b)
+                passed = _memory_error(fields[field], base, err)
             else:
-                passed = _discrete(fields[field]) == _discrete(base)
+                passed = _aligned_words(fields[field], base)
             if not passed:
                 differences.append(label)
         if differences:

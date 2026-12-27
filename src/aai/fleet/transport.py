@@ -427,7 +427,9 @@ def capture_diagnostic(job, grant, namespace, target, unit):
     return count, rejected
 
 
-def verify_diagnostic(reader, task, rejected, *, count=0, publish=None, expected=None):
+def verify_diagnostic(
+    reader, task, rejected, *, count=0, publish=None, expected=None, cache=None
+):
     """The serial path streams each child. A detached reader has no publisher."""
     from ..progress import attempts, claims
 
@@ -435,7 +437,8 @@ def verify_diagnostic(reader, task, rejected, *, count=0, publish=None, expected
     unit = reader.units[task["unit"]]
     history = attempts(reader.journal, unit)
     successful = {}
-    cache = {}
+    if cache is None:
+        cache = {}
     parents = [reader.read(reader.units[k], cache) for k in unit.parents]
     if expected is not None and expected != {
         k: encode(v.pins) for k, v in cache.items()

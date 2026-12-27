@@ -11,13 +11,16 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
 from itertools import islice
 from struct import Struct
 
+import numpy as np
 import torch
 
 from ..design import require
-from .common import Event
+from ..scan import scanner
+from .common import Event, ObservedEvents
 from .fingerprints import fingerprint, history_fingerprint, rng_state, row_words
 from .graph import TemporalGraphOperator, _check_message
 from .history import HistoryOperator
@@ -69,7 +72,92 @@ def _banks(*values):
         prior[device] = end
 
 
-def _tgb(op, incidence=None):
+_SCAN = scanner()
+
+
+def _typed(op, literals, incidence=None):
+    """One exact pass over current inputs. No temporal observation is cached."""
+    require(type(op.events) is ObservedEvents, "different live event store")
+    graph = isinstance(op, TemporalGraphOperator)
+    size = op.config["neighbors"] if graph else 0
+    h = sha256()
+    data, words, tick, availability = _SCAN(
+        op.events._by_id,
+        Event,
+        op.ordinals if graph else None,
+        op.nodes,
+        op.width,
+        size,
+        h.update,
+        incidence,
+    )
+    if graph:
+        literals[id(op.ordinals)] = words
+    index = np.frombuffer(data, dtype=np.int64).reshape(op.nodes, 4 + 2 * size)
+    return h.hexdigest(), (tick, availability) if op.events else None, index
+
+
+def _packed_messages(op, raw, literals):
+    """Read each native tensor, comparing all FP32 words, including signed zero."""
+    from .fingerprints import canonical
+
+    def frame(tag, value):
+        return tag + len(value).to_bytes(8, "big") + value
+
+    def scalar(n):
+        return frame(b"J", str(n).encode("ascii"))
+
+    def prefix(dtype, shape, size):
+        return frame(b"T", canonical([dtype, shape])) + b"B" + size.to_bytes(8, "big")
+
+    # _check_message has checked shape, device and dtype of each source.
+    # cat makes logical copies in the same order as contiguous().numpy().
+    columns = [torch.cat([row[i] for _, _, row in raw]) for i in range(4)]
+    expected = []
+    features = []
+    for rev, owner, _ in raw:
+        e = op.events[(op.pending_dst if rev else op.pending_src)[owner]]
+        expected.append((owner, e.src if rev else e.dst, e.tick))
+        features.append(e.feature)
+    require(
+        torch.equal(torch.stack(columns[:3], dim=1), op.long(expected))
+        and torch.equal(
+            columns[3].view(torch.int32), op.floats(features).view(torch.int32)
+        ),
+        "Live pending role endpoints, clock or message differ",
+    )
+    n = len(raw)
+    ids = prefix("torch.int64", [1], 8)
+    msg = prefix("torch.float32", [1, op.width], 4 * op.width)
+    start = frame(b"U", b"3")
+    row_header = frame(b"U", b"4")
+    packed = bytearray(frame(b"L", str(n).encode("ascii")))
+    values = [
+        t.contiguous().view(torch.uint8).reshape(n, -1).numpy().tobytes()
+        for t in columns
+    ]
+    width = op.width * 4
+    for i, (rev, owner, row) in enumerate(raw):
+        require(type(row) is tuple, "changed native message type")
+        offset = 8 * i
+        packed.extend(
+            start
+            + scalar(rev)
+            + scalar(owner)
+            + row_header
+            + ids
+            + values[0][offset : offset + 8]
+            + ids
+            + values[1][offset : offset + 8]
+            + ids
+            + values[2][offset : offset + 8]
+            + msg
+            + values[3][i * width : (i + 1) * width]
+        )
+    literals[id(raw)] = packed
+
+
+def _tgb(op, incidence=None, *, index=None, literals=None):
     loader, mem = op.loader, op.memory
     n, size = op.nodes, op.config["neighbors"]
     require(
@@ -79,7 +167,8 @@ def _tgb(op, incidence=None):
         and loader.size == size,
         "Live loader cursor or width differs",
     )
-    _check(op.ordinals, list(op.events), "TGB ordinals")
+    if index is None:
+        _check(op.ordinals, list(op.events), "TGB ordinals")
     for value in (loader.neighbors, loader.e_id):
         require(
             value.dtype == torch.long
@@ -92,28 +181,43 @@ def _tgb(op, incidence=None):
     slots = {}
     _independent_rows(op.pending_src, op.pending_dst, mem.msg_s_store, mem.msg_d_store)
     roles = ({}, {})
-    for ordinal, e in enumerate(op.events.values()):
-        for node, peer in ((e.src, e.dst), (e.dst, e.src)):
-            if incidence is not None and node in incidence:
-                incidence[node].append(e.eid)
-            if node not in slots:
-                slots[node] = deque(maxlen=size)
-            slots[node].appendleft((ordinal, peer))
-        roles[0][e.src] = roles[1][e.dst] = e.eid
-    # Bound conversion to Python integers even on a large catalog.
-    for start in range(0, n, 512):
-        ids = loader.e_id[start : start + 512].tolist()
-        peers = loader.neighbors[start : start + 512].tolist()
-        for node, (indices, neighbors) in enumerate(
-            zip(ids, peers, strict=True), start
-        ):
-            row = slots.get(node, ())
-            require(
-                list(zip(indices[: len(row)], neighbors[: len(row)], strict=True))
-                == list(row)
-                and all(i == -1 for i in indices[len(row) :]),
-                "Live active neighbor or insertion ordinal differs",
+    if index is not None:
+        # Reconstruct the expected insertion window independently of the loader.
+        expected = index[:, 4::2]
+        ids, peers = loader.e_id.numpy(), loader.neighbors.numpy()
+        active = expected >= 0
+        require(
+            np.array_equal(ids, expected)
+            and np.array_equal(peers[active], index[:, 5::2][active]),
+            "Live active neighbor or insertion ordinal differs",
+        )
+        for reverse in range(2):
+            roles[reverse].update(
+                (k, v) for k, v in enumerate(index[:, reverse].tolist()) if v >= 0
             )
+    else:
+        for ordinal, e in enumerate(op.events.values()):
+            for node, peer in ((e.src, e.dst), (e.dst, e.src)):
+                if incidence is not None and node in incidence:
+                    incidence[node].append(e.eid)
+                if node not in slots:
+                    slots[node] = deque(maxlen=size)
+                slots[node].appendleft((ordinal, peer))
+            roles[0][e.src] = roles[1][e.dst] = e.eid
+        # Bound conversion to Python integers even on a large catalog.
+        for start in range(0, n, 512):
+            ids = loader.e_id[start : start + 512].tolist()
+            peers = loader.neighbors[start : start + 512].tolist()
+            for node, (indices, neighbors) in enumerate(
+                zip(ids, peers, strict=True), start
+            ):
+                row = slots.get(node, ())
+                require(
+                    list(zip(indices[: len(row)], neighbors[: len(row)], strict=True))
+                    == list(row)
+                    and all(i == -1 for i in indices[len(row) :]),
+                    "Live active neighbor or insertion ordinal differs",
+                )
 
     # Read the actual message words, before the lossy reduction to stable IDs.
     device = mem.memory.device
@@ -132,14 +236,17 @@ def _tgb(op, incidence=None):
                     _check_message(row, 0, op.width, device)
                 continue
             _check_message(row, 1, op.width, device)
-            e = op.events[pending[owner]]
-            u, v = (e.dst, e.src) if reverse else (e.src, e.dst)
-            require(
-                tuple(int(t.item()) for t in row[:3]) == (u, v, e.tick),
-                "Live pending role endpoints or clock differ",
-            )
-            _check(row[3], op.floats([e.feature]), "pending role message")
+            if index is None:
+                e = op.events[pending[owner]]
+                u, v = (e.dst, e.src) if reverse else (e.src, e.dst)
+                require(
+                    tuple(int(t.item()) for t in row[:3]) == (u, v, e.tick),
+                    "Live pending role endpoints or clock differ",
+                )
+                _check(row[3], op.floats([e.feature]), "pending role message")
             raw.append((reverse, owner, row))
+    if raw and index is not None:
+        _packed_messages(op, raw, literals)
     _banks(
         loader.e_id,
         loader.neighbors,
@@ -166,7 +273,7 @@ def _tgb(op, incidence=None):
     )
 
 
-def _jodie(op, incidence=None):
+def _jodie(op, incidence=None, *, index=None, literals=None):
     _banks(op.user_bank, op.item_bank)
     _independent_rows(op.previous, op.user_clock, op.item_clock)
     users = {u: i for i, u in enumerate(op.config["user_ids"])}
@@ -177,14 +284,23 @@ def _jodie(op, incidence=None):
     previous = [op.dummy] * len(users)
     user = [op.origin] * len(users)
     item = [op.origin] * (op.dummy + 1)
-    for e in op.events.values():
-        if incidence is not None:
-            for node in (e.src, e.dst):
-                if node in incidence:
-                    incidence[node].append(e.eid)
-        u, v = users[e.src], items[e.dst]
-        previous[u] = v
-        user[u] = item[v] = e.tick
+    if index is not None:
+        for node, (src, dst, ut, it) in enumerate(index.tolist()):
+            if src >= 0:
+                u = users[node]
+                previous[u] = items[op.events[src].dst]
+                user[u] = ut
+            if dst >= 0:
+                item[items[node]] = it
+    else:
+        for e in op.events.values():
+            if incidence is not None:
+                for node in (e.src, e.dst):
+                    if node in incidence:
+                        incidence[node].append(e.eid)
+            u, v = users[e.src], items[e.dst]
+            previous[u] = v
+            user[u] = item[v] = e.tick
     _check(op.previous, previous, "JODIE previous item")
     _check((op.user_clock, op.item_clock), (user, item), "JODIE role clocks")
     return (
@@ -271,7 +387,7 @@ def session(op, metrics, *, warm, fork, recovery=False):
     # This limit only controls reuse. Later rows always use the full encoder.
     limit, budget = (350000, 64 << 20) if recovery else (65536, 12 << 20)
     pack = Struct(f">{op.width}d").pack
-    if warm:
+    if warm and _SCAN is None:
         source = iter(op.events.values())
         while len(rows) < limit:
             part = tuple(islice(source, min(limit - len(rows), 64)))
@@ -398,7 +514,12 @@ def witness(op, *, device=None, incidence=None):
         and not getattr(op, "live_rows", None),
         "Unfrozen or unsupported live operator",
     )
-    history, extrema = _live_history(op)
+    literals = {}
+    fast = _SCAN is not None and target == "cpu" and model in ("M1", "M2", "M3")
+    if fast:
+        history, extrema, index = _typed(op, literals, incidence)
+    else:
+        history, extrema = _live_history(op)
     _check(op.events.extrema, extrema, "history extrema")
     params = dict(op.named_parameters())
     require(
@@ -415,7 +536,11 @@ def witness(op, *, device=None, incidence=None):
         op.width,
         op.scale,
         dict(op.named_buffers()),
-        _ROUTES[model][1](op, incidence),
+        (
+            _ROUTES[model][1](op, incidence, index=index, literals=literals)
+            if fast
+            else _ROUTES[model][1](op, incidence)
+        ),
     )
     return LiveWitness(
         model,
@@ -423,7 +548,7 @@ def witness(op, *, device=None, incidence=None):
         fingerprint(params),
         fingerprint(rng_state(target)),
         history,
-        fingerprint(stores),
+        fingerprint(stores, literals=literals),
     )
 
 
@@ -475,6 +600,8 @@ def _backing(op):
     seen, stores = {}, []
 
     def visit(value):
+        if type(value) in (Event, int, float, str, bytes):
+            return
         if id(value) in seen:
             return
         if isinstance(value, tuple):

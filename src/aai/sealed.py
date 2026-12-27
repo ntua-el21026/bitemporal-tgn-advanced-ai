@@ -164,3 +164,56 @@ def open_case(root: Path, member: Member) -> Projection:
     )
     _issued[case] = True
     return case
+
+
+def development_projection(case):
+    """Project an issued development admission for model-free verification."""
+    verify_case(case)
+    require(
+        case.namespace == "development" and case.role == "diagnosis", "wrong projection"
+    )
+
+    def rows(events):
+        return [
+            [e.eid, e.source, e.destination, e.src, e.dst, e.tick, e.available]
+            for e in events
+        ]
+
+    return canonical(
+        [
+            case.key,
+            case.dataset,
+            case.model,
+            case.seed,
+            case.catalog,
+            case.nodes,
+            rows(case.events),
+            rows(case.warmup),
+            case.chronology,
+        ]
+    )
+
+
+def receive_development(payload, grant):
+    """Open only the writer's development projection, never a production witness."""
+    key, ds, model, seed, catalog, nodes, events, warm, chronology = json.loads(payload)
+    require(
+        grant["namespace"] == "development"
+        and grant["admission"] == key
+        and grant["task"]["member"] == f"{ds}/{model}/{seed}",
+        "wrong projection identity",
+    )
+    case = Projection(
+        ds,
+        model,
+        seed,
+        key,
+        nodes,
+        tuple(catalog),
+        tuple(Event(*e, ()) for e in warm),
+        tuple(Event(*e, ()) for e in events),
+        tuple(chronology),
+        namespace="development",
+    )
+    _issued[case] = True
+    return case

@@ -23,9 +23,13 @@ class Changes:
             ):
                 self.paths.add(path)
 
-    def wait(self, seconds):
-        if select.select([self.fd], [], [], seconds)[0]:
+    def wait(self, seconds, completion=None):
+        watched = [self.fd] if completion is None else [self.fd, completion]
+        ready = select.select(watched, [], [], seconds)[0]
+        if self.fd in ready:
             os.read(self.fd, 65536)
+        if completion in ready:
+            os.eventfd_read(completion)
 
     def close(self):
         os.close(self.fd)

@@ -246,7 +246,7 @@ def _host_limits(role, facts, host, seats):
             )
 
 
-def placement(permit, proof, capacity, resources, now_ns):
+def placement(permit, proof, capacity, resources, now_ns, *, bridge=None):
     """Check proposed N03 seats. This planning result is not a signed delegation."""
     fields(proof, **authority.binding(permit), purpose="binding")
     authority.inventory(permit, proof)
@@ -297,10 +297,17 @@ def placement(permit, proof, capacity, resources, now_ns):
     members = {
         m: r for s in capacity["slots"].values() for m, r in s["members"].items()
     }
-    require(
-        capacity["admissions"].items() <= resources["admissions"].items(),
-        "old admission removed",
-    )
+    if bridge is None:
+        require(
+            capacity["admissions"].items() <= resources["admissions"].items(),
+            "old admission removed",
+        )
+    else:
+        fields(bridge, schema="aai-bridged-n03-v2", admissions=resources["admissions"])
+        require(
+            capacity["admissions"].keys() <= resources["admissions"].keys(),
+            "old member removed",
+        )
     pins(*resources["admissions"].values())
     charges = []
     storage_limits = resources["storage"]
@@ -507,7 +514,15 @@ def _signed(folder, statement, signature, approval, decision):
 
 
 def authorize(
-    root, statement, signature, approval, decision, *, source=None, timeout=None
+    root,
+    statement,
+    signature,
+    approval,
+    decision,
+    *,
+    source=None,
+    timeout=None,
+    readers=None,
 ):
     """Verify an offline candidate against the actual paused archive and running code.
 
@@ -522,6 +537,50 @@ def authorize(
     fields(doc, namespace=old["namespace"], run=old["run"], code=budget.code())
     if old["namespace"] == "production":
         require("google_controller" in old, "unsupported controller")
+    if "bridge" in doc:
+        from .bridge import qualify
+
+        require(source is not None and readers is not None, "missing replay operands")
+        original = predecessor(
+            root, source, doc["predecessor_source"], timeout, compare=True
+        )
+        if old["namespace"] == "production":
+            from ..journal import Journal
+            from ..sealed import open_case
+
+            roots = {r.journal.base.parents[1] for r in readers.values()}
+            require(
+                len(roots) == 1 and root not in roots, "separate candidate authority"
+            )
+            (candidate,) = roots
+            j = Journal(candidate, "production")
+            admissions = policy._admissions(
+                candidate, doc["resources"]["slots"], original["clock"], j
+            )
+            require(
+                authority.recorded(candidate) == original["clock"]
+                and admissions == doc["resources"]["admissions"]
+                and set(readers) == set(admissions),
+                "unconfirmed candidate admissions",
+            )
+            for member, pin in admissions.items():
+                ds, model, seed = member.split("/")
+                projection = open_case(candidate, (ds, model, int(seed)))
+                require(
+                    projection.key == pin == readers[member].case.key,
+                    "changed candidate projection",
+                )
+        fields(doc, prior=original, bridge=qualify(original, readers))
+        fields(doc["resources"], retained=original["retained"])
+        require(old["code"] != doc["code"], "missing execution transition")
+        return placement(
+            old,
+            budget.approved(folder, "binding"),
+            budget.approved(folder, "capacity"),
+            doc["resources"],
+            time.time_ns(),
+            bridge=doc["bridge"],
+        )
     if old["namespace"] == "production" or source is not None:
         require(
             source is not None and timeout is not None,

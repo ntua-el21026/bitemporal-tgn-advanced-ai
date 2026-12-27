@@ -35,12 +35,13 @@ class Continuous(Prefixes):
     requires the exact effective input words and a live, independent owner.
     """
 
-    def __init__(self, case, frame, binding, metrics, predecessor):
+    def __init__(self, case, frame, binding, metrics, predecessor, *, audit=False):
         super().__init__(case, frame, binding, metrics)
         self.ticks = tuple(frame.tick(g) for g in frame.positions)
         self.context = digest(["continuous-v1", getpid(), self.context, self.ticks])
         self.cuts = {}
-        saved = _parked.pop(case, None)
+        # Original predecessor audits never consume a parked trajectory.
+        saved = None if audit else _parked.pop(case, None)
         if saved is not None:
             context, previous, seal, arms = saved
             require(

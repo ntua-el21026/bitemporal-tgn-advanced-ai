@@ -227,7 +227,7 @@ def _records(c, cut):
     return committed
 
 
-def snapshot(root):
+def snapshot(root, *, compare=False):
     """Verify an externally trusted, quiescent archive. No controller is constructed."""
     folder = root / "fleet"
     permit = authority.activation(folder)
@@ -263,8 +263,11 @@ def snapshot(root):
         capacities = _decisions(folder, c, permit, proof, cap)
         committed = _records(c, cut)
         tables = _tables(c.db)
+        generations = dict(
+            c.db.execute("select id,generation from tasks where generation>0")
+        )
     study = read_design()
-    records = {}
+    records, comparisons = {}, {}
     member = None
     for key, expected in sorted(committed.items()):
         ds, model, seed = key.split(":")[0].split("/")
@@ -281,7 +284,11 @@ def snapshot(root):
                 case.key == cap["admissions"][key.split(":")[0]], "different member"
             )
             cache = {}
-        records[key] = readback(reader, reader.units[key], expected, cache)
+        unit = reader.units[key]
+        if compare:
+            comparisons[key] = export(reader, unit, expected, cache)
+        else:
+            records[key] = readback(reader, unit, expected, cache)
     history = {
         "activation": digest(permit),
         "proof": digest(proof),
@@ -297,6 +304,15 @@ def snapshot(root):
         "records": digest(records),
         "retained": cut["retained"],
     }
+    if compare:
+        history.update(
+            records=digest(comparisons),
+            comparison=comparisons,
+            done=cut["done"],
+            generations=generations,
+            partial=cut["partial"],
+            recovery_producer=budget.producer(),
+        )
     return permit, proof, cap, history
 
 
@@ -321,7 +337,7 @@ def source_pin(source):
     return digest(files)
 
 
-def predecessor(root, source, pin, timeout):
+def predecessor(root, source, pin, timeout, *, compare=False):
     """Read an immutable old release in a clean interpreter with the v1 controller fenced."""
     import fcntl
     import os
@@ -353,14 +369,14 @@ require(Path(budget.__file__).resolve() == src / "src/aai/fleet/budget.py"
 __package__ = "aai.fleet"
 """
     tail = """
-permit, proof, cap, history = snapshot(root)
+permit, proof, cap, history = snapshot(root, compare=compare)
 require(history["code"] == str(expected), "legacy identity")
 print(json.dumps(history))
 """
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("PYTHON") or k == "PYTHONHASHSEED"
+        if not k.startswith(("PYTHON", "AAI_SCAN_")) or k == "PYTHONHASHSEED"
     }
     with (root / "fleet/controller.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -368,9 +384,104 @@ print(json.dumps(history))
             [sys.executable, "-sPB", "-", source, root, permit["code"]],
             cwd=source,
             env=env,
-            input=(harness + Path(__file__).read_text() + tail).encode(),
+            input=(
+                harness
+                + Path(__file__).read_text()
+                + f"\ncompare={bool(compare)!r}\n"
+                + tail
+            ).encode(),
             stdout=subprocess.PIPE,
             check=True,
             timeout=timeout,
         )
     return _load(result.stdout)
+
+
+def operands(decision):
+    """The implementation is a separate identity. All other admission fields must agree."""
+    return digest({k: v for k, v in decision.items() if k != "code"})
+
+
+def export(reader, unit, expected, cache, *, witness=False):
+    """Produce a compact immutable comparison manifest inside the original interpreter."""
+    from .. import acquire, admission
+    from ..evidence import read
+
+    j = reader.journal
+    case = reader.case
+    decision = (
+        case.decision
+        if j.namespace == "development"
+        else read(
+            admission.decision_path(
+                j.base.parents[1], (case.dataset, case.model, case.seed)
+            )
+        )
+    )
+    require(digest(decision) == case.key, "old admission identity")
+    require(
+        unit.family in ("original", "controls", "dense", "isolated"),
+        "unsupported legacy unit",
+    )
+    require(
+        set(j.folder(unit).glob("*.group")) == {j.path(unit, i) for i in expected},
+        "unowned legacy groups",
+    )
+    series = reader.read(unit, cache, partial=True)
+    require(series.pins == expected, "different legacy prefix")
+    groups = tuple(series.pins)
+    frame = reader.frame(unit)
+    order = tuple(i for i in frame.positions if i in expected)
+    require(
+        groups == order
+        and (
+            unit.family == "isolated" or groups == tuple(frame.positions[: len(groups)])
+        ),
+        "changed legacy order",
+    )
+    claims = guard(j, unit, groups)
+    records = []
+    previous = None
+    for i in groups:
+        record, _, pin = j.load(unit, i, prior=previous)
+        claims[i](i, record["attempt"])
+        require(
+            pin == expected[i] and record["attempt"] == series.attempts[i],
+            "old group changed",
+        )
+        records.append([i, pin, digest(record)])
+        if unit.family != "isolated":
+            previous = record, pin
+    full = len(groups) == len(frame.positions)
+    if full:
+        cache[unit.key] = series
+    result = {
+        "schema": "aai-legacy-comparison-v1",
+        "namespace": j.namespace,
+        "key": unit.key,
+        "member": unit.member,
+        "admission": case.key,
+        "implementation": decision["code"],
+        "inputs": operands(decision),
+        "runtime": digest(decision["runtime"]),
+        "version": reader.version,
+        "parents": {k: reader.read(reader.units[k], cache).seal for k in unit.parents},
+        "mapping": digest(series.mapping),
+        "seal": series.seal,
+        "groups": records,
+        "complete": full,
+        "attempts": digest(j.attempts(unit)),
+    }
+    if witness:
+        require(
+            j.namespace == "development"
+            and groups
+            and not full
+            and unit.family == "controls",
+            "untrained interruption only",
+        )
+        owner = reader._open(unit, series, groups[-1])
+        following = frame.positions[len(groups)]
+        record = acquire.request(case, frame, following, owner, reader.warm)
+        result["next"] = [following, digest(record)]
+    return result

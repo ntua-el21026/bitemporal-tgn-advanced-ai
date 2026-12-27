@@ -155,7 +155,12 @@ def dispatch(c, until):
             for retry in (getattr(c, "retry_ns", None), getattr(c, "next_open", None)):
                 if retry and retry > now:
                     stop = min(stop, retry)
-            events.wait(max(0, min(delay, (stop - time.time_ns()) / 1e9)))
+            timeout = max(0, min(delay, (stop - time.time_ns()) / 1e9))
+            pool = getattr(c, "verification", None)
+            if pool is not None and pool.fd is not None:
+                events.wait(timeout, pool.fd)
+            else:
+                events.wait(timeout)
 
 
 def operate(args, *, guarded=False):

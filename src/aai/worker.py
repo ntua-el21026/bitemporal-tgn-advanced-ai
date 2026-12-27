@@ -162,16 +162,31 @@ class Worker:
             return acquire.restore(self.case, rec, blob)
         live = restart.reopen(self.case, frame, rec, blob)
         b = acquire.restore(self.case, rec, None, live=live)
-        for group in frame.positions[pos - depth + 1 : pos + 1]:
-            rec, _, actual = self.journal.load(u, group, prior=(rec, pin))
+        # A detached child's CA owner is scoped to the extension frame.
+        # Replay of a long original restart needs a distinct physical frame,
+        # context and access history. A single step has no prefix to reuse.
+        audit = None
+        if resident is not None and resident.canonical is not None and depth > 1:
             require(
-                actual == series.pins[group] and rec["previous"] == pin,
-                "lost replay prefix",
+                canonical is None and frame.unit == u and resident.predecessor == k,
+                "wrong restart audit",
             )
-            acquire.check_successor(
-                self.case, frame, group, b, rec, canonical=canonical
-            )
-            pin = actual
+            scope = ("original-restart", resident.canonical.context, series.seal, k)
+            audit = Continuous(self.case, frame, scope, self.metrics, None, audit=True)
+        try:
+            for group in frame.positions[pos - depth + 1 : pos + 1]:
+                rec, _, actual = self.journal.load(u, group, prior=(rec, pin))
+                require(
+                    actual == series.pins[group] and rec["previous"] == pin,
+                    "lost replay prefix",
+                )
+                acquire.check_successor(
+                    self.case, frame, group, b, rec, canonical=audit or canonical
+                )
+                pin = actual
+        finally:
+            if audit is not None:
+                audit.close()
         if resident is not None:
             resident.base = (rec, pin)
         return b
@@ -271,8 +286,8 @@ class Worker:
         )
         return results, rows
 
-    def isolated_reader(self, u, parents, *, prepared=None):
-        """Read at most eight siblings per authenticated, read-only predecessor.
+    def isolated_reader(self, u, parents, *, prepared=None, snapshot=None):
+        """Bind one read-only predecessor per batch or bounded package.
 
         Only the input to delta decoding is shared. Each invocation verifies
         a separate child file and cursor. Neither a live owner nor a result
@@ -288,15 +303,36 @@ class Worker:
             frame = self.frame(u)
             prepared = frame, acquire.describe(frame, self.case)
         batch, remaining = None, 0
+        if snapshot is not None:
+            # One immutable package, with identities supplied by the receiver.
+            # No reader cache outlives this call chain or spans generations.
+            reservation, predecessor, positions = snapshot
+            require(
+                len(reservation) == 64
+                and 0 < len(positions) <= 32
+                and len(set(positions)) == len(positions)
+                and all(
+                    self._prior(u, g, parents[0])[0] == predecessor for g in positions
+                ),
+                "invalid reader snapshot",
+            )
+            pending = set(positions)
+            pins = parents[0].seal
 
         def read(group):
             nonlocal batch, remaining
             require(group in prepared[0].positions, "unregistered child")
+            if snapshot is not None:
+                require(
+                    group in pending and parents[0].seal == pins,
+                    "changed reader snapshot",
+                )
+                pending.remove(group)
             if self.batch:
                 k, _ = self._prior(u, group, parents[0])
                 if not remaining or batch.predecessor != k:
                     batch = _Batch(k, None, None)
-                    remaining = 8
+                    remaining = len(positions) if snapshot is not None else 8
                 remaining -= 1
             return self._walk(
                 u, parents, partial=True, only=group, prepared=prepared, batch=batch
