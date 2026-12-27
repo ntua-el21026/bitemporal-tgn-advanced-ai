@@ -64,7 +64,7 @@ def _capacity(folder, permit, proof, now):
         <= cap["issued_ns"]
         <= now
         < cap["expires_ns"]
-        <= min(permit["hard_ns"], proof["clock"]["deadline_ns"])
+        <= campaign.limit(proof["clock"])
         and cap["pricing"] in ("bounded", "diagnosis"),
         "protection or capacity expired",
     )
@@ -123,7 +123,14 @@ def _lanes(permit, proof, cap):
         },
         permit["namespace"],
     )
+    extra = {}
+    if "standing" in cap:
+        from . import standing
+
+        standing.configuration(cap, permit)
+        extra["standing"] = digest(cap["standing"])
     return authority.binding(permit) | {
+        **extra,
         "purpose": "lanes",
         "clock": proof["clock"],
         "slots": slots,
@@ -207,13 +214,19 @@ def _continuation(cut):
 
 def timing(c, now, free):
     """Prune impossible edges before matching, without repricing a saved reply."""
-    cut = c.cut()
+    if getattr(c, "standing", None):
+        from . import standing
+
+        cut = standing.cut(c)
+    else:
+        cut = c.cut()
     _continuation(cut)
     last = c.db.execute(
         "select cut,state,until_ns,sequence from requests order by sequence desc limit 1"
     ).fetchone()
     if (
         last
+        and not getattr(c, "standing", None)
         and last["state"] in ("pending", "approved")
         and last["until_ns"] > now
         and last["cut"] == digest(cut)
@@ -243,8 +256,11 @@ def timing(c, now, free):
             return None
 
         return pending
-    permit, cap = current(c.folder, c.config["clock"], now)
-    fields(c.config, evidence=digest(cap), slots=cap["slots"])
+    if getattr(c, "standing", None):
+        permit, cap = c.standing["permit"], standing.current(c, now)
+    else:
+        permit, cap = current(c.folder, c.config["clock"], now)
+        fields(c.config, evidence=digest(cap), slots=cap["slots"])
     close = cap["overheads"]["close"]["observed_ns"]
     horizon = min(cap["expires_ns"], c.supervise_until)
     windows = _windows(cut)
@@ -520,9 +536,7 @@ def decide(folder, database, permit, jobs, frame, now, *, prior=None):
     clock = frame["clock"]
     authority.check_clock(clock, permit)
     require(
-        clock["start_ns"]
-        <= now
-        < min(clock["deadline_ns"], permit["hard_ns"]) - clock["close_ns"],
+        clock["start_ns"] <= now < campaign.limit(clock) - clock["close_ns"],
         "operator window closed",
     )
     proof = _binding(folder, permit, clock)
@@ -604,6 +618,10 @@ def answer(directory, database, permit, jobs, frame):
     """Persist one exact result before answering, including across process restarts."""
     folder = directory / "fleet"
     now = time_ns()
+    if frame["purpose"] == "renew":
+        from . import standing
+
+        return standing.renewal(folder, permit, frame, now)
     saved = None
     if frame["purpose"] == "wave":
         path = directory / "issued" / digest(frame["request"])
@@ -692,7 +710,7 @@ def _address(permit):
 def _supervision(folder, end):
     permit = authority.activation(folder)
     clock = budget.approved(folder, "binding")["clock"]
-    require(end <= min(permit["hard_ns"], clock["deadline_ns"]), "service exceeds run")
+    require(end <= campaign.limit(clock), "service exceeds run")
     stop = end - permit["close_ns"]
     # Leave one full RPC before the watchdog for orderly completion.
     until = stop - permit["rpc_ns"]
@@ -1003,7 +1021,7 @@ def main():
         deadline.guarded(lambda: serve(root, args.database, until), stop, args.until_ns)
     else:
         clock = campaign.require_clock(root)
-        end = min(clock["deadline_ns"], clock["hard_ns"])
+        end = campaign.limit(clock)
         stop, limit = (end - clock["close_ns"], end)
         if args.action == "preparation":
             stop, limit = deadline.preparation(root)

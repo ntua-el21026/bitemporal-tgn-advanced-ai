@@ -5,7 +5,17 @@ from . import graph, packages, storage
 
 
 def peak(
-    layout, jobs, journal_limits, retained, live, recovery, queries, *, tasks=None
+    layout,
+    jobs,
+    journal_limits,
+    retained,
+    live,
+    recovery,
+    queries,
+    *,
+    tasks=None,
+    volumes=None,
+    reserve=None,
 ):
     """Include every active copy. One package per lane, with no sibling discount.
 
@@ -66,6 +76,18 @@ def peak(
         and all(type(n) is int and n >= 0 for n in retained.values()),
         "historic charges",
     )
+    if volumes is not None:
+        require(
+            set(volumes) == set(journal_limits)
+            and all(
+                retained.get(host, 0)
+                == max(0, row["allocated"] - journal_limits[host]["initial"])
+                + row["ambiguous"]
+                for host, row in volumes.items()
+            ),
+            "retained allocation differs from inventory",
+        )
+        return storage.physical(journal_limits, volumes, concurrent, reserve)
     return storage.check(
         journal_limits, {k: retained.get(k, 0) for k in journal_limits}, concurrent
     )

@@ -103,11 +103,19 @@ def dispatch(c, until):
     folder = c.folder
     started = time.time_ns()
     delay = 0.1
+    clock = c.config.get("clock", {})
+    pending = "continuation" in clock
     with closing(Changes()) as events:
         (folder / "responses").mkdir(mode=0o700, exist_ok=True)
         events.watch([folder / "responses"])
         while c.row()["mode"] in ("running", "drain"):
             now = time.time_ns()
+            if pending and now >= clock["deadline_ns"]:
+                from .elapsed import observe
+
+                with c.db:
+                    observe(c.db, clock, now)
+                pending = False
             if now >= until:
                 with c.db:
                     c.log(
@@ -155,10 +163,13 @@ def dispatch(c, until):
             for retry in (getattr(c, "retry_ns", None), getattr(c, "next_open", None)):
                 if retry and retry > now:
                     stop = min(stop, retry)
+            if pending:
+                stop = min(stop, clock["deadline_ns"])
             timeout = max(0, min(delay, (stop - time.time_ns()) / 1e9))
-            pool = getattr(c, "verification", None)
-            if pool is not None and pool.fd is not None:
-                events.wait(timeout, pool.fd)
+            reader = getattr(c, "readback", None)
+            pool = reader or getattr(c, "verification", None)
+            if pool is not None and pool.fd is not None and pool.fd >= 0:
+                events.wait(timeout, pool.fd, consume=reader is None)
             else:
                 events.wait(timeout)
 
@@ -232,11 +243,7 @@ def operate(args, *, guarded=False):
             stop, end = deadline.preparation(root, staging=verb == "stage")
         else:
             clock = campaign.require_clock(root)
-            end = min(
-                budget.COURSE_END,
-                clock["deadline_ns"],
-                clock.get("hard_ns", budget.COURSE_END),
-            )
+            end = campaign.limit(clock)
             stop = end - clock["close_ns"]
         require(
             verb != "dispatch" or args.until_ns, "explicit dispatch deadline required"
@@ -308,6 +315,7 @@ def operate(args, *, guarded=False):
         if verb == "assess":
             c.assess()
         if verb == "recover":
+            c.reader_refused = True
             c.reconcile()
         if verb == "dispatch":
             require(
@@ -315,7 +323,12 @@ def operate(args, *, guarded=False):
                 "explicit future supervision cutoff",
             )
             c.supervise_until = args.until_ns
-            dispatch(c, args.until_ns)
+            from . import capture
+
+            try:
+                dispatch(c, args.until_ns)
+            finally:
+                capture.shutdown(c)
         return status(root)
 
 

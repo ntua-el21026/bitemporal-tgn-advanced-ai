@@ -164,9 +164,10 @@ def preparation(root, *, staging=False):
 
 
 def preparation_window(clock, permit, *, staging):
-    from . import authority, budget
+    from ..campaign import limit
+    from . import authority
 
-    end = min(budget.COURSE_END, clock["deadline_ns"], permit["prepare_until_ns"])
+    end = min(limit(clock), permit["prepare_until_ns"])
     if staging and clock.get("profile") == authority.PROFILE:
         custody = permit["hosts"][authority.role(permit, "custody")]
         end = min(end, permit["hard_ns"], custody["until_ns"])

@@ -20,7 +20,7 @@ from ..lineage import digest, fields
 from ..plan import plan
 from ..recovery import acceptance, gates
 from ..recovery.store import Store
-from . import authority, budget, graph, review, storage, transport
+from . import authority, budget, graph, physical, review, standing, storage, transport
 from .deadline import check_write, writes_before
 
 _COSTS = (
@@ -202,7 +202,13 @@ def control(root, action):
                     db.execute("select namespace from control").fetchone()[0]
                     == "production"
                 ):
-                    atomic(root / "n03/production/closed", encode({"at": time_ns()}))
+                    from .elapsed import observe
+
+                    clock = authority.recorded(root)
+                    now = time_ns()
+                    observe(db, clock, now)
+                    observe(db, clock, now, final=True)
+                    atomic(root / "n03/production/closed", encode({"at": now}))
                 action = "closed"
             else:
                 raise ValueError("control verb")
@@ -263,6 +269,7 @@ class Controller:
         self.study = read_design()
         self.units = plan(self.study)
         self.reader = None
+        self.standing = None
         self.config = {}
         self.leases = {}
         self.journal = Journal(root, self.ns)
@@ -300,6 +307,9 @@ class Controller:
             c["namespace"] == self.ns and c["code"] == self.version,
             "controller version or namespace changed",
         )
+        from .continuation import check
+
+        check(self)
         self.configure()
 
     def row(self):
@@ -325,7 +335,19 @@ class Controller:
                 (self._payload_seq, token),
             ).fetchone()
             if row:
-                elapsed -= json.loads(row["detail"])["elapsed_ns"]
+                committed = json.loads(row["detail"])
+                elapsed -= committed["elapsed_ns"]
+                for key in (
+                    "installed_bytes",
+                    "received_bytes",
+                    "read_bytes",
+                    "reused_bytes",
+                    "rpc_sent",
+                    "rpc_received",
+                    "rpc_retransmissions",
+                ):
+                    if key in detail and key in committed:
+                        detail[key] = max(0, detail[key] - committed[key])
                 if getattr(self, "verification", None) is not None:
                     # Exclude committed inline subphases from an interrupted
                     # mount. Detached service can overlap the writer.
@@ -353,6 +375,11 @@ class Controller:
                 ]
             )
         )
+        if self.standing:
+            stamp += tuple(
+                (p.stat().st_ino, p.stat().st_ctime_ns, p.stat().st_mtime_ns)
+                for p in (self.folder / "capacity.json", self.folder / "capacity.sig")
+            )
         if stamp == getattr(self, "stamp", None):
             return
         config = (
@@ -361,6 +388,11 @@ class Controller:
             else budget.approved(self.folder, "lanes")
         )
         fields(config, namespace=self.ns, code=self.version)
+        if "standing" in config:
+            require(not self.dev, "standing placement requires operator and policy")
+            self.standing = standing.load(self.folder, config)
+        else:
+            self.standing = None
         if config == self.config:
             self.stamp = stamp
             return
@@ -460,7 +492,10 @@ class Controller:
                 )
                 reservations[row["id"]] = {
                     "assignment": digest(g),
-                    "charge": g.get("charge", {}),
+                    "charge": {}
+                    if row["status"] == "captured"
+                    else g.get("charge", {}),
+                    **({"captured": True} if row["status"] == "captured" else {}),
                     "started": row["started"],
                     "collect_until": g.get("collect_until", g["stop"]),
                     "stop": g["stop"],
@@ -587,6 +622,14 @@ class Controller:
             ).fetchone()[0],
             costs=costs,
         )
+        if getattr(self, "standing", None):
+            inventory = physical.retained(self)
+            if inventory:
+                result["physical"] = inventory
+                result["nominal_retained"] = dict(retained)
+                result["retained"].update(
+                    {k: v["retained"] for k, v in inventory.items()}
+                )
         if not self.db.in_transaction:
             self.cached = epoch, result
         return result
@@ -647,7 +690,7 @@ class Controller:
 
     def _reader(self, t):
         from ..sealed import open_case
-        from ..worker import Worker
+        from .continuation import reader
 
         unit = self.units[t["unit"]]
         if self.reader is None or self.reader[0] != unit.member:
@@ -660,7 +703,14 @@ class Controller:
                     case = open_case(
                         self.root, (unit.dataset, unit.model, unit.training_seed)
                     )
-                    w = Worker(self.study, case, self.journal, readonly=True)
+                    w = reader(
+                        self.root,
+                        self.study,
+                        case,
+                        self.journal,
+                        readonly=True,
+                        doc=getattr(self, "continuation", None),
+                    )
                 self.reader = unit.member, w
             finally:
                 with self.db:
@@ -719,7 +769,7 @@ class Controller:
         active = {
             r["lane"]: json.loads(r["grant"])
             for r in self.db.execute(
-                "select lane,grant from attempts where ended is null"
+                "select lane,grant from attempts where ended is null and status!='captured'"
             )
         }
         measured = {}
@@ -814,6 +864,9 @@ class Controller:
                     self.idle = reason
         if not grants:
             return []
+        if self.standing:
+            budget_doc = standing.proposal(self, grants, time_ns())
+            return {k: v["key"] for k, v in budget_doc["wave"].items()}, budget_doc
         if self.reviewed:
             budget_doc = self.admit(at, grants)
             if budget_doc is None:
@@ -885,6 +938,10 @@ class Controller:
                 with self.db:
                     self.log("dispatch deferred", key=key, lane=lane, reason=str(exc))
                 continue
+            except physical.CapacityHeld as exc:
+                with self.db:
+                    self.log("allocation deferred", key=key, lane=lane, reason=str(exc))
+                continue
             except (OSError, ValueError, KeyError) as exc:
                 with self.db:
                     self.log("blocked", key=key, lane=lane, reason=str(exc))
@@ -916,7 +973,15 @@ class Controller:
             if not file.exists() or (file.parent / "stop").exists():
                 return False
             record = transport.receive(file, self.link(name))
-            self.leases[name] = record
+            # Legacy wave reconciliation binds a fixed registration with only
+            # the heartbeat time mutable. Volume telemetry belongs to standing grants.
+            self.leases[name] = (
+                record
+                if self.standing
+                else {
+                    k: v for k, v in record.items() if k not in ("allocation", "free")
+                }
+            )
             return (
                 record["boot"] == slot["boot"]
                 and record["code"] == self.version
@@ -975,7 +1040,7 @@ class Controller:
             with _controller_window(end):
                 # Persist the approved interval before processing the
                 # manifest or loading a reader, even without a generation.
-                if transfer is not None and prior is None:
+                if transfer is not None and prior is None and not self.standing:
                     with self.db:
                         prior = self.db.execute(
                             """insert into delivery
@@ -986,8 +1051,12 @@ class Controller:
                             (lane, now, transfer, doc["sequence"]),
                         ).fetchone()
                         require(prior, "missing delivery approval")
-                decision = digest(doc) if self.reviewed else None
-                if transfer is not None:
+                decision = (
+                    (doc["standing"] if self.standing else digest(doc))
+                    if self.reviewed
+                    else None
+                )
+                if transfer is not None and not self.standing:
                     require(prior["decision"] == decision, "changed delivery decision")
                     check_write()
                 return self._claim(lane, t, doc, transfer, token, decision)
@@ -1044,7 +1113,10 @@ class Controller:
                 digest(self._runtime(t)) == slot["runtime"],
                 "unqualified member runtime",
             )
-        if self.reviewed:
+        if self.standing:
+            grant["transfer_until"] = transfer
+            standing.bind(self, grant, doc)
+        elif self.reviewed:
             if transfer is not None:
                 grant["transfer_until"] = transfer
             budget.fresh(doc, time_ns(), doc["cut_id"])
@@ -1075,6 +1147,8 @@ class Controller:
             ).fetchone()
             require(gen, "stale readiness")
             grant["generation"] = gen[0]
+            if getattr(self, "standing", None) and not t["exclusive"]:
+                physical.reserve(self, grant)
             now = time_ns()
             self.db.execute(
                 "insert into attempts(token,id,generation,lane,grant,started,expires,status) values(?,?,?,?,?,?,?,?)",
@@ -1182,7 +1256,13 @@ class Controller:
                 if self.reviewed:
                     review.valid_issue(self, g, time_ns())
             transport.send(base / "grant", self.link(g["lane"]), g)
-            self.log("transfer", token=g["token"], bytes=size, elapsed_ns=elapsed)
+            self.log(
+                "transfer",
+                token=g["token"],
+                bytes=size,
+                elapsed_ns=elapsed,
+                **transport.traffic(),
+            )
             self.log("delivered", token=g["token"])
 
     def finish(
@@ -1209,7 +1289,16 @@ class Controller:
             ):
                 return False
             now = time_ns()
-            if now >= transport.deadline(json.loads(current["grant"])):
+            grant = json.loads(current["grant"])
+            if (
+                "standing" in grant
+                and state in ("accepted", "continued", "interrupted")
+                and now < transport.deadline(grant)
+            ):
+                self.configure()
+                standing.check(self, grant, now, collecting=True)
+                now = time_ns()
+            if now >= transport.deadline(grant):
                 state, output, remaining, release = "unresolved", None, None, None
                 detail = "collection cutoff reached, retain pending evidence"
             require(
@@ -1250,6 +1339,8 @@ class Controller:
             if self.graph[row["id"]]["exclusive"]:
                 acceptance.seal(self.db, self.journal, token)
             self.log(state, token=token, reason=detail)
+        if json.loads(row["grant"]).get("physical"):
+            physical.settle(self)
         if guard is not None:
             with self.db:
                 self.log(
@@ -1265,7 +1356,8 @@ class Controller:
         if current["ended"] is not None:
             return
         require(
-            current["status"] == "publishing"
+            current["status"] == row["status"]
+            and row["status"] in ("publishing", "captured")
             and current["receipt"] == row["receipt"]
             and current["grant"] == row["grant"],
             "stale publication",
@@ -1312,7 +1404,17 @@ class Controller:
                 detail = json.dumps(output["excluded"]) if output["excluded"] else None
             else:
                 pool = getattr(self, "verification", None)
-                if pool is not None and (
+                if g.get("physical") and not receipt["error"]:
+                    from . import capture
+
+                    if row["status"] == "publishing":
+                        capture.stage(self, row, g, job, receipt)
+                        return
+                    result = capture.verify(self, row, g)
+                    if result is None:
+                        return
+                    size, output, failed, guard = result
+                elif pool is not None and (
                     row["token"] in pool.pending or not receipt["error"]
                 ):
                     result = pool.diagnostic(row, g, job)
@@ -1364,6 +1466,7 @@ class Controller:
                         token=g["token"],
                         bytes=size,
                         elapsed_ns=monotonic_ns() - start,
+                        **transport.traffic(),
                     )
             self.finish(
                 row,
@@ -1465,6 +1568,18 @@ class Controller:
         ).fetchall()
 
     def reconcile(self):
+        if getattr(self, "readback", None):
+            from . import capture
+
+            capture.supervise(self)
+        if getattr(self, "standing", None) and not getattr(
+            self, "_recovered_allocations", False
+        ):
+            if self.db.execute(
+                "select 1 from sqlite_master where name='allocation'"
+            ).fetchone():
+                physical.settle(self)
+            self._recovered_allocations = True
         if getattr(self, "verification", None) is not None:
             self.verification.parents = None
             self.verification.sweep += 1
@@ -1604,6 +1719,9 @@ class Controller:
         return False
 
     def _receive(self, row, *, capture):
+        if row["status"] == "captured":
+            self.publish(row, None)
+            return
         pool = getattr(self, "verification", None)
         if pool is not None and row["token"] in pool.pending:
             self.publish(row, None)
@@ -1730,6 +1848,12 @@ class Controller:
         for row in self._pending():
             grant = json.loads(row["grant"])
             boundaries = [grant["stop"], transport.deadline(grant), row["next_ns"]]
+            if (
+                row["status"] == "captured"
+                and (row["next_ns"] or 0) <= since
+                and not getattr(self, "readback", None)
+            ):
+                next_at = min(next_at, since + 100_000_000)
             if row["status"] == "issued":
                 boundaries.append(row["expires"])
             elif row["status"] == "transfer":
@@ -1747,7 +1871,14 @@ class Controller:
         self.reconcile()
         collected = monotonic_ns()
         try:
-            return self._issue()
+            grants = self._issue()
+            if getattr(self, "standing", None):
+                from . import capture
+
+                start_read = monotonic_ns()
+                capture.drain(self)
+                collected += monotonic_ns() - start_read
+            return grants
         finally:
             self.busy_ns = getattr(self, "busy_ns", 0) + monotonic_ns() - start
             self.collection_ns = getattr(self, "collection_ns", 0) + collected - start
@@ -1772,7 +1903,7 @@ class Controller:
 
         try:
             self.configure()
-            if not policy.poll(self):
+            if not self.standing and not policy.poll(self):
                 return []
             if getattr(self, "retry_ns", None):
                 epoch = self.db.execute("select epoch from progress").fetchone()[0]

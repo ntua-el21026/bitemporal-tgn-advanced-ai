@@ -59,7 +59,7 @@ The private source index is `sources/index.json`. In the private evidence direct
 
 The programmatic entry point `aai.evidence.report` returns the inventory in memory. Calling `aai.evidence.select(inventory, study, "diagnosis")` with `study = aai.design.read_design()` requires the entire designated population. Explicit requests use a nonempty sequence of distinct `(dataset, model, seed)` tuples within the role. The current index refuses all trained requests. A complete file set still needs full authentication, numerical compatibility, inspection of live mutable state, independent score and continuation checks and ordered prediction readback. The report reader cannot grant admission.
 
-The public historical comparison is separate from the suspended upstream campaign. The 120-hour experimental window begins with study-specific preparation of released experimental inputs. This retrospective reading, reporting and illustrative verification did not stage those inputs.
+The public historical comparison is separate from the suspended upstream campaign. The [120-hour reporting milestone](EXECUTION.md) is measured from the first study-specific preparation of released experimental inputs. This retrospective reading, reporting and illustrative verification did not stage those inputs.
 
 ## Focused checks
 

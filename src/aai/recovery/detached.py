@@ -52,6 +52,70 @@ def _history(folder, journal, clock, evidence):
     return history
 
 
+def _previous(journal, transition):
+    """Authenticate inherited measurements under their original signed clock."""
+    prior = transition["prior"]
+    folder = journal.base / "predecessor"
+    permit = authority.activation(folder)
+    authority.check_clock(prior["clock"], permit)
+    require(
+        digest(permit) == prior["activation"]
+        and digest(budget.approved(folder, "binding")) == prior["proof"]
+        and permit["code"] == prior["code"],
+        "different historical trust chain",
+    )
+    history = _history(folder, journal, prior["clock"], prior["versions"])
+    require(history == prior["placements"], "changed historical placement samples")
+    return history
+
+
+def _placements(primary, clock, evidence):
+    """Separate prior waves, current waves, and standing diagnostic placements."""
+    folder = primary.root / "fleet"
+    if "continuation" not in clock:
+        return _history(folder, primary.journal, clock, evidence)
+
+    import sqlite3
+    from contextlib import closing
+
+    from ..fleet import continuation
+    from ..fleet.transport import receive
+
+    transition = continuation.load(primary.root)
+    fields(transition, clock=clock)
+    prior = _previous(primary.journal, transition)
+    current = evidence.difference(prior)
+    # Standing grants bind an approved lane identity without appending a
+    # wave to the historical approvals table. Include superseded lanes too.
+    with closing(
+        sqlite3.connect((folder / "control.sqlite").as_uri() + "?mode=ro", uri=True)
+    ) as db:
+        lanes_used = db.execute("""
+            select distinct json_extract(cast(grant as text),'$.standing')
+            from attempts where json_type(cast(grant as text),'$.standing') is not null
+        """)
+        for (pin,) in lanes_used:
+            pins(pin)
+            base = folder / "placements" / pin
+            lanes = authority.verify(
+                folder,
+                "lanes",
+                base.with_suffix(".json").read_bytes(),
+                base.with_suffix(".sig").read_bytes(),
+            )
+            fields(lanes, clock=clock)
+            require(digest(lanes) == pin, "different standing placement")
+            journal = primary.journal
+            pins(lanes["evidence"])
+            sample = receive(
+                journal.base / "approval" / lanes["evidence"], journal.secret
+            )
+            fields(sample, placement=pin)
+            current.add(lanes["evidence"])
+    require(not prior.keys() & current, "mixed placement identity")
+    return prior | _history(folder, primary.journal, clock, current)
+
+
 def inventory(primary, publication, target):
     """Reconstruct the drained cut from the snapshot, without a running controller."""
     from ..fleet.controller import snapshot
@@ -85,7 +149,7 @@ def inventory(primary, publication, target):
     return {
         "profile": authority.PROFILE,
         "primary_boot": boot,
-        "placement_history": _history(folder, primary.journal, clock, evidence),
+        "placement_history": _placements(primary, clock, evidence),
         "cut": cut,
         "chain": {
             path.name: sha256(path.read_bytes()).hexdigest()

@@ -43,7 +43,9 @@ Recheck a changed computation or an affected assumption. Reuse unchanged evidenc
 
 ## 3. Bounded execution
 
-Part A has a **120-hour elapsed-time budget** for the experimental work. Start the clock with the first study-specific preparation of the released experimental inputs. Count staging, calibration, acquisition, waiting, private verification, retries, reductions, protection, and the selected recovery exercise. Track development and editorial work separately. The earlier of the nonrenewable deadline and January 11, 2027, at 00:00 in Athens governs. A shorter preparation window can close before the study clock. The [operating guide](FLEET.md#activation-and-inputs) separates these windows and gives the planning margin for Part B. Feasibility still depends on measured end-to-end performance.
+The original Part A design assigns **120 elapsed hours** to the study. A prospective operational amendment dated December 27, 2026, retains that instant as a reporting milestone. The start remains the first study-specific preparation of the released inputs. Staging, waiting, outages, calibration, acquisition, verification, retries, reductions, protection, and physical recovery all contribute to the elapsed duration. The milestone report counts completed task IDs from their recorded dispositions and lists unfinished work. Report the full duration and the excess over 120 hours at closure. Development and editorial effort remain separate.
+
+The amendment changes the operating window only. Original decisions retain their own expiry times. Continuation requires a successor authorization under the [operating guide](FLEET.md#activation-and-inputs), effective protection, and actual funding. The separate course cutoff remains January 11, 2027, at 00:00 in Athens. The scientific register, including the original budget entry, remains immutable.
 
 | Stage | Planning units | Principal scheduling constraint |
 |---|---:|---|

@@ -23,12 +23,18 @@ from ..recovery import acceptance, commands, host, inputs
 from ..recovery.store import Store
 
 _meters = ContextVar("transfer_meter", default=None)
+_route = ContextVar("nfs_meter", default=None)
 
 
 @contextmanager
 def meter():
     """Envelope I/O only. No inference about network or filesystem caching."""
-    counters = {"read_bytes": 0, "installed_bytes": 0}
+    counters = {
+        "read_bytes": 0,
+        "installed_bytes": 0,
+        "reused_bytes": 0,
+        "received_bytes": 0,
+    }
     token = _meters.set(counters)
     try:
         yield counters
@@ -40,6 +46,49 @@ def _count(name, size):
     current = _meters.get()
     if current is not None:
         current[name] += size
+
+
+def _rpc(path):
+    """Linux per-mount RPC counts. Preserve unavailable counters as unknown."""
+    try:
+        active = operations = False
+        sent = received = repeats = records = 0
+        with open("/proc/self/mountstats", encoding="ascii") as lines:
+            for line in lines:
+                if line.startswith("device "):
+                    if active:
+                        break
+                    active = f" mounted on {path} with fstype nfs" in line
+                elif active and "per-op statistics" in line:
+                    operations = True
+                elif operations and ":" in line:
+                    calls, transmissions, _, outgoing, incoming = map(
+                        int, line.split(":", 1)[1].split()[:5]
+                    )
+                    repeats += max(0, transmissions - calls)
+                    sent += outgoing
+                    received += incoming
+                    records += 1
+        if records:
+            return {
+                "rpc_sent": sent,
+                "rpc_received": received,
+                "rpc_retransmissions": repeats,
+            }
+    except (OSError, ValueError):
+        return None
+
+
+def traffic():
+    """Separate application payloads from observed RPC bytes, retries and billing."""
+    edge = _route.get()
+    stats = _meters.get()
+    if edge and stats is not None:
+        path, start = edge
+        after = _rpc(path)
+        if start and after and all(after[k] >= v for k, v in start.items()):
+            stats.update({k: after[k] - v for k, v in start.items()})
+    return dict(stats or {})
 
 
 def _read(path):
@@ -80,7 +129,17 @@ def mounted(path, namespace):
         if prefix.resolve() != path:
             raise OSError(errno.ESTALE, "changed mount")
         with pin(prefix, path):
-            yield prefix
+            if _meters.get() is None:
+                yield prefix
+            else:
+                token = _route.set((path, _rpc(path)))
+                try:
+                    yield prefix
+                finally:
+                    try:
+                        traffic()
+                    finally:
+                        _route.reset(token)
     finally:
         os.close(fd)
 
@@ -169,7 +228,10 @@ def ledger(source, target, u, children=None, *, fence_ns=None):
     old = target.attempts(u)
     ids = {(r["attempt"], r["stage"]): r for r in old}
     size = 0
-    for row in source.attempts(u):
+    lines = source.attempts(u)
+    if children is not None:
+        _count("received_bytes", sum(len(encode(r)) + 66 for r in lines))
+    for row in lines:
         if children is not None and row["child"] not in children:
             continue
         if fence_ns and row["time_ns"] > fence_ns and row["stage"] != "failed":
@@ -261,6 +323,29 @@ def _cached_group(source, target, path, cache):
     count = 0
     if not cached.exists():
         count = put(cached, target.sign(body) + body)
+    else:
+        _count("reused_bytes", len(raw))
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _link(cached, destination)
+    return count
+
+
+def _cached_history(source, target, unit, cache):
+    """Only accepted ancestors have a closed attempt file. Never link a writer."""
+    secure(source.folder(unit) / "attempts.jsonl", source.base)
+    rows = source.attempts(unit)
+    require(rows, "missing parent attempts")
+    data = bytearray()
+    for row in rows:
+        line = encode(row)
+        data.extend(target.sign(line).hex().encode() + b" " + line + b"\n")
+    cached = secure(cache / "history" / sha256(data).hexdigest(), cache)
+    destination = secure(target.folder(unit) / "attempts.jsonl", target.base)
+    count = 0
+    if not cached.exists():
+        count = put(cached, data)
+    else:
+        _count("reused_bytes", len(data))
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _link(cached, destination)
     return count
@@ -288,10 +373,14 @@ def transfer(root, job, grant, namespace):
         if authority.single(root / "fleet"):
             decision = grant["decision"]
             pins(decision)
+            proofs = (
+                ("lanes", "capacity")
+                if "standing" in grant
+                else (f"decisions/{decision}",)
+            )
             for name in (
                 *authority.chain(root / "fleet"),
-                f"decisions/{decision}.json",
-                f"decisions/{decision}.sig",
+                *(doc + ext for doc in proofs for ext in (".json", ".sig")),
             ):
                 size += put(
                     secure(job / "fleet" / name, job), _read(root / "fleet" / name)
@@ -344,12 +433,19 @@ def transfer(root, job, grant, namespace):
         cached = secure(cache / name, job.parent.parent)
         if not cached.exists():
             size += put(cached, _read(source.base / member / name))
+        else:
+            _count("reused_bytes", cached.stat().st_size)
         path = secure(target.base / member / name, job)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         _link(cached, path)
-    size += relay(source, target, member / "manifest")
-    if (source.base / "immutable" / key).exists():
-        size += relay(source, target, "immutable/" + key)
+    for relative in (member / "manifest", Path("immutable") / key):
+        path = source.base / relative
+        if relative.name != "manifest" and not path.exists():
+            continue
+        if grant.get("physical"):
+            size += _cached_group(source, target, path, cache)
+        else:
+            size += relay(source, target, relative)
     seen = set()
 
     def copy(u):
@@ -361,12 +457,18 @@ def transfer(root, job, grant, namespace):
             copy(units[parent])
         if u.family == "isolated":
             return
-        size += ledger(source, target, u)
+        if grant.get("physical") and u.key != t["unit"]:
+            size += _cached_history(source, target, u, cache)
+        else:
+            size += ledger(source, target, u)
         for path in source.folder(u).glob("*.group"):
             size += _cached_group(source, target, path, cache)
         if target.folder(u).is_dir():
             sync_directory(target.folder(u))
 
+    from . import handoff
+
+    size += handoff.transfer(root, job, grant, source, target)
     copy(units[t["unit"]])
     return size
 
@@ -387,7 +489,47 @@ def diagnostic(root, job, grant, namespace, reader, *, fence_ns=None):
     return verify_diagnostic(reader, grant["task"], {}, count=count, publish=publish)
 
 
-def _incoming(job, grant, namespace, target, unit, fence_ns):
+def _pin(journal, path, root=None):
+    raw = secure(path, root or journal.base).read_bytes()
+    body = memoryview(raw)[32:]
+    require(
+        len(raw) > 32 and hmac.compare_digest(journal.sign(body), raw[:32]),
+        "invalid immutable dependency",
+    )
+    return sha256(body).hexdigest()
+
+
+def hot_output(job, grant):
+    """Authenticate actual finished immutable objects before attesting reuse.
+
+    Only completed packets and the seed can be linked. No mutable history,
+    attempt file or process state participates in this cache.
+    """
+    j = Journal(job, grant["namespace"])
+    t = grant["task"]
+    unit = plan(read_design())[t["unit"]]
+    lane = job.parent.parent
+    cache = secure(lane / "cache" / grant["admission"] / "groups", lane)
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    paths = [j.base / "immutable" / grant["admission"]]
+    paths.extend(j.path(unit, i) for i in t["groups"] if j.path(unit, i).exists())
+    frozen = {}
+    for path in paths:
+        key = _pin(j, path)
+        cached = secure(cache / key, lane)
+        if not cached.exists():
+            _link(path, cached)
+        else:
+            require(
+                cached.samefile(path) or _pin(j, cached, lane) == key,
+                "conflicting cached packet",
+            )
+        frozen[str(path.relative_to(j.base))] = key
+    sync_directory(cache)
+    return frozen
+
+
+def _incoming(job, grant, namespace, target, unit, fence_ns, frozen=None):
     source = Journal(job, namespace)
     task = grant["task"]
     isolated = unit.family == "isolated"
@@ -396,24 +538,49 @@ def _incoming(job, grant, namespace, target, unit, fence_ns):
     if fence_ns and not (source.base / "immutable" / grant["admission"]).exists():
         require(not any(source.path(unit, i).exists() for i in ids), "missing seed")
         return count, None
-    count += relay(source, target, "immutable/" + grant["admission"])
+
+    def install(relative):
+        expected = (frozen or {}).get(str(relative))
+        here = target.base / relative
+        if expected and here.exists():
+            require(_pin(target, here) == expected, "different primary packet")
+            _count("reused_bytes", here.stat().st_size)
+            return 0
+        data = _read(secure(source.base / relative, source.base))
+        _count("received_bytes", len(data))
+        body = memoryview(data)[32:]
+        require(
+            len(data) > 32
+            and hmac.compare_digest(source.sign(body), data[:32])
+            and (not frozen or expected == sha256(body).hexdigest()),
+            "receipt and packet disagree",
+        )
+        return put(secure(here, target.base), target.sign(body) + body)
+
+    count += install("immutable/" + grant["admission"])
 
     def publish(i):
         path = source.path(unit, i)
+        if frozen is not None:
+            relative = path.relative_to(source.base)
+            if str(relative) in frozen:
+                return install(relative)
+            require(not (target.base / relative).exists(), "omitted immutable prefix")
+            return 0
         if not path.exists():
             return 0
         if fence_ns:
             stamp = path.stat()
             if max(stamp.st_ctime_ns, stamp.st_mtime_ns) > fence_ns:
                 return 0
-        return relay(source, target, path.relative_to(source.base))
+        return install(path.relative_to(source.base))
 
     return count, publish
 
 
-def capture_diagnostic(job, grant, namespace, target, unit):
+def capture_diagnostic(job, grant, namespace, target, unit, *, frozen=None):
     """Only the writer may merge histories and install authenticated objects."""
-    count, publish = _incoming(job, grant, namespace, target, unit, None)
+    count, publish = _incoming(job, grant, namespace, target, unit, None, frozen)
     ids = grant["task"]["groups"]
     isolated = unit.family == "isolated"
     rejected = {}

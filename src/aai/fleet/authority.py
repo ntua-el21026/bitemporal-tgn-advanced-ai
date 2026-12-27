@@ -6,6 +6,7 @@ from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 
+from ..campaign import limit
 from ..design import require
 from ..evidence import unique
 from ..journal import Journal
@@ -165,7 +166,11 @@ def _permit(doc, operator, delegate):
                 "unbounded compute host",
             )
             pins(*h["runtimes"])
-        if h["role"] in ("controller", "restore"):
+        # Cold restore still needs its own protected interval at release.
+        # An amended online window never extends an earlier detached authority.
+        if h["role"] == "controller" or (
+            h["role"] == "restore" and "continuation" not in doc
+        ):
             require(h["until_ns"] == doc["hard_ns"], "incomplete closure window")
         if h["role"] == "preparer":
             root = Path(h["root"])
@@ -175,7 +180,39 @@ def _permit(doc, operator, delegate):
                 and h["until_ns"] >= doc["prepare_until_ns"],
                 "early preparer cutoff",
             )
+    if "continuation" in doc:
+        amended_clock(doc)
     return doc
+
+
+def amended_clock(permit):
+    """Derive, never edit, the successor clock from the signed predecessor position."""
+    amendment = permit["continuation"]
+    prior = amendment["previous_clock"]
+    fields(
+        prior,
+        profile=PROFILE,
+        policy=POLICY,
+        run=permit["run"],
+        design="AAI-A-1.0",
+        close_ns=permit["close_ns"],
+        deadline_ns=amendment["milestone_ns"],
+    )
+    pins(prior["activation"], amendment["predecessor_code"], amendment["evidence"])
+    require(
+        prior["deadline_ns"] == prior["start_ns"] + 120 * 3600 * 10**9
+        and permit["code"] != amendment["predecessor_code"]
+        and prior["start_ns"] <= amendment["issued_ns"]
+        and permit["from_ns"] <= amendment["issued_ns"] < permit["until_ns"]
+        and permit["hard_ns"]
+        <= min(amendment["protection_until_ns"], amendment["funding_until_ns"]),
+        "unfunded or invalid continuation",
+    )
+    return prior | {
+        "activation": digest(permit),
+        "hard_ns": permit["hard_ns"],
+        "continuation": digest(amendment),
+    }
 
 
 def controller_ledger(permit, path):
@@ -253,8 +290,12 @@ def check_clock(clock, permit):
         activation=digest(permit),
         **{k: permit[k] for k in ("profile", "policy", "run", "hard_ns", "close_ns")},
     )
+    if "continuation" in permit:
+        require(clock == amended_clock(permit), "changed predecessor or amendment")
+        return
     require(
-        permit["from_ns"] <= clock["start_ns"] < permit["until_ns"]
+        "continuation" not in clock
+        and permit["from_ns"] <= clock["start_ns"] < permit["until_ns"]
         and clock["deadline_ns"] == clock["start_ns"] + 120 * 3600 * 10**9,
         "run clock",
     )
@@ -321,7 +362,7 @@ def verify(folder, name, raw, signature):
             scope["clock"]["start_ns"]
             <= doc["issued_ns"]
             < doc["expires_ns"]
-            <= min(scope["clock"]["deadline_ns"], permit["hard_ns"]),
+            <= limit(scope["clock"]),
             "outside operator window",
         )
         if doc["purpose"] == "wave":

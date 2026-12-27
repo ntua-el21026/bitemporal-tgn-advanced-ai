@@ -3,15 +3,17 @@
 from time import time_ns
 
 from .. import publication
+from ..campaign import limit
 from ..design import read_design, require
 from ..lineage import digest, fields, pins
 from ..plan import plan
 from ..sealed import open_case
-from ..worker import Worker
 from . import host, inputs
 
 
 def _controls(store, model):
+    from ..fleet import continuation
+
     member = inputs.ROUTES[model]
     recovery = inputs.projection(store, model)
     diagnosis = inputs._decision(store, member, "diagnosis")
@@ -20,8 +22,12 @@ def _controls(store, model):
         diagnosis | {"role": "recovery"} == recovery.decision,
         "diagnostic lineage differs",
     )
-    w = Worker(
-        read_design(), open_case(store.root, member), store.journal, readonly=True
+    w = continuation.reader(
+        store.root,
+        read_design(),
+        open_case(store.root, member),
+        store.journal,
+        readonly=True,
     )
     prefix = "/".join(map(str, member))
     units = [
@@ -38,6 +44,8 @@ def assess(store):
         "assessment scope",
     )
     import fcntl
+
+    from ..fleet import continuation
 
     with (
         (store.root / "evidence/import.lock").open("a") as source_lock,
@@ -62,7 +70,10 @@ def assess(store):
         study = read_design()
         units = plan(study)
         folder = store.base / "assessment-tables"
-        status = publication.reduce_store(study, units, store.root, False, folder)
+        evidence = {}
+        status = publication.reduce_store(
+            study, units, store.root, False, folder, assessment=evidence
+        )
         require(
             status["verified"] == len(units)
             and status["withheld"] == 0
@@ -78,6 +89,7 @@ def assess(store):
         }
         require(store.clock() == clock, "expired diagnostic assessment")
         report = {
+            **evidence,
             "controls": controls,
             "status": status,
             "clock": clock,
@@ -87,6 +99,7 @@ def assess(store):
             report["edition"]["history"] == history,
             "historical edition changed during assessment",
         )
+        continuation.verification(store.root, report, original=True)
         store.put("assessment", report)
         return digest(report)
 
@@ -237,6 +250,8 @@ def placement(store, scope, slot):
 
 def review_inputs(store, model, *, stratum=None):
     """Describe the exact scope a separate capacity and scientific decision must cover."""
+    from ..fleet import continuation
+
     isolation = None
     trace = None
     if store.branch == "independent":
@@ -251,6 +266,7 @@ def review_inputs(store, model, *, stratum=None):
     if store.namespace == "production":
         assessment = store.get("assessment")
         fields(assessment, clock=case.decision["clock"])
+        continuation.verification(store.root, assessment, original=True)
         controls = _controls(store, model)
         require(
             all(assessment["controls"].get(k) == v for k, v in controls.items()),
@@ -363,6 +379,8 @@ def _release(store, key):
 
 def check(store, case, manifest, *, active=False, release=None):
     """Authenticate the fixed release at its issue time, even on a later reader."""
+    from ..fleet import continuation
+
     model = case.model
     seal = _select(store, "releases", model, release)
     record = _release(store, seal)
@@ -387,6 +405,7 @@ def check(store, case, manifest, *, active=False, release=None):
         require(
             scope["assessment"] == digest(store.get("assessment")), "missing assessment"
         )
+        continuation.verification(store.root, store.get("assessment"), original=False)
         if active:
             require(scope["clock"] == store.clock(), "clock mismatch")
             if store.branch == "independent":
@@ -431,9 +450,7 @@ def grant(store, key, seal, decision, at, *, live):
     require(at >= record["at"], "grant before release")
     scope = record["scope"]
     proof = _decision(store, scope, decision, at, live=live)
-    from ..fleet.budget import COURSE_END
-
-    deadline = min(COURSE_END, scope["clock"]["deadline_ns"])
+    deadline = limit(scope["clock"])
     if store.branch == "primary":
         from ..fleet.graph import compile_plan, reason
 
@@ -490,7 +507,7 @@ def grant(store, key, seal, decision, at, *, live):
     elif store.branch == "primary":
         residual(
             at,
-            min(COURSE_END, scope["clock"]["deadline_ns"]),
+            limit(scope["clock"]),
             proof["remaining_ns"],
             proof["reserve_ns"],
         )

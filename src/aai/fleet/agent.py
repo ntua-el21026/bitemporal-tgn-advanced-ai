@@ -13,7 +13,7 @@ from ..journal import Journal, atomic, private_dir
 from ..lineage import digest, fields
 from ..recovery import acceptance, commands, host
 from ..recovery.store import Store
-from . import authority, budget, capsule, graph, transport
+from . import authority, budget, capsule, graph, storage, transport
 from .deadline import writes_before
 
 
@@ -21,6 +21,10 @@ def _approval(job, g, clock):
     """Check the exact assignment before opening any member on a single-operator lane."""
     from ..lineage import pins
 
+    if "standing" in g:
+        from . import standing
+
+        return standing.worker(job, g, clock)
     pin = g["decision"]
     pins(pin)
     doc = budget.approved(job / "fleet", "decisions/" + pin)
@@ -78,6 +82,7 @@ class Agent:
         self.runtime = digest(admission._current())
         self.allowed = os.sched_getaffinity(0)
         with host.shared(self.root):
+            self.allocation = storage.sample(self.root, lane=True)
             self.online()
 
     def online(self):
@@ -89,6 +94,8 @@ class Agent:
                 "boot": host._boot(),
                 "code": self.version,
                 "runtime": self.runtime,
+                "allocation": self.allocation,
+                "free": storage.available(self.root),
             },
         )
 
@@ -105,7 +112,7 @@ class Agent:
                 assignment=acceptance.assignment(g),
             )
             return False
-        from ..worker import Worker
+        from .continuation import reader
 
         with host.shared(job):
             j = Journal(job, self.ns)
@@ -113,7 +120,11 @@ class Agent:
             if not reused:
                 self.resident = None
                 self.resident = capsule.install(j, g["admission"], t["member"])
-            w = Worker(read_design(), self.resident, j)
+            w = reader(job, read_design(), self.resident, j)
+            if getattr(w, "original", None):
+                # The candidate owns a distinct S0 even if every ancestor
+                # was previously closed by the original implementation.
+                j.seed(self.resident, create=True)
             u = w.units[t["unit"]]
             if u.family == "isolated":
                 w.execute(u, t["groups"])
@@ -164,6 +175,8 @@ class Agent:
             if result is not None:
                 with writes_before(cutoff):
                     transport.send(job / "receipt", self.secret, result, new=True)
+            if grant.get("physical"):
+                self.online()
             self._notify(grant, job)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -245,6 +258,8 @@ class Agent:
         try:
             with writes_before(g["stop"]):
                 reused = self.run(g, job)
+                if g.get("physical"):
+                    frozen = transport.hot_output(job, g)
             if t["exclusive"]:
                 store = Store(job, self.ns)
                 index = len(commands._locations(store, t["key"])) - 1
@@ -282,6 +297,11 @@ class Agent:
             "elapsed_ns": time.monotonic_ns() - started,
             "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         }
+        if g.get("physical"):
+            self.allocation = storage.sample(self.root, lane=True)
+            result.update(
+                allocation=self.allocation, frozen=frozen if not error else {}
+            )
         self._deliver(g, job, result)
         return True
 

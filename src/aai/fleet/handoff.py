@@ -1,7 +1,7 @@
-"""Signed N03 handoff and durable package transport in the development namespace.
+"""Scoped approval for a controller transition and the isolated package harness.
 
-No legacy database writes. A restart can fill a missing mailbox or collect a
-durable receipt, but it never repeats a started package or a committed child.
+Production uses the original full controller and its sole scheduler. The small
+package writer below remains restricted to generated development inputs.
 """
 
 import fcntl
@@ -32,12 +32,26 @@ def _load(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
+def transfer(root, job, grant, source, target):
+    from . import continuation
+
+    return continuation.transfer(root, job, grant, source, target)
+
+
 def _identity(folder, statement, signature):
     """Only an approved v2 transition may reach the isolated candidate service."""
     permit = authority.activation(folder)
-    fields(permit, namespace="development")
     budget.verify_bytes((folder / "operator.pem").read_bytes(), statement, signature)
     doc = _load(statement)
+    if permit["namespace"] == "production":
+        from .continuation import validate
+
+        require(
+            os.getuid() == permit["policy_uid"] != permit["dispatcher_uid"],
+            "policy approval requires the delegated service",
+        )
+        return validate(folder, doc, live=True)
+    fields(permit, namespace="development")
     fields(
         doc,
         namespace="development",
@@ -87,7 +101,7 @@ def issue(home, statement, signature):
             "purpose": "n03-placement-v2",
             "approved": True,
             "run": doc["run"],
-            "namespace": "development",
+            "namespace": doc["namespace"],
             "code": doc["code"],
             "transition": digest(doc),
             "placement": digest(doc["resources"]),
@@ -400,7 +414,38 @@ class Writer:
             "update grants set status=?,terminal=? where token=?", (status, at, token)
         )
 
-    def accounting(self):
+    def accounting(self, *, measured=False):
+        """Keep old reservation totals reconstructible. Use real cuts to issue."""
+        if measured:
+            from . import storage
+
+            limits = self.doc["resources"]["storage"]
+            target = Path(self.db.execute("pragma database_list").fetchone()[2]).parent
+            scopes = {"controller": {"prior": self.folder.parent, "current": target}}
+            for name, slot in self.layout["slots"].items():
+                lane = private_dir(self.links[name][0])
+                fields(slot, root=str(lane))
+                scopes.setdefault(slot["boot"], {})[name] = lane
+            require(set(scopes) == set(limits), "unmeasured handoff volume")
+            volumes = {}
+            for host, roots in scopes.items():
+                sample = storage.inventory(roots)
+                volumes[host] = {
+                    "allocated": sample["allocated"],
+                    "free": min(storage.available(p) for p in roots.values()),
+                    "ambiguous": 0,
+                }
+            active = [
+                _load(r[0])
+                for r in self.db.execute(
+                    "select charge from grants where terminal is null"
+                )
+            ]
+            retained = {
+                k: max(0, r["allocated"] - limits[k]["initial"])
+                for k, r in volumes.items()
+            }
+            return retained, active, volumes
         retained = Counter(self.doc["prior"]["retained"])
         active = []
         for row in self.db.execute("select status,terminal,charge from grants"):
@@ -425,7 +470,7 @@ class Writer:
         grants = {}
         with self.db:
             self.db.execute("begin immediate")
-            retained, active = self.accounting()
+            retained, active, volumes = self.accounting(measured=True)
             peak(
                 self.layout,
                 jobs,
@@ -435,6 +480,8 @@ class Writer:
                 settings["recovery"],
                 queries,
                 tasks=self.tasks,
+                volumes=volumes,
+                reserve=os.statvfs(self.folder).f_frsize,
             )
             for name, (package, limits) in jobs.items():
                 slot = self.layout["slots"][name]

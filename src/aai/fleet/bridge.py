@@ -29,9 +29,11 @@ class _DecodingInputs:
 class _Journal:
     """All writes go to the fresh journal. Old dependencies remain read-only."""
 
-    def __init__(self, current, previous, manifest):
+    def __init__(self, current, previous, manifest, *, staging=False):
         self.current = current
         self.previous = previous
+        self.staging = staging
+        self.merged = current.base == previous.base
         self.entries = {
             (key, g): (pin, record)
             for key, row in manifest.items()
@@ -45,10 +47,18 @@ class _Journal:
         expected = self.entries.get((u.key, i))
         if expected is None:
             return self.current.load(u, i, resume=resume, prior=prior)
-        require(
-            not resume and not self.current.path(u, i).exists(),
-            "old restart or duplicate group",
-        )
+        require(not resume, "old restart archive")
+        if not self.merged and self.current.path(u, i).exists():
+            from hashlib import sha256
+            from hmac import compare_digest
+
+            require(self.staging, "duplicate group")
+            raw = self.current.path(u, i).read_bytes()
+            require(
+                compare_digest(raw[:32], self.current.sign(raw[32:]))
+                and sha256(raw[32:]).hexdigest() == expected[0],
+                "conflicting staged group",
+            )
         row, _, pin = self.previous.load(u, i, prior=prior)
         require((pin, digest(row)) == expected, "changed native operands")
         return row, None, pin
@@ -85,7 +95,17 @@ class BridgeWorker(Worker):
     """
 
     def __init__(
-        self, study, case, journal, old_root, manifest, *, decision=None, readonly=False
+        self,
+        study,
+        case,
+        journal,
+        old_root,
+        manifest,
+        *,
+        decision=None,
+        readonly=False,
+        transition=None,
+        previous_clock=None,
     ):
         super().__init__(study, case, journal, readonly=readonly)
         decision = case.decision if decision is None else decision
@@ -93,9 +113,46 @@ class BridgeWorker(Worker):
         member = f"{case.dataset}/{case.model}/{case.seed}"
         selected = {k: v for k, v in manifest.items() if v["member"] == member}
         require(selected, "no old operands for this member")
+        prior_decision = decision
+        if previous_clock is not None:
+            require(
+                transition is None and readonly and journal.namespace == "production",
+                "qualification-only clock",
+            )
+            fields(
+                decision["clock"],
+                **{
+                    k: previous_clock[k]
+                    for k in ("run", "start_ns", "deadline_ns", "design")
+                },
+            )
+            prior_decision = decision | {"clock": previous_clock}
+        if transition is not None:
+            fields(transition, namespace=journal.namespace)
+            require(
+                transition["bridge"]["admissions"][member] == case.key
+                and transition["bridge"]["versions"][member] == self.version
+                and transition["prior"]["comparison"] == manifest,
+                "changed continuation reader",
+            )
+            if journal.namespace == "production":
+                # Preserve the signed operating amendment separately from
+                # scientific change. Every operand except the implementation
+                # and the linked operational clock remains identical.
+                old_clock = transition["prior"]["clock"]
+                fields(decision, clock=transition["clock"])
+                fields(
+                    decision["clock"],
+                    **{
+                        k: old_clock[k]
+                        for k in ("run", "start_ns", "deadline_ns", "design")
+                    },
+                )
+                prior_decision = decision | {"clock": old_clock}
         old = Journal(old_root, journal.namespace)
         require(
-            not old.base.samefile(journal.base) and old.secret != journal.secret,
+            (transition is not None and old.base == journal.base)
+            or (not old.base.samefile(journal.base) and old.secret != journal.secret),
             "separate producer journals required",
         )
         predecessor = next(iter(selected.values()))
@@ -111,7 +168,7 @@ class BridgeWorker(Worker):
                 namespace=journal.namespace,
                 member=member,
                 key=key,
-                inputs=legacy.operands(decision),
+                inputs=legacy.operands(prior_decision),
                 runtime=digest(decision["runtime"]),
                 admission=predecessor["admission"],
                 implementation=predecessor["implementation"],
@@ -129,7 +186,10 @@ class BridgeWorker(Worker):
         )
         old.attach(self.projection)
         old.seed(self.projection)
-        self.journal = _Journal(journal, old, selected)
+        self.journal = _Journal(
+            journal, old, selected, staging=previous_clock is not None
+        )
+        self.transition = transition
         self.original = selected
         self.proofs = {}
 
@@ -163,19 +223,33 @@ class BridgeWorker(Worker):
         j = self.journal.previous
         frame = self.frame(u)
         result = Series(u.key, j.namespace, acquire.describe(frame, self.case))
+        history = j.attempts(u)
+        count = saved.get("attempt_count", len(history))
+        require(
+            type(count) is int and 0 < count <= len(history), "lost historical attempts"
+        )
         fields(
             saved,
             mapping=digest(result.mapping),
             parents={p.key: p.seal for p in parents},
-            attempts=digest(j.attempts(u)),
+            attempts=digest(history[:count]),
         )
         positions = [row[0] for row in saved["groups"]]
         isolated = u.family == "isolated"
+        special = u.family in ("catalog", "intervention")
+        schedule = (-1,) if special else frame.positions
+        require(
+            all(
+                isolated and entry["child"] not in positions
+                for entry in history[count:]
+            ),
+            "new attempt on a closed old position",
+        )
         require(
             positions
-            and positions == [i for i in frame.positions if i in positions]
-            and (isolated or positions == list(frame.positions[: len(positions)]))
-            and saved["complete"] is (len(positions) == len(frame.positions)),
+            and positions == [i for i in schedule if i in positions]
+            and (isolated or positions == list(schedule[: len(positions)]))
+            and saved["complete"] is (len(positions) == len(schedule)),
             "legacy group order",
         )
         binding = digest(
@@ -193,6 +267,17 @@ class BridgeWorker(Worker):
             row, _, pin = self.journal.load(u, g, prior=previous)
             fields(row, binding=binding, previous=previous[1] if previous else None)
             claims[g](g, row["attempt"])
+            if special:
+                require(
+                    g == -1
+                    and len(parents) == 1
+                    and parents[0].mapping["prefix"] == frame.prefix,
+                    "changed special-case anchor",
+                )
+                _, result.extra = self._special(u, frame, parents[0], row["special"])
+                result.attempts[g] = row["attempt"]
+                result.pins[g] = pin
+                continue
             prior = previous[0]["boundary"] if previous else None
             if isolated:
                 (parent,) = parents
@@ -254,6 +339,11 @@ class BridgeWorker(Worker):
                 result.seal,
             ]
         )
+        if self.transition is not None:
+            require(
+                self.proofs[u.key] == self.transition["bridge"]["records"][u.key],
+                "unattested legacy read",
+            )
         return result
 
     def read(self, u, cache=None, partial=False):

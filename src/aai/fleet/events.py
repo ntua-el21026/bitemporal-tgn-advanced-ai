@@ -23,12 +23,13 @@ class Changes:
             ):
                 self.paths.add(path)
 
-    def wait(self, seconds, completion=None):
+    def wait(self, seconds, completion=None, *, consume=True):
         watched = [self.fd] if completion is None else [self.fd, completion]
         ready = select.select(watched, [], [], seconds)[0]
         if self.fd in ready:
             os.read(self.fd, 65536)
-        if completion in ready:
+        # A result pipe is read by its owner. Only drain the notification counter.
+        if consume and completion in ready:
             os.eventfd_read(completion)
 
     def close(self):

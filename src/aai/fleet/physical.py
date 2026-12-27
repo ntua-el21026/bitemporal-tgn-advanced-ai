@@ -1,0 +1,332 @@
+"""Measured volume cuts and grant settlements under the dispatcher writer lock."""
+
+import hmac
+import json
+from time import time_ns
+
+from ..design import require
+from ..journal import encode
+from ..lineage import digest
+from . import storage
+
+
+class CapacityHeld(OSError):
+    """Retry this placement after a new observation, without draining its peers."""
+
+
+def _write(c, name, value):
+    body = encode(value)
+    c.db.execute(
+        "insert into allocation values(?,?,?)",
+        (name, body, c.journal.sign(encode(name) + body)),
+    )
+
+
+def _read(c, name):
+    row = c.db.execute("select body,mac from allocation where id=?", (name,)).fetchone()
+    if row:
+        body, mac = row
+        require(
+            hmac.compare_digest(c.journal.sign(encode(name) + body), mac),
+            "allocation record changed",
+        )
+        return json.loads(body)
+
+
+def _initialize(c):
+    c.db.execute("""create table if not exists allocation
+                    (id text primary key, body blob not null, mac blob not null)""")
+    if _read(c, "installation"):
+        return
+    require(
+        not c.db.execute("select 1 from attempts where ended is null").fetchone(),
+        "old writers must drain before inventory",
+    )
+    # Change only the lane exclusion rule. Task exclusion still includes every
+    # captured generation and the single writer remains the sole publisher.
+    c.db.execute("drop index one_live")
+    c.db.execute("""create unique index one_live on attempts(lane)
+                    where ended is null and status!='captured'""")
+    c.db.execute("""create table captures(token text primary key, size integer not null,
+                       body blob not null, mac blob not null)""")
+    _write(
+        c,
+        "installation",
+        {
+            "at": time_ns(),
+            "controller": storage.sample(c.root),
+            "through": c.db.execute(
+                "select coalesce(max(rowid),0) from attempts"
+            ).fetchone()[0],
+        },
+    )
+
+
+def _settle(c):
+    """Replay the gap after a crash between disposition and settlement."""
+    cut = _read(c, "installation")["through"]
+    rows = c.db.execute(
+        """select a.* from attempts a left join allocation p
+            on p.id=a.token where a.rowid>? and a.ended is not null and p.id is null
+            order by a.ended""",
+        (cut,),
+    ).fetchall()
+    if not rows:
+        return
+    report = storage.sample(c.root)
+    for row in rows:
+        grant = json.loads(row["grant"])
+        receipt = json.loads(row["receipt"] or "null") or {}
+        allocation = receipt.get("allocation")
+        if allocation:
+            require(
+                receipt["grant"] == digest(grant)
+                and row["started"] <= allocation["at"] <= row["ended"],
+                "unbound worker inventory",
+            )
+        issue = _read(c, "issue/" + row["token"])
+        require(
+            issue and digest(issue) == grant["physical"],
+            "unverified physical reservation",
+        )
+        boot = grant["boot"]
+        change = {
+            "controller": max(
+                0,
+                report["allocated"]
+                + issue["outside"]["controller"]
+                - issue["observed"]["controller"]["allocated"],
+            )
+        }
+        if allocation:
+            change[boot] = max(
+                0,
+                allocation["allocated"] - issue["inventory"][row["lane"]]["allocated"],
+            )
+        _write(
+            c,
+            row["token"],
+            {
+                "assignment": digest(grant),
+                "generation": row["generation"],
+                "profile": grant["task"]["profile"],
+                "observed_growth": change,
+                "lane": row["lane"],
+                "state": row["status"],
+                "ended": row["ended"],
+                "receipt": digest(receipt),
+                "nominal": grant["charge"],
+                "controller": report,
+                "worker": allocation,
+                "unmeasured_worker": allocation is None,
+            },
+        )
+
+
+def settle(c):
+    with c.db:
+        c.db.execute("begin immediate")
+        _settle(c)
+
+
+def _worker(c, name, current):
+    slot = c.slots[name]
+    lane = c.leases.get(name)
+    if lane is None or (current and time_ns() - lane["at"] >= slot["lease_ns"]):
+        live = c.present(name, time_ns())
+        lane = c.leases.get(name)
+        # A busy sibling may have no recent idle heartbeat on writer restart.
+        # Its last measured snapshot is covered by the entire open envelope.
+        if not live and (
+            current
+            or lane is None
+            or not c.db.execute(
+                "select 1 from attempts where lane=? and ended is null", (name,)
+            ).fetchone()
+        ):
+            raise CapacityHeld("no current volume report")
+    if (
+        lane["boot"] != slot["boot"]
+        or lane["runtime"] != slot["runtime"]
+        or lane["code"] != c.version
+        or not lane.get("allocation")
+        or current
+        and not 0 <= time_ns() - lane["at"] < slot["lease_ns"]
+    ):
+        raise CapacityHeld("missing authenticated owner inventory")
+    return lane
+
+
+def _measure(c, grant):
+    boot = grant["boot"]
+    cfg = c.standing
+    names = [k for k, s in c.slots.items() if s["boot"] == boot]
+    local = storage.sample(c.root)
+    external = cfg["outside"]
+    # Roots are disjoint private lane exports. Cache aliases inside a lane
+    # are counted by (device,inode) during the native worker scan.
+    report = {k: _worker(c, k, k == grant["lane"]) for k in names}
+    observed = {k: record["allocation"] for k, record in report.items()}
+    tail = 0
+    for name in names:
+        last = c.db.execute(
+            """select a.token,a.started,a.grant,a.ended,a.receipt from attempts a
+               where a.lane=? and a.rowid>? and a.receipt is not null
+               order by a.rowid desc limit 1""",
+            (name, _read(c, "installation")["through"]),
+        ).fetchone()
+        if not last:
+            continue
+        receipt = json.loads(last["receipt"] or "null") or {}
+        sample = receipt.get("allocation")
+        if sample and sample["at"] >= observed[name]["at"]:
+            tail += ((len(last["receipt"]) + 4096) // 4096) * 4096
+        if sample and sample["at"] > observed[name]["at"]:
+            require(
+                receipt["grant"] == digest(json.loads(last["grant"])),
+                "wrong worker report",
+            )
+            observed[name] = sample
+    require(
+        len({x["device"] for x in observed.values()}) == 1, "different worker volumes"
+    )
+    volumes = {
+        "controller": {
+            "allocated": local["allocated"] + external["controller"],
+            "free": local["free"],
+            "ambiguous": 0,
+        },
+        boot: {
+            "allocated": sum(x["allocated"] for x in observed.values())
+            + external[boot],
+            "free": report[grant["lane"]]["free"],
+            "ambiguous": 0,
+        },
+    }
+    # Reports are taken immediately before writing the immutable receipt.
+    # Bound one receipt and the renewable mailbox per lane, not per attempt.
+    volumes[boot]["ambiguous"] = tail + 65536 * len(names)
+    cut = _read(c, "installation")["through"]
+    for row in c.db.execute(
+        """select a.token,a.lane,a.ended,a.grant from attempts a
+            where a.rowid>? and a.ended is not null and
+            json_extract(cast(a.receipt as text),'$.allocation') is null""",
+        (cut,),
+    ):
+        if row["lane"] in names and observed[row["lane"]]["at"] <= row["ended"]:
+            job = json.loads(row["grant"])
+            require(job["boot"] == boot, "unresolved migrated storage")
+            volumes[boot]["ambiguous"] += sum(job["charge"][boot].values())
+    return volumes, observed
+
+
+def reserve(c, grant):
+    """Call in the same IMMEDIATE transaction as the generation CAS."""
+    require(
+        c.db.in_transaction and not grant["task"]["exclusive"], "physical issue scope"
+    )
+    _initialize(c)
+    _settle(c)
+    terms = c.standing
+    capacity = terms["capacity"]
+    limits = capacity["storage"]
+    charge = storage.charge(c.slots[grant["lane"]], grant["task"])
+    require(grant.get("charge", charge) == charge, "assignment charge changed")
+    volumes, observed = _measure(c, grant)
+    live = []
+    # Captures have no remaining worker writes or staging. The primary files
+    # are in this measurement and the reserved floor protects SQLite closure.
+    for (raw,) in c.db.execute(
+        "select grant from attempts where ended is null and status!='captured'"
+    ):
+        other = json.loads(raw)
+        live.append({h: v for h, v in other["charge"].items() if h in volumes})
+    try:
+        peak = storage.physical(
+            limits, volumes, [*live, charge], terms["capture"]["reserve"]
+        )
+    except ValueError as exc:
+        raise CapacityHeld("volume backpressure: " + str(exc)) from exc
+    proof = {
+        "at": time_ns(),
+        "token": grant["token"],
+        "generation": grant["generation"],
+        "scope": digest(limits),
+        "outside": terms["outside"],
+        "inventory": observed,
+        "observed": volumes,
+        "overlap": live,
+        "peak": peak,
+    }
+    _write(c, "issue/" + grant["token"], proof)
+    grant.update(charge=charge, physical=digest(proof))
+
+
+def retained(c):
+    """Last authenticated cuts for reporting. Admission always rechecks free blocks."""
+    if not c.db.execute(
+        "select 1 from sqlite_master where name='allocation'"
+    ).fetchone():
+        return None
+    limits = c.standing["capacity"]["storage"]
+    result = {}
+    bases = {}
+    for lane, slot in c.slots.items():
+        row = c.db.execute(
+            """select token,grant from attempts where lane=?
+               and rowid>? order by rowid desc limit 1""",
+            (lane, _read(c, "installation")["through"]),
+        ).fetchone()
+        if row:
+            proof = _read(c, "issue/" + row["token"])
+            require(
+                proof and digest(proof) == json.loads(row["grant"])["physical"],
+                "missing reservation",
+            )
+            host = slot["boot"]
+            if result.get(host, {}).get("at", 0) < proof["at"]:
+                result[host] = dict(proof["observed"][host], at=proof["at"])
+                bases[host] = proof["inventory"]
+    here = storage.sample(c.root)
+    result["controller"] = {
+        "allocated": here["allocated"] + c.standing["outside"]["controller"],
+        "free": here["free"],
+        "at": here["at"],
+        "ambiguous": 0,
+    }
+    growth = {k: {} for k in result}
+    for (token,) in c.db.execute(
+        """select token from attempts where ended is not null and rowid>?
+                                     order by ended""",
+        (_read(c, "installation")["through"],),
+    ):
+        item = _read(c, token)
+        if item:
+            lane = item["lane"]
+            if lane not in c.slots:
+                continue
+            host = c.slots[lane]["boot"]
+            if host in result and item["ended"] >= result[host]["at"]:
+                worker = item["worker"]
+                if worker:
+                    previous = bases[host][lane]
+                    if worker["at"] > previous["at"]:
+                        result[host]["allocated"] += (
+                            worker["allocated"] - previous["allocated"]
+                        )
+                        bases[host][lane] = worker
+                        result[host]["free"] = min(result[host]["free"], worker["free"])
+                else:
+                    result[host]["ambiguous"] += sum(item["nominal"][host].values())
+            for host, amount in item["observed_growth"].items():
+                if host in growth:
+                    profile = item["profile"]
+                    growth[host][profile] = max(amount, growth[host].get(profile, 0))
+    return {
+        k: dict(
+            row,
+            retained=max(0, row["allocated"] - limits[k]["initial"]) + row["ambiguous"],
+            growth=growth[k],
+        )
+        for k, row in result.items()
+    }

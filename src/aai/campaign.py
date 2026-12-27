@@ -22,6 +22,7 @@ def start(private, permit):
     from .fleet import authority
     from .lineage import digest
 
+    require("continuation" not in permit, "continuation cannot start a second clock")
     extra = {}
     if "profile" in permit:
         require(permit == authority.activation(root / "fleet"), "changed activation")
@@ -47,9 +48,21 @@ def start(private, permit):
     return require_clock(root)
 
 
-def require_clock(private):
+def limit(clock):
+    """Effective closure of an authenticated clock. Earlier clocks stay bounded."""
     from .fleet.budget import COURSE_END
 
+    hard = clock.get("hard_ns", COURSE_END)
+    if "continuation" in clock:
+        require(
+            clock.get("profile") == "single-operator-v1" and "hard_ns" in clock,
+            "unsigned continuation",
+        )
+        return min(COURSE_END, hard)
+    return min(COURSE_END, hard, clock["deadline_ns"])
+
+
+def require_clock(private):
     store = Journal(private, "production")
     data = (store.base / "clock").read_bytes()
     require(store.sign(data[32:]) == data[:32], "clock identity")
@@ -57,15 +70,19 @@ def require_clock(private):
     if "profile" in clock:
         from .fleet import authority
 
-        authority.check_clock(clock, authority.activation(private / "fleet"))
+        permit = authority.activation(private / "fleet")
+        authority.check_clock(clock, permit)
+        if "continuation" in clock:
+            require(
+                time.time_ns() >= permit["continuation"]["issued_ns"],
+                "continuation not yet effective",
+            )
     require(
         clock["design"] == "AAI-A-1.0"
-        and time.time_ns() < min(COURSE_END, clock.get("hard_ns", COURSE_END))
+        and time.time_ns() < limit(clock)
         and not (store.base / "closed").exists()
-        and clock["start_ns"]
-        <= time.time_ns()
-        < clock["deadline_ns"]
-        == clock["start_ns"] + 120 * 3600 * 10**9,
+        and clock["start_ns"] <= time.time_ns()
+        and clock["deadline_ns"] == clock["start_ns"] + 120 * 3600 * 10**9,
         "experiment outside authorized window",
     )
     return clock

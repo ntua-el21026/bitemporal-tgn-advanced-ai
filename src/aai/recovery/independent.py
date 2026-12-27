@@ -16,9 +16,10 @@ from time import time_ns
 from uuid import UUID
 
 from .. import admission
+from ..campaign import limit
 from ..design import read_design, require
 from ..evidence import current_summary, read
-from ..fleet import authority, budget, capsule
+from ..fleet import authority, budget, capsule, continuation
 from ..journal import Journal
 from ..lineage import digest, fields, pins
 from ..sealed import open_case
@@ -168,7 +169,7 @@ def _attestation(store, proof=None):
         <= proof["issued_ns"]
         <= time_ns()
         < proof["expires_ns"]
-        <= clock["deadline_ns"],
+        <= limit(clock),
         "expired physical isolation",
     )
     outputs = [store.root, store.base]
@@ -199,9 +200,7 @@ def supervise_setup(store, operation):
     clock = store.clock()
     fields(proof, clock=clock, branch="independent", version=store.version)
     close = min(
-        budget.COURSE_END,
-        clock["deadline_ns"],
-        clock.get("hard_ns", budget.COURSE_END),
+        limit(clock),
         proof["expires_ns"],
     )
     stop = close - clock["close_ns"]
@@ -254,6 +253,8 @@ def _paths(root):
             root / "fleet/placements",
             *detached.originals(root / "fleet"),
         ]
+    if "continuation" in authority.recorded(root):
+        extra.append(root / "fleet" / continuation.FILE)
     return [
         root / "n03/production",
         root / "n04/production/primary",
@@ -278,7 +279,10 @@ def _logical_paths(root):
 
 def _diagnosis(worker):
     target = worker.units[workload.exercise()[0]]
-    series = worker.read(target)
+    return diagnosis_pin(worker.read(target))
+
+
+def diagnosis_pin(series):
     return digest(
         [
             series.key,
@@ -328,7 +332,14 @@ def _inventory(primary, disks, target=None):
         "unrecognized source",
     )
     case = open_case(primary.root, _DIAGNOSTIC)
-    reader = Worker(read_design(), case, primary.journal, readonly=True)
+    reader = continuation.reader(
+        primary.root, read_design(), case, primary.journal, readonly=True
+    )
+    assessment = primary.get("assessment")
+    continuation.verification(primary.root, assessment, original=True)
+    diagnosis = _diagnosis(reader)
+    if "continuation" in assessment:
+        fields(assessment["continuation"], diagnosis=diagnosis)
     cut = acceptance.cut(primary)
     comparison = _comparison(primary)
     require(cut == acceptance.cut(primary), "concurrent primary publication")
@@ -342,7 +353,7 @@ def _inventory(primary, disks, target=None):
         "paths": _logical_paths(primary.root),
         "capsule": digest(capsule.manifest(primary.journal, case.key)),
         "code": sha256(Path(__file__).read_bytes()).hexdigest(),
-        "diagnosis": _diagnosis(reader),
+        "diagnosis": diagnosis,
         "decision": case.key,
         "comparison": comparison,
         "records": _copy_records(primary, target),

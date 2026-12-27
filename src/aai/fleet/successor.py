@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from multiprocessing.connection import wait
 from pathlib import Path
 
+from ..campaign import limit
 from ..design import require
 from ..evidence import unique
 from ..lineage import digest, fields, pins
@@ -268,7 +269,7 @@ def placement(permit, proof, capacity, resources, now_ns, *, bridge=None):
         capacity["issued_ns"] <= resources["issued_ns"] <= now_ns
         and now_ns + close
         < until
-        <= min(clock["deadline_ns"], permit["hard_ns"], capacity["expires_ns"]),
+        <= min(limit(clock), permit["hard_ns"], capacity["expires_ns"]),
         "transition interval",
     )
     slots = resources["slots"]

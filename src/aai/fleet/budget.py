@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from zoneinfo import ZoneInfo
 
+from ..campaign import limit as clock_limit
 from ..design import require
 from ..lineage import digest, fields, pins
 from ..recovery.store import producer
@@ -322,6 +323,8 @@ def forecast(
 
         critical = None
         occupied = Counter(cut.get("retained", {}))
+        inventory = cut.get("physical")
+        projected = Counter()
         space = Counter()
         lane_peak = {}
         for active_key, r in cut.get("reservations", {}).items():
@@ -358,10 +361,11 @@ def forecast(
                     n
                     for n in free
                     if n == running
+                    and not binding.get("captured")
                     or t["exclusive"]
                     and slots[n]["boot"] == binding["boot"]
                 ]
-                if running not in free:
+                if running not in free and not binding.get("captured"):
                     waits = max(waits, release)
                     lost_work += max(0, at - binding["started"])
                     after = max(after, release)
@@ -438,8 +442,26 @@ def forecast(
                     )
                     if storage_limits:
                         for host, amounts in storage.charge(s, t).items():
-                            additions[host] += amounts["retained"]
-                            temp[host] = max(temp[host], amounts["temporary"])
+                            if inventory is not None:
+                                # Use a measured growth screen only on a matching profile.
+                                # A grant cap bounds simultaneous writes, never retained
+                                # bytes for thousands of unissued segments.
+                                growth = (
+                                    inventory.get(host, {})
+                                    .get("growth", {})
+                                    .get(t["profile"])
+                                )
+                                if type(growth) is not int or growth <= 0:
+                                    obstacles.add("unmeasured storage growth")
+                                    break
+                                additions[host] += growth
+                                temp[host] = max(temp[host], sum(amounts.values()))
+                            else:
+                                additions[host] += amounts["retained"]
+                                temp[host] = max(temp[host], amounts["temporary"])
+                        else:
+                            continue
+                        break
                 else:
                     if at + end >= s["until_ns"]:
                         obstacles.add("host cutoff")
@@ -477,6 +499,7 @@ def forecast(
             demands.update(price)
             claims += count
             occupied.update(additions)
+            projected.update(additions)
             for h, n in temp.items():
                 extra = max(0, n - lane_peak.get((name, h), 0))
                 lane_peak[name, h] = max(lane_peak.get((name, h), 0), n)
@@ -524,7 +547,18 @@ def forecast(
             "demand_ns": dict(demands),
             "lost_work_ns": lost_work,
             "wait_ns": waits,
-            "retained_bytes": dict(occupied),
+            "retained_bytes": dict(occupied)
+            if inventory is None
+            else dict(cut["retained"]),
+            **(
+                {
+                    "projected_growth_bytes": dict(projected),
+                    "peak_writes_bytes": dict(space),
+                    "projected_retained_with_open_reservations": dict(occupied),
+                }
+                if inventory is not None
+                else {}
+            ),
             "controller_busy_ns": sum(b - a for a, b in channel),
         }
 
@@ -592,10 +626,7 @@ def assessment(doc, graph):
     )
     remaining = {k: r["ns"] for k, r in result.items()}
     clock = doc["scope"]["clock"]
-    headroom = (
-        min(COURSE_END, clock["deadline_ns"], clock.get("hard_ns", COURSE_END))
-        - doc["issued_ns"]
-    )
+    headroom = clock_limit(clock) - doc["issued_ns"]
     return {
         "scenarios": result,
         "remaining_ns": remaining,
@@ -637,11 +668,7 @@ def fresh(doc, at, current):
         require(
             all(natural(n) for n in doc["remaining_ns"].values())
             and at + max(doc["remaining_ns"].values())
-            < min(
-                COURSE_END,
-                doc["scope"]["clock"]["deadline_ns"],
-                doc["scope"]["clock"].get("hard_ns", COURSE_END),
-            ),
+            < clock_limit(doc["scope"]["clock"]),
             "insufficient residual time",
         )
 
@@ -754,7 +781,7 @@ def validate(doc, graph, namespace, *, draft=False, planning=False, emit=True):
         and clock["start_ns"]
         <= doc["issued_ns"]
         < doc["expires_ns"]
-        <= min(COURSE_END, clock["deadline_ns"])
+        <= clock_limit(clock)
         and natural(doc["reserve_ns"]),
         "decision interval",
     )
@@ -814,7 +841,7 @@ def validate(doc, graph, namespace, *, draft=False, planning=False, emit=True):
             and natural(offer["collection_ns"])
             and offer["stop"] == doc["issued_ns"] + offer["work_ns"]
             and offer["stop"] + offer["collection_ns"] + doc["reserve_ns"]
-            < min(s["until_ns"], COURSE_END, clock["deadline_ns"]),
+            < min(s["until_ns"], clock_limit(clock)),
             "reservation exceeds safe close",
         )
         charges.append(storage.charge(s, t))
@@ -963,9 +990,7 @@ def independent_window(doc, isolation):
     require(isolation["issued_ns"] <= doc["issued_ns"], "decision before isolation")
     reserve = doc["reserve_ns"]
     end = min(
-        COURSE_END,
-        clock["deadline_ns"],
-        clock.get("hard_ns", COURSE_END),
+        clock_limit(clock),
         isolation["expires_ns"],
         doc["expires_ns"],
         doc["stop_ns"],
@@ -1002,7 +1027,7 @@ def verify(root, scope, decision_id, at, *, live):
         fields(doc, scope=scope, plan=digest(compile_plan()))
         require(
             scope["clock"]["start_ns"] <= doc["issued_ns"]
-            and doc["expires_ns"] <= min(scope["clock"]["deadline_ns"], COURSE_END),
+            and doc["expires_ns"] <= clock_limit(scope["clock"]),
             "authority outside clock",
         )
         if doc["purpose"] == "release":

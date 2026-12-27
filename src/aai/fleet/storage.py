@@ -8,12 +8,14 @@ from pathlib import Path
 from ..design import require
 
 
-def inventory(roots):
+def inventory(roots, *, exclude=()):
     """One local snapshot. Include metadata files and count each allocated inode once."""
     seen = set()
     totals = Counter()
 
     def visit(path, label):
+        if path in exclude:
+            return
         s = path.lstat()
         require(
             stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode), "unknown storage object"
@@ -82,4 +84,57 @@ def check(limits, previous, concurrent):
             "retained": retained[host],
             "temporary": temporary[host],
         }
+    return peaks
+
+
+def available(root):
+    fs = os.statvfs(root)
+    return fs.f_bavail * fs.f_frsize
+
+
+def sample(root, *, lane=False):
+    """Measure only the local scope. The controller owns the notice export."""
+    from time import time_ns
+
+    at = time_ns()
+    report = inventory({"local": root}, exclude=(root / "notice",) if lane else ())
+    return dict(report, at=at, free=available(root), device=root.stat().st_dev)
+
+
+def physical(limits, volumes, concurrent, reserve):
+    """Reserve unfinished and ambiguous work independently of measured storage.
+
+    The initial allocation is a floor. Free blocks already exclude existing
+    files, so only outstanding writes and protected capacity reduce free space.
+    """
+    retained = {}
+    require(type(reserve) is int and reserve > 0, "missing free space reserve")
+    for host, row in volumes.items():
+        require(
+            all(
+                type(row[k]) is int and row[k] >= 0
+                for k in ("allocated", "free", "ambiguous")
+            ),
+            "physical sample",
+        )
+        retained[host] = (
+            max(0, row["allocated"] - limits[host]["initial"]) + row["ambiguous"]
+        )
+    require(all(set(r) <= volumes.keys() for r in concurrent), "unmeasured volume")
+    peaks = check(limits, retained, concurrent)
+    for host, peak in peaks.items():
+        row = volumes[host]
+        pending = peak["retained"] - retained[host] + peak["temporary"]
+        required = limits[host]["protected"] + row["ambiguous"] + pending + reserve
+        require(row["free"] >= required, "free blocks below protected peak")
+        require(
+            peak["peak"] + reserve <= limits[host]["limit"],
+            "physical reserve exhausted",
+        )
+        peak.update(
+            measured=row["allocated"],
+            outstanding=pending,
+            ambiguous=row["ambiguous"],
+            free_after=row["free"] - required,
+        )
     return peaks

@@ -77,8 +77,6 @@ def manifest(j, key):
 
 def install(j, key, member):
     from .. import operators
-    from ..operators import codec
-    from ..operators.fingerprints import set_rng
 
     row = manifest(j, key)
     d = row["decision"]
@@ -95,6 +93,19 @@ def install(j, key, member):
         from ..campaign import require_clock
 
         fields(d, clock=require_clock(j.base.parents[1]))
+    case = _restore(j, key, row)
+    require(case.key == key, "changed admission")
+    return admission.verify_case(case)
+
+
+def _restore(j, key, row, *, new_clock=None):
+    """The authenticated S0 and observations are independent of their envelopes."""
+    from .. import operators
+    from ..operators import codec
+    from ..operators.fingerprints import set_rng
+
+    d = row["decision"]
+    namespace = j.namespace
     ds, model, seed = d["member"]
     folder = j.base / "members" / key
     saved = operators._load(authenticated(folder / "state", *row["state"]))
@@ -132,6 +143,17 @@ def install(j, key, member):
             else:
                 test.append(Event(eid, a, b, src, dst, t, t, tuple(features)))
     require(len(warm) == row["warm"] and len(test) == row["test"], "incomplete member")
+    if new_clock is not None:
+        # The predecessor signs the expected initial state and both complete
+        # score-word signatures. Never inherit a time window or probe result.
+        live = admission._probe(
+            frozen, tuple(test), tuple(row["catalog"]), d["live"]["post_score"][0][1]
+        )
+        require(
+            digest(live) == digest(d["live"]),
+            "successor operator or continuation mismatch",
+        )
+        d = d | {"clock": new_clock, "live": live}
     proof = {
         k: v
         for k, v in d.items()
@@ -139,7 +161,7 @@ def install(j, key, member):
         not in ("schema", "design", "namespace", "register", "role", "member", "code")
     }
     case = admission._issue(
-        j.namespace,
+        namespace,
         "diagnosis",
         (ds, model, seed),
         frozen,
@@ -150,5 +172,85 @@ def install(j, key, member):
         read_design(),
         tuple(row["chronology"]),
     )
-    require(case.key == key, "changed admission")
     return admission.verify_case(case)
+
+
+def requalify(previous, target, ident, expected):
+    """Issue a fresh diagnosis admission from an enrolled predecessor capsule.
+
+    Runs only at the separately authorized preparer under its usual deadline,
+    edition lock, runtime, ticket, and exchange protocol. No trained trajectory
+    or historical readback is repeated.
+    """
+    from .. import campaign, sealed
+    from ..evidence import read, save
+    from ..lineage import pins
+    from ..scan import qualification
+    from . import authority, preparation
+
+    pins(expected)
+
+    def operation():
+        before = Journal(previous, "production")
+        after = Journal(target, "production")
+        require(
+            not before.base.samefile(after.base) and before.secret != after.secret,
+            "separate admission journals",
+        )
+        permit = authority.activation(target / "fleet")
+        previous_permit = authority.activation(previous / "fleet")
+        clock = campaign.require_clock(target)
+        parent = authority.recorded(previous)
+        authority.check_clock(parent, previous_permit)
+        require(qualification() is not None, "successor scanner required")
+        fields(
+            permit["continuation"],
+            previous_clock=parent,
+            predecessor_code=previous_permit["code"],
+        )
+        fields(
+            clock,
+            continuation=digest(permit["continuation"]),
+            run=parent["run"],
+            start_ns=parent["start_ns"],
+            deadline_ns=parent["deadline_ns"],
+        )
+        row = manifest(before, expected)
+        decision = row["decision"]
+        fields(
+            decision,
+            member=list(ident),
+            clock=parent,
+            namespace="production",
+            role="diagnosis",
+            runtime=admission._current(),
+            schema="aai-admission-v1",
+        )
+        fields(
+            sealed._signed(before, sealed._name(before, ident)),
+            schema="n03-signed-admission-v1",
+            decision=expected,
+        )
+        require(
+            decision == read(admission.decision_path(previous, ident))
+            and decision["code"] != admission._implementation(),
+            "invalid predecessor admission",
+        )
+        candidate = _restore(before, expected, row, new_clock=clock)
+        require(
+            digest(candidate.decision)
+            == digest(decision | {"clock": clock, "code": admission._implementation()})
+            and candidate.key != expected,
+            "changed scientific admission",
+        )
+        path = admission.decision_path(target, ident)
+        require(
+            not path.exists() or digest(read(path)) == candidate.key,
+            "conflicting candidate admission",
+        )
+        save(path, candidate.decision)
+        sealed.seal_case(target, candidate)
+        seal(target, candidate)
+        return candidate.decision
+
+    return preparation.compute(target, operation, role="diagnosis")

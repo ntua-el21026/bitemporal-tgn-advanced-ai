@@ -715,6 +715,10 @@ class _Review:
     fragments: dict = field(default_factory=dict)
     post: dict = field(default_factory=dict)
     evidence: dict = field(default_factory=dict)
+    observations: dict = field(default_factory=dict)
+    imports: dict = field(default_factory=dict)
+    admissions: dict = field(default_factory=dict)
+    diagnosis: str | None = None
 
     def reject(self, u, error, child=None):
         self.withheld.add(u.key if child is None else (u.key, child))
@@ -799,6 +803,8 @@ def _review_member(worker, owned, review, *, dispatch=False):
 
     study, j = worker.study, worker.journal
     development = j.namespace == "development"
+    if owned:
+        review.admissions[owned[0].member] = worker.case.key
     cache = {}
     # Plan order visits the isolated children immediately before their dense sibling.
     orders = {}
@@ -824,15 +830,26 @@ def _review_member(worker, owned, review, *, dispatch=False):
             histories = attempts(j, u)
             if u.family == "isolated":
                 orders = {u.parents[0]: {}}
-                series = _isolated(
-                    worker,
-                    u,
-                    cache,
-                    review,
-                    histories,
-                    files,
-                    None if dispatch else orders[u.parents[0]],
-                )
+                if u.key in getattr(worker, "original", {}):
+                    # An isolated unit can contain disjoint producers. The
+                    # native binding and attempt chain of each child still apply.
+                    series = worker.read(u, cache, partial=True)
+                    require(files == set(series.pins), "missing mixed child")
+                    if not dispatch:
+                        orders[u.parents[0]] = {
+                            g: array("q", v["cursor"]["processed"])
+                            for g, v in series.boundaries.items()
+                        }
+                else:
+                    series = _isolated(
+                        worker,
+                        u,
+                        cache,
+                        review,
+                        histories,
+                        files,
+                        None if dispatch else orders[u.parents[0]],
+                    )
             else:
                 require(set(histories) <= {None}, "unexpected child history")
                 series = worker.read(u, cache, partial=True)
@@ -867,6 +884,18 @@ def _review_member(worker, owned, review, *, dispatch=False):
                 row["disposition"] = "partial"
                 continue
             review.verified.add(u.key)
+            review.observations[u.key] = series.pins
+            if u.key in getattr(worker, "proofs", {}):
+                review.imports[u.key] = worker.proofs[u.key]
+            if (
+                not development
+                and u.member == "mooc/M1/27611"
+                and u.family == "original"
+            ):
+                from .recovery import independent, workload
+
+                if u.key == workload.exercise(study)[0]:
+                    review.diagnosis = independent.diagnosis_pin(series)
             if u.family in ("controls", "original"):
                 cache[u.key] = series
             row["disposition"] = (
@@ -962,6 +991,7 @@ def reduce_store(
     dispatch=False,
     *,
     observed_only=False,
+    assessment=None,
 ):
     """Revalidate only available members. Missing parents propagate within their own graph."""
     from .admission import decision_path
@@ -980,7 +1010,10 @@ def reduce_store(
             output.resolve().is_relative_to(root.resolve()),
             "development outputs stay private",
         )
+    from .fleet import continuation
+
     j = Journal(root, ns)
+    transition = None if development else continuation.load(root)
     roster = defaultdict(list)
     for u in units.values():
         if key is None or u.member == units[key].member:
@@ -1008,9 +1041,15 @@ def reduce_store(
                 w = worker(study, root, first, True)
             else:
                 from .sealed import open_case
-                from .worker import Worker
 
-                w = Worker(study, open_case(root, ident), j, readonly=True)
+                w = continuation.reader(
+                    root,
+                    study,
+                    open_case(root, ident),
+                    j,
+                    readonly=True,
+                    doc=transition,
+                )
         except _INVALID as exc:
             review.errors[member] = str(exc)
             if not dispatch:
@@ -1021,6 +1060,8 @@ def reduce_store(
         del w
     if dispatch:
         return list(review.queue(study, development))
+    if transition and assessment is not None:
+        assessment["continuation"] = continuation.assessment(root, transition, review)
     atomic(root / "n03" / ns / "withheld.json", json.dumps(review.errors).encode())
     estimates = []
     if not development:

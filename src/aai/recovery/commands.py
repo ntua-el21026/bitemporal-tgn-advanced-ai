@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 from time import monotonic_ns, time_ns
 
+from ..campaign import limit as clock_limit
 from ..design import read_design, require
 from ..lineage import digest, fields
 from . import acceptance, gates, host, inputs, service, workload
@@ -31,7 +32,7 @@ def _check_time(w, at):
     if w.case.namespace == "production":
         clock = w.case.decision["clock"]
         require(
-            clock["start_ns"] <= at < clock["deadline_ns"],
+            clock["start_ns"] <= at < clock_limit(clock),
             "attempt outside elapsed budget",
         )
 

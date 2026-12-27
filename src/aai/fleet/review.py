@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from time import time_ns
 
+from ..campaign import limit as clock_limit
 from ..design import require
 from ..evidence import read, unique
 from ..journal import atomic, encode
@@ -56,7 +57,7 @@ def request(c, offers, clock, now):
                 )
     if not reuse:
         sequence = 1 if last is None else last["sequence"] + 1
-        limit = min(clock["deadline_ns"], budget.COURSE_END)
+        limit = clock_limit(clock)
         if single:
             limit = min(limit, clock["hard_ns"], c.supervise_until, cap["expires_ns"])
             choices = policy.choose(
@@ -246,7 +247,11 @@ def admit(c, offers, clock, now):
 
 
 def valid_issue(c, g, now):
-    """Permit only the exact additions of this wave to its original cut."""
+    """Check a standing local claim or the exact additions to an earlier wave."""
+    if "standing" in g:
+        from . import standing
+
+        return standing.check(c, g, now)
     row = c.db.execute(
         """select a.identity,a.manifest,r.state from approvals a
         join requests r on r.sequence=a.sequence where a.sequence=?

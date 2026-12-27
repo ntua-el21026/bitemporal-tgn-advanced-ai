@@ -53,15 +53,18 @@ def _tables(db):
         "events",
         "recovery_publications",
     ):
-        h = sha256()
-        for row in db.execute(f"select * from {table} order by rowid"):
-            values = [
-                ["blob", sha256(x).hexdigest()] if isinstance(x, bytes) else x
-                for x in row
-            ]
-            h.update(bytes.fromhex(digest(values)))
-        roots[table] = h.hexdigest()
+        roots[table] = row_seal(db.execute(f"select * from {table} order by rowid"))
     return roots
+
+
+def row_seal(rows):
+    h = sha256()
+    for row in rows:
+        values = [
+            ["blob", sha256(x).hexdigest()] if isinstance(x, bytes) else x for x in row
+        ]
+        h.update(bytes.fromhex(digest(values)))
+    return h.hexdigest()
 
 
 def _decisions(folder, c, permit, proof, capacity):
@@ -107,6 +110,73 @@ def _decisions(folder, c, permit, proof, capacity):
     return sorted(capacities)
 
 
+def _disposition(row, grant, wave):
+    """Match the exact terminal variants emitted by the original controller."""
+    start, expiry, end = row["started"], row["expires"], row["ended"]
+    status, reason = row["status"], row["reason"]
+    require(
+        wave["issued_ns"] <= start < wave["expires_ns"]
+        and start <= expiry <= grant["stop"]
+        and start <= end < grant["collect_until"],
+        "invalid legacy window",
+    )
+    if row["receipt"] is None:
+        # Reservations may fail before the worker sees a grant. A cancelled
+        # transfer or pre-start expiry can never supply an accepted position.
+        require(
+            row["beat"] is None
+            and _load(row["output"]) is None
+            and (
+                (
+                    status == "expired"
+                    and reason == "lease lapsed before start"
+                    and end >= expiry
+                )
+                or (
+                    status == "interrupted"
+                    and reason == "transfer stopped before issue"
+                )
+            ),
+            "unconfirmed pre-start interruption",
+        )
+        return {}
+    receipt = _load(row["receipt"])
+    if "fence_ns" in receipt:
+        # A fenced diagnostic lease can return a prefix. It has no worker
+        # receipt. The original controller applied the lease fence to each file.
+        require(
+            receipt == {"error": "lease lost", "interruption": True, "fence_ns": expiry}
+            and type(receipt["fence_ns"]) is int
+            and end >= expiry
+            and status in ("interrupted", "accepted"),
+            "invalid historical lease fence",
+        )
+    else:
+        fields(
+            receipt,
+            grant=digest(grant),
+            token=row["token"],
+            generation=grant["generation"],
+        )
+        require(
+            start <= min(receipt["at"], receipt["written_ns"])
+            and max(receipt["at"], receipt["written_ns"]) <= min(expiry, end)
+            and (not receipt["error"] or receipt["interruption"] is True)
+            and (
+                status == "accepted"
+                or bool(receipt["error"]) == (status == "interrupted")
+            ),
+            "invalid receipt or disposition",
+        )
+    require(reason is None, "unresolved historical failure")
+    output = _load(row["output"])
+    require(
+        type(output) is dict and all(str(int(k)) == k for k in output),
+        "invalid legacy output",
+    )
+    return {int(k): v for k, v in output.items()}
+
+
 def _records(c, cut):
     """Reconstruct physical ownership in generation order and charge every attempt."""
     charged = Counter()
@@ -121,9 +191,8 @@ def _records(c, cut):
         task = c.graph[key]
         require(
             key not in finished
-            and not row["reason"]
             and not task["exclusive"]
-            and status in ("interrupted", "continued", "accepted"),
+            and status in ("interrupted", "continued", "accepted", "expired"),
             "unsettled legacy attempt",
         )
         generation[key] += 1
@@ -161,26 +230,13 @@ def _records(c, cut):
         isolated = task["family"] == "isolated"
         groups = [i for i in task["groups"] if not isolated or i not in prior]
         fields(g["task"], **(task | {"groups": groups}))
-        receipt = _load(row["receipt"])
-        fields(receipt, grant=digest(g), token=row["token"], generation=generation[key])
-        require(
-            wave["issued_ns"] <= row["started"] < wave["expires_ns"]
-            and row["started"] <= min(receipt["at"], receipt["written_ns"])
-            and max(receipt["at"], receipt["written_ns"]) <= row["expires"] <= g["stop"]
-            and row["started"] <= row["ended"] < g["collect_until"]
-            and (not receipt["error"] or receipt["interruption"] is True)
-            and (
-                status == "accepted"
-                or bool(receipt["error"]) == (status == "interrupted")
-            ),
-            "invalid receipt or disposition",
-        )
-        output = {int(k): v for k, v in _load(row["output"]).items()}
+        output = _disposition(row, g, wave)
         pins(*output.values())
         require(
             set(output) <= set(groups)
             and (
                 isolated
+                or row["receipt"] is None
                 or (
                     list(output) == groups[: len(output)]
                     and prior.items() <= output.items()
@@ -197,7 +253,7 @@ def _records(c, cut):
             finished.add(key)
         for boot, charge in g["charge"].items():
             charged[boot] += charge["retained"]
-            if status == "interrupted":
+            if status in ("interrupted", "expired"):
                 charged[boot] += charge["temporary"]
     require(
         dict(charged) == cut["retained"] and finished == set(cut["done"]),
@@ -224,7 +280,7 @@ def _records(c, cut):
             "legacy obligation changed",
         )
     require(tasks == set(c.graph), "incomplete task register")
-    return committed
+    return {unit: groups for unit, groups in committed.items() if groups}
 
 
 def snapshot(root, *, compare=False):
@@ -305,6 +361,12 @@ def snapshot(root, *, compare=False):
         "retained": cut["retained"],
     }
     if compare:
+        if ns == "production":
+            # Use the original release's placement verifier under its own
+            # activation, including every superseded authorization.
+            from ..recovery.detached import _history
+
+            history["placements"] = _history(folder, journal, clock, capacities)
         history.update(
             records=digest(comparisons),
             comparison=comparisons,
@@ -420,7 +482,16 @@ def export(reader, unit, expected, cache, *, witness=False):
     )
     require(digest(decision) == case.key, "old admission identity")
     require(
-        unit.family in ("original", "controls", "dense", "isolated"),
+        unit.family
+        in (
+            "original",
+            "controls",
+            "dense",
+            "isolated",
+            "one_factor",
+            "catalog",
+            "intervention",
+        ),
         "unsupported legacy unit",
     )
     require(
@@ -431,12 +502,11 @@ def export(reader, unit, expected, cache, *, witness=False):
     require(series.pins == expected, "different legacy prefix")
     groups = tuple(series.pins)
     frame = reader.frame(unit)
-    order = tuple(i for i in frame.positions if i in expected)
+    positions = (-1,) if unit.family in ("catalog", "intervention") else frame.positions
+    order = tuple(i for i in positions if i in expected)
     require(
         groups == order
-        and (
-            unit.family == "isolated" or groups == tuple(frame.positions[: len(groups)])
-        ),
+        and (unit.family == "isolated" or groups == tuple(positions[: len(groups)])),
         "changed legacy order",
     )
     claims = guard(j, unit, groups)
@@ -452,7 +522,7 @@ def export(reader, unit, expected, cache, *, witness=False):
         records.append([i, pin, digest(record)])
         if unit.family != "isolated":
             previous = record, pin
-    full = len(groups) == len(frame.positions)
+    full = len(groups) == len(positions)
     if full:
         cache[unit.key] = series
     result = {
@@ -472,6 +542,8 @@ def export(reader, unit, expected, cache, *, witness=False):
         "complete": full,
         "attempts": digest(j.attempts(unit)),
     }
+    if unit.family == "isolated":
+        result["attempt_count"] = len(j.attempts(unit))
     if witness:
         require(
             j.namespace == "development"
@@ -485,3 +557,89 @@ def export(reader, unit, expected, cache, *, witness=False):
         record = acquire.request(case, frame, following, owner, reader.warm)
         result["next"] = [following, digest(record)]
     return result
+
+
+def closed(root, ledger_pin):
+    """Check selected immutable v1 controls/originals without pausing dispatch.
+
+    Run inside the genuine predecessor interpreter. The independently held
+    done-map subset must include every parent. No mutable child set is read.
+    This observation never substitutes for the drained handoff.
+    """
+    from ..sealed import open_case
+    from ..worker import Worker
+
+    require(ledger_pin, "missing independent completed task pins")
+    jobs = graph.compile_plan()
+    folder = root / "fleet"
+    permit = authority.activation(folder)
+    fields(permit, namespace="production", code=budget.code(), plan=digest(jobs))
+    lanes = budget.approved(folder, "lanes")
+    journal = Journal(root, "production")
+    study = read_design()
+    clock = authority.recorded(root)
+    authority.check_clock(clock, permit)
+
+    def observe():
+        out = {}
+        with controller.readonly(folder / "control.sqlite", lanes, jobs) as current:
+            for k, seal in ledger_pin.items():
+                task = jobs[k]
+                require(
+                    task["family"] in ("controls", "original")
+                    and set(task["parents"]) <= set(ledger_pin),
+                    "incomplete parent selection",
+                )
+                rows = current.db.execute(
+                    """select a.* from attempts a join tasks t on t.id=a.id
+                    where t.id=? and t.state='accepted' and t.generation=a.generation
+                    and a.status='accepted' and a.ended is not null""",
+                    (k,),
+                ).fetchall()
+                require(
+                    len(rows) == 1 and rows[0]["reason"] is None, "not a closed unit"
+                )
+                row = rows[0]
+                grant = _load(row["grant"])
+                fields(
+                    grant,
+                    token=row["token"],
+                    generation=row["generation"],
+                    code=permit["code"],
+                )
+                pins(grant["authority"])
+                wave = budget.approved(folder, "decisions/" + grant["authority"])
+                require(
+                    digest(wave) == grant["authority"]
+                    and wave["wave"][row["lane"]]["key"] == k,
+                    "unrelated decision",
+                )
+                result = _disposition(row, grant, wave)
+                require(
+                    digest(_load(row["output"])) == seal
+                    and list(result) == task["groups"],
+                    "changed accepted decision",
+                )
+                out[k] = (grant["admission"], result)
+        return out
+
+    selected = observe()
+    reports = {}
+    for member in sorted({jobs[k]["member"] for k in ledger_pin}):
+        ds, model, seed = member.split("/")
+        reader = Worker(
+            study, open_case(root, (ds, model, int(seed))), journal, readonly=True
+        )
+        cache = {}
+        for k, task in jobs.items():
+            if k in selected and task["member"] == member:
+                admission, expected = selected[k]
+                require(reader.case.key == admission, "different acceptance")
+                reports[k] = export(reader, reader.units[k], expected, cache)
+    require(selected == observe(), "changed acceptance")
+    return {
+        "code": permit["code"],
+        "clock": clock,
+        "done": ledger_pin,
+        "comparison": reports,
+    }
