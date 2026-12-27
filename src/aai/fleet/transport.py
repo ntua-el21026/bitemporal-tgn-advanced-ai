@@ -373,25 +373,30 @@ def transfer(root, job, grant, namespace):
 
 def diagnostic(root, job, grant, namespace, reader, *, fence_ns=None):
     """Authenticate in the receiver. An isolated failure has one child as its scope."""
-    from ..progress import attempts, claims
-
-    source = Journal(job, namespace)
-    target = reader.journal
-    task = grant["task"]
-    unit = reader.units[task["unit"]]
     require(reader.case.key == grant["admission"], "unrelated admission")
+    count, publish = _incoming(
+        job,
+        grant,
+        namespace,
+        reader.journal,
+        reader.units[grant["task"]["unit"]],
+        fence_ns,
+    )
+    if publish is None:
+        return count, {}, {}
+    return verify_diagnostic(reader, grant["task"], {}, count=count, publish=publish)
+
+
+def _incoming(job, grant, namespace, target, unit, fence_ns):
+    source = Journal(job, namespace)
+    task = grant["task"]
     isolated = unit.family == "isolated"
     ids = task["groups"]
     count = ledger(source, target, unit, ids if isolated else [None], fence_ns=fence_ns)
-    if fence_ns and not (source.base / "immutable" / reader.case.key).exists():
+    if fence_ns and not (source.base / "immutable" / grant["admission"]).exists():
         require(not any(source.path(unit, i).exists() for i in ids), "missing seed")
-        return count, {}, {}
-    count += relay(source, target, "immutable/" + reader.case.key)
-    history = attempts(target, unit)
-    successful = {}
-    rejected = {}
-    cache = {}
-    parents = [reader.read(reader.units[k], cache) for k in unit.parents]
+        return count, None
+    count += relay(source, target, "immutable/" + grant["admission"])
 
     def publish(i):
         path = source.path(unit, i)
@@ -403,11 +408,47 @@ def diagnostic(root, job, grant, namespace, reader, *, fence_ns=None):
                 return 0
         return relay(source, target, path.relative_to(source.base))
 
-    if isolated:
+    return count, publish
+
+
+def capture_diagnostic(job, grant, namespace, target, unit):
+    """Only the writer may merge histories and install authenticated objects."""
+    count, publish = _incoming(job, grant, namespace, target, unit, None)
+    ids = grant["task"]["groups"]
+    isolated = unit.family == "isolated"
+    rejected = {}
+    for i in ids:
+        try:
+            count += publish(i)
+        except (ValueError, TypeError, KeyError) as exc:
+            if not isolated:
+                raise
+            rejected[i] = str(exc)
+    return count, rejected
+
+
+def verify_diagnostic(reader, task, rejected, *, count=0, publish=None, expected=None):
+    """The serial path streams each child. A detached reader has no publisher."""
+    from ..progress import attempts, claims
+
+    ids = task["groups"]
+    unit = reader.units[task["unit"]]
+    history = attempts(reader.journal, unit)
+    successful = {}
+    cache = {}
+    parents = [reader.read(reader.units[k], cache) for k in unit.parents]
+    if expected is not None and expected != {
+        k: encode(v.pins) for k, v in cache.items()
+    }:
+        raise OSError("accepted ledger conflicts with parent readback")
+    if unit.family == "isolated":
         child = reader.isolated_reader(unit, parents)
         for i in ids:
+            if i in rejected:
+                continue
             try:
-                count += publish(i)
+                if publish is not None:
+                    count += publish(i)
                 entry = child(i)
                 check = claims(history[i], set(entry.pins))
                 if i in entry.pins:
@@ -416,7 +457,8 @@ def diagnostic(root, job, grant, namespace, reader, *, fence_ns=None):
             except (ValueError, TypeError, KeyError) as exc:
                 rejected[i] = str(exc)
     else:
-        count += sum(publish(i) for i in ids)
+        if publish is not None:
+            count += sum(publish(i) for i in ids)
         entry = reader.read(unit, cache, partial=True)
         check = claims(history[None], set(entry.pins))
         for i, token in entry.attempts.items():

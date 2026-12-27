@@ -122,6 +122,7 @@ class Journal:
         self.members = WeakValueDictionary()
         self.observed = WeakKeyDictionary()
         self.active = {}
+        self.packet_limits = {}
         path = self.base / "authority.key"
         if create and not path.exists():
             try:
@@ -140,7 +141,7 @@ class Journal:
         return self.base / digest(u.key)
 
     @contextmanager
-    def writer(self, u, child=None):
+    def writer(self, u, child=None, *, scope=None, packet=None):
         folder = self.folder(u)
         folder.mkdir(parents=True, mode=0o700, exist_ok=True)
         with (folder / f"{child}.lock").open("a") as lock:
@@ -148,6 +149,22 @@ class Journal:
             start = time.monotonic_ns()
             attempt = secrets.token_hex(16)
 
+            if scope is not None:
+                require(
+                    self.namespace == "development" and u.family == "isolated"
+                    and type(child) is int and type(packet) is int and packet > 0
+                    and not self.path(u, child).exists(), "duplicate or invalid package",
+                )
+                earlier = (r for r in self.attempts(u) if r["child"] == child)
+                require(
+                    all(
+                        r["stage"] != "failed" and "scope" in r
+                        and r["scope"]["task"] == scope["task"]
+                        and r["scope"]["generation"] < scope["generation"]
+                        for r in earlier
+                    ), "unresolved attempt or stale generation",
+                )
+                self.packet_limits[attempt] = packet
             self.active[attempt] = []
 
             def log(stage):
@@ -155,6 +172,7 @@ class Journal:
                     {
                         "key": u.key,
                         "child": child,
+                        **({"scope": scope} if scope is not None else {}),
                         "attempt": attempt,
                         "stage": stage,
                         "committed": self.active[attempt],
@@ -182,6 +200,7 @@ class Journal:
                 log("closed")
             finally:
                 self.active.pop(attempt)
+                self.packet_limits.pop(attempt, None)
 
     def attempts(self, u):
         path = self.folder(u) / "attempts.jsonl"
@@ -247,6 +266,9 @@ class Journal:
         content = zlib.compress(encode(body), level=1)
         packed = struct.pack(">Q", len(content)) + content + blob
         pin = self.sign(packed)
+        limit = self.packet_limits.get(record["attempt"])
+        if limit is not None:
+            require(len(pin) + len(packed) <= limit, "child packet exceeds reservation")
         atomic(path, pin + packed, new=True)
         self.active[record["attempt"]].append(i)
         # Cross-store links identify authenticated content. A scoped receiver

@@ -1150,11 +1150,21 @@ class Controller:
             self.log("delivered", token=g["token"])
 
     def finish(
-        self, row, state, *, detail=None, output=None, remaining=None, release=None
+        self,
+        row,
+        state,
+        *,
+        detail=None,
+        output=None,
+        remaining=None,
+        release=None,
+        guard=None,
     ):
         with self.db:
             self.db.execute("begin immediate")
             token = row["token"]
+            if guard is not None and not guard(row):
+                return False
             current = self._active(row)
             if current is None or any(
                 current[k] != row[k] for k in ("status", "expires", "beat")
@@ -1247,6 +1257,7 @@ class Controller:
                 <= g["stop"],
                 "receipt outside captured lease",
             )
+        guard = None
         start = monotonic_ns()
         try:
             if t["exclusive"]:
@@ -1257,14 +1268,22 @@ class Controller:
                 left = None
                 detail = json.dumps(output["excluded"]) if output["excluded"] else None
             else:
-                size, output, failed = transport.diagnostic(
-                    self.root,
-                    job,
-                    g,
-                    self.ns,
-                    self._reader(t),
-                    fence_ns=receipt.get("fence_ns"),
-                )
+                pool = getattr(self, "verification", None)
+                if pool is not None and not receipt["error"]:
+                    result = pool.diagnostic(row, g, job)
+                    if result is None:
+                        return
+                    size, output, failed, error, guard = result
+                    require(error is None, error)
+                else:
+                    size, output, failed = transport.diagnostic(
+                        self.root,
+                        job,
+                        g,
+                        self.ns,
+                        self._reader(t),
+                        fence_ns=receipt.get("fence_ns"),
+                    )
                 left = [i for i in t["groups"] if i not in output and i not in failed]
                 detail = json.dumps(failed) if failed else None
                 if failed:
@@ -1293,13 +1312,14 @@ class Controller:
                 state = "failed"
                 detail = "earlier child failure"
             check_write()
-            with self.db:
-                self.log(
-                    "readback",
-                    token=g["token"],
-                    bytes=size,
-                    elapsed_ns=monotonic_ns() - start,
-                )
+            if guard is None:
+                with self.db:
+                    self.log(
+                        "readback",
+                        token=g["token"],
+                        bytes=size,
+                        elapsed_ns=monotonic_ns() - start,
+                    )
             self.finish(
                 row,
                 state,
@@ -1307,6 +1327,7 @@ class Controller:
                 detail=detail,
                 remaining=left,
                 release=g.get("release"),
+                guard=guard,
             )
         except (
             ValueError,
@@ -1318,6 +1339,7 @@ class Controller:
             self.finish(
                 row,
                 "failed",
+                guard=guard,
                 detail=f"{receipt['error'] or ''} {type(exc).__name__} {exc}",
             )
 
@@ -1398,6 +1420,8 @@ class Controller:
         ).fetchall()
 
     def reconcile(self):
+        if getattr(self, "verification", None) is not None:
+            self.verification.discard_inactive()
         # Due collections precede all speculative work, including a transfer
         # retry. Elsewhere capture leases and authenticated receipts first.
         handled = set()
@@ -1519,6 +1543,11 @@ class Controller:
         return False
 
     def _receive(self, row, *, capture):
+        pool = getattr(self, "verification", None)
+        if pool is not None and row["token"] in pool.pending:
+            self.publish(row, None)
+            pool.discard_inactive()
+            return
         g = json.loads(row["grant"])
         name = row["lane"]
         link = self.link(name)
@@ -1634,6 +1663,9 @@ class Controller:
     def wakeup(self, since, until):
         """Keep a past lease from masking a nearer retry or collection."""
         next_at = until
+        pool = getattr(self, "verification", None)
+        if pool is not None and pool.pending:
+            next_at = min(until, since + 100_000_000)
         for row in self._pending():
             grant = json.loads(row["grant"])
             boundaries = [grant["stop"], transport.deadline(grant), row["next_ns"]]

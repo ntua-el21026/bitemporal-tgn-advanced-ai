@@ -1,8 +1,9 @@
 """Private canonical replay for N03, following Peppas, Part A v1.3.
 
 An owner is scoped to one admitted predictor, assignment, predecessor, phase
-and role. No state or answer is shared between CP and CA. At most one full
-head and one earlier stable prefix per arm survive between requests.
+and role. No state or answer is shared between CP and CA. An isolated
+arm keeps one head and at most one earlier stable prefix. Continuous arms
+may also retain the next invalidation point when several gaps overlap.
 """
 
 from collections import Counter
@@ -33,13 +34,13 @@ class Point:
         )
 
 
-def _save(scope, owner, inputs, reads, writes):
+def _save(scope, owner, inputs, reads, writes, pin=None):
     return Point(
         owner,
         inputs,
         reads,
         writes,
-        digest((scope, inputs, reads, writes, owner.identity())),
+        digest((scope, inputs, reads, writes, pin or owner.identity())),
     )
 
 
@@ -97,6 +98,20 @@ class Prefixes:
             )
         return self.keys[key]
 
+    def _boundaries(self, name, phase, tick, events):
+        # No ever-visible earlier event can become hidden on a later
+        # point decision. Stop the safe prefix at the first actual hole.
+        # A CP pre-probe uses the fixed parent history for the whole batch.
+        boundary = len(events)
+        if phase != "audit" and not (phase == "pre" and name == "CP"):
+            for i, e in enumerate(self.frame.ordered):
+                if i >= len(events) or e.tick >= tick:
+                    break
+                if e.available > tick:
+                    boundary = i
+                    break
+        return (boundary,) if boundary < len(events) else ()
+
     def prepare(self, name, events, *, phase, tick):
         from .acquire import _update
 
@@ -120,8 +135,9 @@ class Prefixes:
             else:
                 m[role + "_incompatible"] += 1
         if selected is None:
-            require(self.case.op.identity() == self.initial, "changed S0")
-            owner, reads, writes = self.case.op.fork(), Counter(), Counter()
+            owner, initial = self.case.op.fork_with_identity()
+            require(initial == self.initial, "changed S0")
+            reads, writes = Counter(), Counter()
             restored = 0
         else:
             owner, reads, writes = selected.owner, selected.reads, selected.writes
@@ -131,34 +147,31 @@ class Prefixes:
         m[role + "_steps"] += len(events) - restored
         m["prefix_restore_distance"] += len(events) - restored
 
-        # No ever-visible earlier event can become hidden on a later
-        # point decision. Stop the safe prefix at the first actual hole.
-        # A CP pre-probe uses the fixed parent history for the whole batch.
-        boundary = len(events)
-        if phase != "audit" and not (phase == "pre" and name == "CP"):
-            for i, e in enumerate(self.frame.ordered):
-                if i >= len(events) or e.tick >= tick:
-                    break
-                if e.available > tick:
-                    boundary = i
-                    break
+        boundaries = self._boundaries(name, phase, tick, events)
         retained = []
-        if restored <= boundary < len(events):
-            _update(owner, events[restored:boundary], reads, writes)
-            retained.append(_save(scope, owner, inputs[:boundary], reads, writes))
-            owner, reads, writes = owner.fork(), reads.copy(), writes.copy()
-            restored = boundary
-        elif boundary < restored:
-            # The entire head survived and the hole is still open. Keep
-            # the shorter compatible checkpoint for a later insertion.
-            retained.extend(
-                s
-                for s in old
-                if len(s.inputs) == boundary and s.inputs == inputs[:boundary]
-            )
+        for boundary in boundaries:
+            if boundary < restored:
+                # The head still matches. Retain the earlier independent
+                # checkpoint in case the hole opens at a later decision.
+                retained.extend(
+                    s
+                    for s in old
+                    if len(s.inputs) == boundary and s.inputs == inputs[:boundary]
+                )
+            else:
+                _update(owner, events[restored:boundary], reads, writes)
+                child, pin = owner.fork_with_identity()
+                retained.append(
+                    _save(scope, owner, inputs[:boundary], reads, writes, pin)
+                )
+                owner, reads, writes = child, reads.copy(), writes.copy()
+                restored = boundary
         _update(owner, events[restored:], reads, writes)
-        retained.append(_save(scope, owner, inputs, reads, writes))
-        require(len(retained) <= 2, "prefix capacity")
+        if selected is not None and len(selected.inputs) == len(inputs):
+            retained.append(selected)
+        else:
+            retained.append(_save(scope, owner, inputs, reads, writes))
+        require(len(retained) <= 1 + len(boundaries) <= 3, "prefix capacity")
         self.arms[arm] = tuple(retained)
         m["prefix_owners_peak"] = max(
             m["prefix_owners_peak"], sum(map(len, self.arms.values()))

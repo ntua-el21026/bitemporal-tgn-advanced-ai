@@ -1,0 +1,376 @@
+"""Read-only, fail-closed reconciliation of a paused v1 N03 namespace."""
+
+import json
+from collections import Counter, defaultdict
+from hashlib import sha256
+
+from ..design import read_design, require
+from ..evidence import unique
+from ..journal import Journal
+from ..lineage import digest, fields, pins
+from ..progress import guard
+from . import authority, budget, controller, graph, policy, storage
+
+
+def _load(raw):
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def readback(reader, unit, expected, cache):
+    """Use the native reader, including its code binding and predecessor checks."""
+    journal = reader.journal
+    paths = {journal.path(unit, group) for group in expected}
+    require(set(journal.folder(unit).glob("*.group")) == paths, "unowned legacy groups")
+    claims = guard(journal, unit, tuple(expected))
+    series = reader.read(unit, cache, partial=True)
+    require(series.pins == expected, "different legacy prefix")
+    for group, token in series.attempts.items():
+        claims[group](group, token)
+    return digest(
+        [
+            reader.version,
+            reader.case.key,
+            series.seal,
+            series.attempts,
+            series.boundaries,
+            series.exposures,
+        ]
+    )
+
+
+def _tables(db):
+    """Bind all columns, even those outside the scheduling cut and negative history."""
+    roots = {}
+    for table in (
+        "control",
+        "progress",
+        "requests",
+        "approvals",
+        "delivery",
+        "handoff",
+        "tasks",
+        "attempts",
+        "events",
+        "recovery_publications",
+    ):
+        h = sha256()
+        for row in db.execute(f"select * from {table} order by rowid"):
+            values = [
+                ["blob", sha256(x).hexdigest()] if isinstance(x, bytes) else x
+                for x in row
+            ]
+            h.update(bytes.fromhex(digest(values)))
+        roots[table] = h.hexdigest()
+    return roots
+
+
+def _decisions(folder, c, permit, proof, capacity):
+    """Retain the original signatures, including those for superseded placements."""
+    capacities = {digest(capacity): capacity}
+    for seq, key, record in c.db.execute(
+        "select sequence,identity,manifest from approvals"
+    ):
+        pins(key)
+        wave = budget.approved(folder, "decisions/" + key)
+        fields(wave, sequence=seq, purpose="wave")
+        require(wave == _load(record), "ledger decision changed")
+        budget._recompute(key, budget.encode_json(wave), permit["namespace"])
+        pin = wave["evidence"]
+        if pin not in capacities:
+            base = folder / "capacity-history" / pin
+            old = authority.verify(
+                folder,
+                "capacity",
+                (base / "capacity.json").read_bytes(),
+                (base / "capacity.sig").read_bytes(),
+            )
+            require(pin == digest(old), "different historical capacity")
+            fields(
+                old,
+                binding=digest(proof),
+                clock=proof["clock"],
+                protected=True,
+                paid=False,
+            )
+            policy._lanes(permit, proof, old)
+            capacities[pin] = old
+        cap = capacities[pin]
+        fields(wave, slots=cap["slots"], storage=cap["storage"])
+        require(
+            cap["issued_ns"]
+            <= wave["issued_ns"]
+            < wave["expires_ns"]
+            <= cap["expires_ns"]
+            and wave["admissions"].items() <= cap["admissions"].items(),
+            "wave outside original authorization",
+        )
+    return sorted(capacities)
+
+
+def _records(c, cut):
+    """Reconstruct physical ownership in generation order and charge every attempt."""
+    charged = Counter()
+    committed = defaultdict(dict)
+    generation = Counter()
+    finished = set()
+    rows = c.db.execute("""select a.*,p.manifest from attempts a
+        left join approvals p on p.identity=json_extract(cast(a.grant as text),'$.authority')
+        order by a.id,a.generation""")
+    for row in rows:
+        key, status, lane = row["id"], row["status"], row["lane"]
+        task = c.graph[key]
+        require(
+            key not in finished
+            and not row["reason"]
+            and not task["exclusive"]
+            and status in ("interrupted", "continued", "accepted"),
+            "unsettled legacy attempt",
+        )
+        generation[key] += 1
+        g, wave = _load(row["grant"]), _load(row["manifest"])
+        slot, offer = wave["slots"][lane], wave["wave"][lane]
+        fields(offer, key=key)
+        fields(
+            g,
+            generation=generation[key],
+            token=row["token"],
+            lane=lane,
+            sequence=wave["sequence"],
+            authority=digest(wave),
+            decision=digest(wave),
+            namespace=wave["namespace"],
+            code=wave["code"],
+            boot=slot["boot"],
+            admission=wave["admissions"][task["member"]],
+            cpu=slot["cpu"],
+            runtime=slot["runtime"],
+            lease_ns=slot["lease_ns"],
+            stop=offer["stop"],
+            placement=controller._placement(slot),
+            charge=storage.charge(slot, task),
+            cut_id=wave["cut_id"],
+            decision_until=wave["expires_ns"],
+            collect_until=offer["stop"] + offer["collection_ns"],
+        )
+        require(
+            row["generation"] == generation[key]
+            and g.get("chunk") == slot.get("chunk"),
+            "stale legacy generation",
+        )
+        prior = committed[task["unit"]]
+        isolated = task["family"] == "isolated"
+        groups = [i for i in task["groups"] if not isolated or i not in prior]
+        fields(g["task"], **(task | {"groups": groups}))
+        receipt = _load(row["receipt"])
+        fields(receipt, grant=digest(g), token=row["token"], generation=generation[key])
+        require(
+            wave["issued_ns"] <= row["started"] < wave["expires_ns"]
+            and row["started"] <= min(receipt["at"], receipt["written_ns"])
+            and max(receipt["at"], receipt["written_ns"]) <= row["expires"] <= g["stop"]
+            and row["started"] <= row["ended"] < g["collect_until"]
+            and (not receipt["error"] or receipt["interruption"] is True)
+            and (
+                status == "accepted"
+                or bool(receipt["error"]) == (status == "interrupted")
+            ),
+            "invalid receipt or disposition",
+        )
+        output = {int(k): v for k, v in _load(row["output"]).items()}
+        pins(*output.values())
+        require(
+            set(output) <= set(groups)
+            and (
+                isolated
+                or (
+                    list(output) == groups[: len(output)]
+                    and prior.items() <= output.items()
+                )
+            ),
+            "noncontiguous or overwritten prefix",
+        )
+        prior.update(output)
+        require(
+            (status == "accepted") == (set(task["groups"]) <= prior.keys()),
+            "incorrect completion",
+        )
+        if status == "accepted":
+            finished.add(key)
+        for boot, charge in g["charge"].items():
+            charged[boot] += charge["retained"]
+            if status == "interrupted":
+                charged[boot] += charge["temporary"]
+    require(
+        dict(charged) == cut["retained"] and finished == set(cut["done"]),
+        "different historical charges or completions",
+    )
+    tasks = set()
+    for key, state, gen, raw in c.db.execute(
+        "select id,state,generation,remaining from tasks"
+    ):
+        task = c.graph[key]
+        tasks.add(key)
+        expected = [
+            g for g in task["groups"] if g not in committed.get(task["unit"], {})
+        ]
+        require(
+            gen == generation[key]
+            and _load(raw) == expected
+            and (
+                state == "accepted"
+                if key in finished
+                else state in ("ready", "waiting")
+            )
+            and (state == "waiting" or set(task["parents"]) <= finished),
+            "legacy obligation changed",
+        )
+    require(tasks == set(c.graph), "incomplete task register")
+    return committed
+
+
+def snapshot(root):
+    """Verify an externally trusted, quiescent archive. No controller is constructed."""
+    folder = root / "fleet"
+    permit = authority.activation(folder)
+    ns = permit["namespace"]
+    proof = budget.approved(folder, "binding")
+    journal = Journal(root, ns)
+    from ..sealed import _signed, open_case
+    from ..worker import Worker
+
+    clock = _signed(journal, journal.base / "clock")
+    fields(proof, clock=clock)
+    authority.check_clock(clock, permit)
+    authority.inventory(permit, proof)
+    cap = budget.approved(folder, "capacity")
+    fields(cap, binding=digest(proof), clock=clock, protected=True, paid=False)
+    lanes = budget.approved(folder, "lanes")
+    jobs = graph.compile_plan(ns == "development")
+    require(
+        permit["plan"] == digest(jobs) and lanes == policy._lanes(permit, proof, cap),
+        "different graph, code or lanes",
+    )
+    with controller.readonly(folder / "control.sqlite", lanes, jobs) as c:
+        fields(c.row(), mode="paused", assessment=None)
+        require(
+            not c.db.execute(
+                "select 1 from requests where state in ('pending','approved')"
+            ).fetchone(),
+            "outstanding decision",
+        )
+        cut = c.cut()
+        policy._continuation(cut)
+        require(not cut["running"] and not cut["reservations"], "undrained authority")
+        capacities = _decisions(folder, c, permit, proof, cap)
+        committed = _records(c, cut)
+        tables = _tables(c.db)
+    study = read_design()
+    records = {}
+    member = None
+    for key, expected in sorted(committed.items()):
+        ds, model, seed = key.split(":")[0].split("/")
+        if member != (ds, model, int(seed)):
+            member = ds, model, int(seed)
+            if ns == "production":
+                case = open_case(root, member)
+            else:
+                from ..admission import generated
+
+                case = generated(model, ds, int(seed))
+            reader = Worker(study, case, journal, readonly=ns == "production")
+            require(
+                case.key == cap["admissions"][key.split(":")[0]], "different member"
+            )
+            cache = {}
+        records[key] = readback(reader, reader.units[key], expected, cache)
+    history = {
+        "activation": digest(permit),
+        "proof": digest(proof),
+        "code": permit["code"],
+        "clock": clock,
+        "plan": digest(jobs),
+        "namespace": ns,
+        "capacity": digest(cap),
+        "lanes": digest(lanes),
+        "versions": capacities,
+        "cut": digest(cut),
+        "tables": tables,
+        "records": digest(records),
+        "retained": cut["retained"],
+    }
+    return permit, proof, cap, history
+
+
+def source_pin(source):
+    """Fingerprint the Python source closure before importing anything from it."""
+    package = source / "src/aai"
+    require(package.resolve(strict=True) == package, "noncanonical predecessor")
+    files = {}
+    for path in package.rglob("*"):
+        require(
+            not path.is_symlink()
+            and (path.is_dir() or path.suffix not in (".so", ".pyc")),
+            "unexpected native code or bytecode in predecessor",
+        )
+        if path.suffix == ".py":
+            files[str(path.relative_to(package))] = sha256(
+                path.read_bytes()
+            ).hexdigest()
+    require(
+        "fleet/authority.py" in files and "worker.py" in files, "incomplete predecessor"
+    )
+    return digest(files)
+
+
+def predecessor(root, source, pin, timeout):
+    """Read an immutable old release in a clean interpreter with the v1 controller fenced."""
+    import fcntl
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    pins(pin)
+    permit = authority.activation(root / "fleet")
+    if permit["namespace"] == "production":
+        require(
+            all(os.statvfs(p).f_flag & os.ST_RDONLY for p in (root, source)),
+            "read-only predecessor mounts required",
+        )
+    require(
+        source_pin(source) == pin and budget.natural(timeout), "untrusted predecessor"
+    )
+    # The only extra code is this read-only adapter, loaded outside the old
+    # package. No source file, certificate or producer identity is rewritten.
+    harness = """
+import sys
+from pathlib import Path
+src, root, expected = map(Path, sys.argv[1:])
+sys.path.insert(0, str(src / "src"))
+from aai.fleet import budget
+from aai.design import require
+require(Path(budget.__file__).resolve() == src / "src/aai/fleet/budget.py"
+        and budget.code() == str(expected), "predecessor code identity")
+__package__ = "aai.fleet"
+"""
+    tail = """
+permit, proof, cap, history = snapshot(root)
+require(history["code"] == str(expected), "legacy identity")
+print(json.dumps(history))
+"""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("PYTHON") or k == "PYTHONHASHSEED"
+    }
+    with (root / "fleet/controller.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        result = subprocess.run(
+            [sys.executable, "-sPB", "-", source, root, permit["code"]],
+            cwd=source,
+            env=env,
+            input=(harness + Path(__file__).read_text() + tail).encode(),
+            stdout=subprocess.PIPE,
+            check=True,
+            timeout=timeout,
+        )
+    return _load(result.stdout)

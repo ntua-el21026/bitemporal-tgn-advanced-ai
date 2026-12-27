@@ -10,6 +10,7 @@ from time import monotonic_ns
 from . import acquire, restart
 from .admission import verify_case
 from .assignment import Cursor, Frame
+from .canonical import Continuous, discard
 from .design import require
 from .lineage import digest
 from .outcomes import Warmup
@@ -115,6 +116,7 @@ class Worker:
         files = (
             "assignment",
             "acquire",
+            "canonical",
             "prefixes",
             "journal",
             "restart",
@@ -143,10 +145,13 @@ class Worker:
         k = max((i for i in parent.pins if i < group), default=None)
         return k, parent.boundaries[k] if k is not None else None
 
-    def _open(self, u, series, k, *, resident=None):
+    def _open(self, u, series, k, *, resident=None, canonical=None):
         if k is None:
             return acquire.restore(self.case, None, None)
-        frame = resident.original if resident else self.frame(u)
+        if canonical is not None:
+            frame = canonical.frame
+        else:
+            frame = resident.original if resident else self.frame(u)
         pos = frame.positions.index(k)
         depth = 0 if self.simple else pos % restart.PERIOD
         base = frame.positions[pos - depth]
@@ -163,7 +168,9 @@ class Worker:
                 actual == series.pins[group] and rec["previous"] == pin,
                 "lost replay prefix",
             )
-            acquire.check_successor(self.case, frame, group, b, rec)
+            acquire.check_successor(
+                self.case, frame, group, b, rec, canonical=canonical
+            )
             pin = actual
         if resident is not None:
             resident.base = (rec, pin)
@@ -314,7 +321,9 @@ class Worker:
         from .recovery.host import shared
 
         with shared(self.journal.base.parents[1]):
-            if u.family == "isolated" and (self.warm_words or self.fast_fork):
+            if u.family not in ("catalog", "intervention") and (
+                self.warm_words or self.fast_fork
+            ):
                 from .operators.live import session
 
                 with session(
@@ -322,12 +331,16 @@ class Worker:
                     self.metrics,
                     warm=self.warm_words,
                     fork=self.fast_fork,
+                    # The larger warm-word allowance also covers MOOC S0.
+                    recovery=u.dataset == "mooc",
                 ):
                     return self._execute(u, groups, limit=limit)
             return self._execute(u, groups, limit=limit)
 
     def _execute(self, u, groups, *, limit):
         verify_case(self.case)
+        if not self.prefixes or u.family in ("isolated", "catalog", "intervention"):
+            discard(self.case)
         frame = self.frame(u)
         cache = {}
         parents = [self.read(self.units[k], cache) for k in u.parents]
@@ -431,9 +444,7 @@ class Worker:
         checks = guard(j, u, ids) if not partial else None
         b, previous, prior_row = None, None, None
         loaded_base = None
-        canonical = (
-            acquire.Canonical(self.case) if attempt and not self.simple else None
-        )
+        canonical = None
         existing = any(j.path(u, g).exists() for g in ids)
         if (
             not self.simple
@@ -501,7 +512,13 @@ class Worker:
                     rec, blob = {"special": items}, b""
                 else:
                     if b is None:
-                        b = self._open(u, series, previous)
+                        if self.prefixes:
+                            canonical = Continuous(
+                                self.case, f, binding, self.metrics, series.seal
+                            )
+                        b = self._open(u, series, previous, canonical=canonical)
+                        if not self.prefixes and not self.simple:
+                            canonical = acquire.Canonical(self.case)
                     rec = acquire.request(
                         self.case, f, g, b, self.warm, canonical=canonical
                     )
@@ -578,4 +595,9 @@ class Worker:
             if not isolated:
                 prior_row = rec, pin
             previous = g
+        if isinstance(canonical, Continuous):
+            if len(series.pins) < len(ids):
+                canonical.park(series.seal)
+            else:
+                canonical.close()
         return series

@@ -1,6 +1,6 @@
 # Controlled execution of Part A
 
-[Protocol](PROTOCOL.md) · [Execution constraints](EXECUTION.md) · [Reproduction and recovery](REPRODUCTION.md) · [Publication and interruption](PUBLICATION.md)
+[Protocol](PROTOCOL.md) · [Execution constraints](EXECUTION.md) · [Reproduction and recovery](REPRODUCTION.md) · [Publication and interruption](PUBLICATION.md) · [Concurrent N03 placement](PARALLEL_PLACEMENT.md)
 
 Use `python -m aai.fleet` from the course checkout in Bash on Linux. Its default operation reads the design. The interface coordinates the [diagnostic worker](../src/aai/worker.py) and [matched timing commands](../src/aai/recovery/commands.py). Scheduling, placement, and accounting adapt Michail Athanasios Peppas's Part A v1.3 methods. No other repository supplies runtime code.
 
