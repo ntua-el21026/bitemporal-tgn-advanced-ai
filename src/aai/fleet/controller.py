@@ -6,6 +6,7 @@ to the course DAG. Agent processes never connect to the controller database.
 
 import json
 import secrets
+import signal
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -42,6 +43,32 @@ CREATE TRIGGER transition AFTER UPDATE OF ended,grant,status,output ON attempts 
 CREATE TRIGGER obligation AFTER UPDATE ON tasks BEGIN UPDATE progress SET epoch=epoch+1; END;
 CREATE TRIGGER phase AFTER UPDATE OF assessment ON control BEGIN UPDATE progress SET epoch=epoch+1; END;
 """
+
+
+@contextmanager
+def _transfer_window(grant):
+    """Interrupt a late synchronous dispatch. Retain the original limit on restart."""
+    from .deadline import writes_before
+
+    end = min(grant["stop"], grant.get("decision_until", grant["stop"]))
+    if "transfer_until" not in grant:
+        with writes_before(end):
+            yield
+        return
+
+    def expired(*_):
+        raise TimeoutError("signed transfer deadline")
+
+    end = min(end, grant["transfer_until"])
+    with writes_before(end):
+        require(not signal.getitimer(signal.ITIMER_REAL)[0], "controller timer busy")
+        old = signal.signal(signal.SIGALRM, expired)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, max(1e-6, (end - time_ns()) / 1e9))
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
 
 
 def _placement(slot):
@@ -333,6 +360,7 @@ class Controller:
         self.config, self.slots = config, slots
         self.cached = None
         self.awaiting = None
+        self.retry_ns = None
 
     def link(self, name):
         return (self.folder / "keys" / name).read_bytes()
@@ -577,6 +605,8 @@ class Controller:
         return review.admit(self, offers, self.clock(), at)
 
     def schedule(self):
+        from .policy import Replan, timing
+
         changed = (
             self.db.execute(
                 "select count(*) from attempts where ended is not null"
@@ -681,13 +711,15 @@ class Controller:
                 ).exists()
             ]
         self.ready = {t["key"]: t for t in ready}
+        delegated = self.config.get("profile") == authority.PROFILE
+        self.next_open = budget.COURSE_END
         grants, idle = graph.place(
             ready,
             free,
             busy,
             at,
-            opening=self.config.get("profile") == authority.PROFILE
-            and not self.row()["assessment"],
+            opening=delegated and not self.row()["assessment"],
+            timing=timing(self, at, free) if delegated else None,
         )
         with self.db:
             if idle or not grants:
@@ -736,6 +768,7 @@ class Controller:
                 return []
             self.waiting = None
         issued = []
+        delayed = None
         schedules = set()
         for lane, key in sorted(grants.items()):
             t = self.ready[key]
@@ -744,6 +777,11 @@ class Controller:
                 schedules.add(key[:3])
             try:
                 issued.append(self.claim(lane, t, budget_doc))
+            except Replan as exc:
+                delayed = exc
+                with self.db:
+                    self.log("dispatch deferred", key=key, lane=lane, reason=str(exc))
+                continue
             except (OSError, ValueError, KeyError) as exc:
                 with self.db:
                     self.log("blocked", key=key, lane=lane, reason=str(exc))
@@ -757,6 +795,8 @@ class Controller:
                             (budget_doc["sequence"],),
                         )
                 break
+        if delayed is not None and not issued:
+            raise delayed
         return issued
 
     def present(self, name, at):
@@ -805,8 +845,11 @@ class Controller:
             require(t["prior"] in (None, seal), "changed replacement conditions")
             grant.update(stratum=slot["stratum"], release=seal)
             if self.reviewed:
-                scope = gates._release(Store(self.root, self.ns), seal)["scope"]
+                store = Store(self.root, self.ns)
+                scope = gates._release(store, seal)["scope"]
                 require(scope == doc["scopes"][lane], "changed recovery scope")
+                if not self.dev:
+                    gates.placement(store, scope, slot)
         else:
             w = self._reader(t)
             grant["admission"] = w.case.key
@@ -902,10 +945,8 @@ class Controller:
         )["runtime"]
 
     def dispatch(self, g):
-        from .deadline import writes_before
-
         with (
-            writes_before(min(g["stop"], g.get("decision_until", g["stop"]))),
+            _transfer_window(g),
             transport.mounted(Path(self.slots[g["lane"]]["root"]), self.ns) as base,
         ):
             self._dispatch(g, base)
@@ -1273,7 +1314,9 @@ class Controller:
                         self.log("recovered grant", token=row["token"])
                 return
             if self.row()["mode"] != "running" or time_ns() >= min(
-                g["stop"], g.get("decision_until", g["stop"])
+                g["stop"],
+                g.get("decision_until", g["stop"]),
+                g.get("transfer_until", g["stop"]),
             ):
                 self.finish(row, "interrupted", detail="transfer stopped before issue")
                 return
@@ -1357,7 +1400,24 @@ class Controller:
             self.configure()
             if not policy.poll(self):
                 return []
+            if getattr(self, "retry_ns", None):
+                epoch = self.db.execute("select epoch from progress").fetchone()[0]
+                if epoch == self.deferred_epoch and time_ns() < self.retry_ns:
+                    return []
+                self.retry_ns = None
             return self.schedule()
+        except policy.Replan as exc:
+            self.awaiting = None
+            self.retry_ns = exc.retry_ns
+            self.deferred_epoch = self.db.execute(
+                "select epoch from progress"
+            ).fetchone()[0]
+            with self.db:
+                self.db.execute(
+                    "update requests set state='superseded' where state in ('pending','approved')"
+                )
+                self.log("scheduling delay", reason=str(exc), retry_ns=exc.retry_ns)
+            return []
         except (
             ValueError,
             TypeError,

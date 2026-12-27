@@ -159,27 +159,196 @@ def _measurements(row, frame, cap):
     return cap["overheads"] | {"approval": obs}
 
 
+class Replan(ValueError):
+    """Retire an unused proposal without treating a scheduling delay as a failure."""
+
+    def __init__(self, reason, retry_ns=None):
+        super().__init__(reason)
+        self.retry_ns = retry_ns
+
+
+def _windows(cut):
+    return sorted((r["stop"], r["collect_until"]) for r in cut["reservations"].values())
+
+
+def _limits(cap, permit, profile):
+    terms = cap["windows"][profile]
+    work, collection = terms["work_ns"], terms["collection_ns"]
+    transfer = terms.get("transfer_ns")
+    close = cap["overheads"]["close"]["observed_ns"]
+    require(
+        budget.natural(work)
+        and close < work <= permit["max_work_ns"]
+        and budget.natural(collection)
+        and collection <= permit["max_collection_ns"]
+        and (
+            "transfer_ns" not in terms
+            or budget.natural(transfer)
+            and transfer < work - close
+        ),
+        "invalid service, transfer or collection ceiling",
+    )
+    return work, collection, transfer
+
+
+def _earliest(now, work, collection, transfer, close, windows):
+    """Move the issuance instant, never the signed duration. Intervals are half open."""
+    start = now
+    for left, right in windows:
+        if start < right and left < start + (transfer or work - close):
+            start = right
+        if start + work < right and left < start + work + collection:
+            start = right - work
+            if left < start + (transfer or work - close):
+                start = right
+    return start
+
+
+def _continuation(cut):
+    require(
+        not cut["failed"] and not cut["intrinsic"],
+        "unresolved or intrinsic scientific stop, preserve outcomes and review coverage",
+    )
+
+
+def timing(c, now, free):
+    """Prune impossible edges before matching, without repricing a saved reply."""
+    cut = c.cut()
+    _continuation(cut)
+    last = c.db.execute(
+        "select cut,state,until_ns,sequence from requests order by sequence desc limit 1"
+    ).fetchone()
+    if (
+        last
+        and last["state"] in ("pending", "approved")
+        and last["until_ns"] > now
+        and last["cut"] == digest(cut)
+    ):
+        # A newly available lane or a different matching order must not
+        # displace the original pairs before a saved reply can be examined.
+        proposed = json.loads(
+            c.db.execute(
+                "select json_extract(cast(body as text),'$.proposed') from requests where sequence=?",
+                (last["sequence"],),
+            ).fetchone()[0]
+        )
+        pairs = {}
+        for lane, key in proposed.items():
+            if (
+                lane not in free
+                or key not in c.ready
+                or graph.reason(c.ready[key], free[lane], now)
+            ):
+                raise Replan("pending placement no longer available")
+            slot = free[lane]
+            pairs[slot["boot"], slot["cpu"]] = key
+
+        def pending(task, slot):
+            if pairs.get((slot["boot"], slot["cpu"])) != task["key"]:
+                return "outside pending proposal"
+            return None
+
+        return pending
+    permit, cap = current(c.folder, c.config["clock"], now)
+    fields(c.config, evidence=digest(cap), slots=cap["slots"])
+    close = cap["overheads"]["close"]["observed_ns"]
+    horizon = min(cap["expires_ns"], c.supervise_until)
+    windows = _windows(cut)
+    profiles = {}
+
+    def reason(task, slot):
+        profile = task["profile"]
+        if profile not in profiles:
+            work, collection, transfer = _limits(cap, permit, profile)
+            start = _earliest(now, work, collection, transfer, close, windows)
+            profiles[profile] = start, start + work + collection + close
+        start, end = profiles[profile]
+        if end >= min(horizon, slot["until_ns"]):
+            return "insufficient protected time"
+        if start > now:
+            c.next_open = min(c.next_open, start)
+            return "collection or transfer conflict"
+        return None
+
+    return reason
+
+
+def choose(offers, slots, cut, cap, permit, jobs, now, horizon):
+    """Select a finite subset with serial dispatch ahead of all due collections."""
+    _continuation(cut)
+    close = cap["overheads"]["close"]["observed_ns"]
+    occupied = _windows(cut)
+    windows = occupied.copy()
+    wave, seen, retries = {}, set(), []
+    cursor = now
+    for lane, key in sorted(offers.items()):
+        profile = jobs[key]["profile"]
+        if profile in seen and (cap["pricing"] == "bounded" or cut["assessment"]):
+            continue
+        work, collection, transfer = _limits(cap, permit, profile)
+        limit = min(horizon, slots[lane]["until_ns"], cap["expires_ns"])
+        start = _earliest(now, work, collection, transfer, close, occupied)
+        if start + work + collection + close >= limit:
+            continue
+        if start > now:
+            retries.append(start)
+            continue
+        stop = now + work
+        finish = cursor + transfer if transfer else stop - close
+        if (
+            cursor >= finish
+            or finish > stop - close
+            or any(
+                (now < end and left < finish)
+                or (stop < end and left < stop + collection)
+                for left, end in windows
+            )
+        ):
+            continue
+        # A newly selected early collection must also leave room for every
+        # preceding transfer. A shorter ceiling is never lengthened to fit.
+        cursor = finish
+        windows.append((stop, stop + collection))
+        seen.add(profile)
+        wave[lane] = {
+            "key": key,
+            "work_ns": work,
+            "stop": stop,
+            "collection_ns": collection,
+        }
+        if transfer:
+            wave[lane]["transfer_ns"] = transfer
+    if not wave and retries:
+        raise Replan("collection or transfer conflict", min(retries))
+    if not wave:
+        raise Replan("no compatible reservation before protected close")
+    return wave
+
+
+def transfer_cutoff(doc, lane, cut, now):
+    """Recheck elapsed signing and earlier transfers before creating an attempt."""
+    offer = doc["wave"][lane]
+    end = offer["stop"] - doc["reserve_ns"]
+    cutoff = now + offer["transfer_ns"] if "transfer_ns" in offer else end
+    if now >= cutoff or cutoff > end:
+        raise Replan("insufficient remaining dispatch window")
+    for start, finish in _windows(cut):
+        if now < finish and start < cutoff:
+            raise Replan("collection due before transfer can finish", finish)
+    return cutoff
+
+
 def _reservation(row, frame, cap, permit, jobs, now):
     """Select a finite subset of this proposal. Never silently relax a bound."""
     cut = row["cut"]
-    require(
-        not cut["failed"] and not cut["intrinsic"],
-        "failed or unresolved scientific position",
-    )
     overheads = _measurements(row, frame, cap)
     close = overheads["close"]["observed_ns"]
-    horizon = min(row["request_until"], cap["expires_ns"], row["supervise_until"])
-    windows = sorted(
-        (r["stop"], r["collect_until"]) for r in cut["reservations"].values()
-    )
-    wave = {}
-    seen = set()
-    for lane, key in row["proposed"].items():
+    horizon = min(row["request_until"], row["supervise_until"])
+    wave = choose(row["proposed"], row["slots"], cut, cap, permit, jobs, now, horizon)
+    for lane, offer in wave.items():
+        key = offer["key"]
         task = jobs[key]
         slot = row["slots"][lane]
-        profile = task["profile"]
-        if profile in seen and (cap["pricing"] == "bounded" or cut["assessment"]):
-            continue
         lease = frame["leases"][lane]
         fields(lease, boot=slot["boot"], runtime=slot["runtime"], code=row["code"])
         require(0 <= now - lease["at"] < slot["lease_ns"], "stale worker lease")
@@ -192,37 +361,10 @@ def _reservation(row, frame, cap, permit, jobs, now):
             scope = row["scopes"][lane]
             require(
                 digest(scope) in cap["scopes"]
+                and scope["affinity"] == [slot["cpu"]]
                 and frame["releases"][lane] == slot["releases"][member],
                 "unapproved primary release",
             )
-        limits = cap["windows"][profile]
-        work = limits["work_ns"]
-        collection = limits["collection_ns"]
-        require(
-            budget.natural(work)
-            and work > close
-            and budget.natural(collection)
-            and collection <= permit["max_collection_ns"],
-            "missing finite service or collection bound",
-        )
-        stop = now + work
-        for start, end in windows:
-            if stop < end and start < stop + collection:
-                stop = end
-        if stop - now > permit["max_work_ns"] or stop + collection + close >= min(
-            horizon, slot["until_ns"]
-        ):
-            continue
-        windows.append((stop, stop + collection))
-        windows.sort()
-        seen.add(profile)
-        wave[lane] = {
-            "key": key,
-            "work_ns": stop - now,
-            "stop": stop,
-            "collection_ns": collection,
-        }
-    require(wave, "no compatible collection before protected close")
     end = max(v["stop"] for v in wave.values())
     terms = dict(
         approved=True,
@@ -276,12 +418,21 @@ def _wave(database, row, lanes, jobs, now):
             and c.cut() == row["cut"]
         ):
             raise StaleProposal("stale proposal or progress")
-        require(
-            not c.db.execute(
-                "select 1 from attempts where ended is null and expires<=?", (now,)
-            ).fetchone(),
-            "expired reservation",
-        )
+        # The worker may have reached its ordinary stop while the request
+        # was in flight. Leave its collection to the dispatcher. An earlier
+        # lost lease or missed collection deadline still invalidates issue.
+        retry = None
+        for key, expiry in c.db.execute(
+            "select id,expires from attempts where ended is null and expires<=?", (now,)
+        ):
+            owner = row["cut"]["reservations"][key]
+            require(
+                expiry == owner["stop"] and now < owner["collect_until"],
+                "expired reservation",
+            )
+            retry = owner["collect_until"]
+        if retry is not None:
+            raise Replan("collection due during approval", retry)
         for key in row["proposed"].values():
             state = c.db.execute(
                 "select state,release from tasks where id=?", (key,)
@@ -302,7 +453,58 @@ def _wave(database, row, lanes, jobs, now):
     fields(row["scope"], clock=lanes["clock"])
 
 
-def decide(folder, database, permit, jobs, frame, now):
+def release_placement(cap, scope, now):
+    require(
+        scope["model"] in ("M1", "M2")
+        and digest(scope) in cap["scopes"]
+        and any(
+            s["boot"] == scope["host"]
+            and s["runtime"] == scope["runtime"]
+            and s["stratum"] == scope["stratum"]
+            and type(s["cpu"]) is int
+            and scope["affinity"] == [s["cpu"]]
+            and now < s["until_ns"]
+            for s in cap["slots"].values()
+        ),
+        "unverified qualification or release placement",
+    )
+
+
+def live_request(row, leases, now):
+    """Only the heartbeat time may advance for an unchanged registration."""
+    for name in row["proposed"]:
+        slot = row["slots"][name]
+        original = row["operands"]["leases"][name]
+        latest = leases[name]
+        fields(latest, boot=slot["boot"], runtime=slot["runtime"], code=row["code"])
+        require(
+            latest == original | {"at": latest["at"]}
+            and original["at"] <= latest["at"] <= now
+            and now - latest["at"] < slot["lease_ns"],
+            "invalid or expired live registration",
+        )
+
+
+def usable(doc, now, supervision):
+    if now >= doc["expires_ns"]:
+        return False
+    cursor = now
+    first = min(v["stop"] for v in doc["wave"].values())
+    for lane in sorted(doc["wave"]):
+        offer = doc["wave"][lane]
+        if offer["stop"] + offer["collection_ns"] + doc["reserve_ns"] >= supervision:
+            return False
+        end = offer["stop"] - doc["reserve_ns"]
+        finish = cursor + offer["transfer_ns"] if "transfer_ns" in offer else end
+        if cursor >= finish or finish > min(end, first):
+            return False
+        if any(now < right and left < finish for left, right in _windows(doc["cut"])):
+            return False
+        cursor = finish
+    return True
+
+
+def decide(folder, database, permit, jobs, frame, now, *, prior=None):
     """Only these four constructions can reach the policy signing key."""
     purpose = frame["purpose"]
     require(
@@ -335,18 +537,7 @@ def decide(folder, database, permit, jobs, frame, now):
             namespace=permit["namespace"],
             isolation=None,
         )
-        require(
-            scope["model"] in ("M1", "M2")
-            and digest(scope) in cap["scopes"]
-            and any(
-                s["boot"] == scope["host"]
-                and s["runtime"] == scope["runtime"]
-                and s["stratum"] == scope["stratum"]
-                and now < s["until_ns"]
-                for s in lanes["slots"].values()
-            ),
-            "unverified qualification or release scope",
-        )
+        release_placement(cap, scope, now)
         with readonly(database, lanes, jobs) as c:
             cut = c.cut()
             require(
@@ -369,6 +560,29 @@ def decide(folder, database, permit, jobs, frame, now):
     row = frame["request"]
     _wave(database, row, lanes, jobs, now)
     fields(row["operands"]["approval"], placement=digest(lanes))
+    live_request(row, frame["leases"], now)
+    supervision = frame["supervise_until"]
+    if prior is not None:
+        fields(
+            prior,
+            purpose="wave",
+            request=digest(row),
+            evidence=digest(cap),
+            observations=digest(row["operands"]),
+            slots=lanes["slots"],
+            sequence=row["sequence"],
+            cut=row["cut"],
+            scope=row["scope"],
+        )
+        if not usable(prior, now, supervision):
+            raise Replan("saved reply no longer fits supervision or collection")
+        budget.fresh(prior, now, row["cut_id"])
+        return prior
+    if row["supervise_until"] != supervision or any(
+        now - row["operands"]["leases"][name]["at"] >= row["slots"][name]["lease_ns"]
+        for name in row["proposed"]
+    ):
+        raise Replan("renewed registration or supervision requires a fresh sequence")
     return _reservation(row, row["operands"], cap, permit, jobs, now)
 
 
@@ -382,26 +596,42 @@ def answer(directory, database, permit, jobs, frame):
     """Persist one exact result before answering, including across process restarts."""
     folder = directory / "fleet"
     now = time_ns()
-    doc = decide(folder, database, permit, jobs, frame, now)
-    ref = (
-        digest(frame["request"])
-        if doc["purpose"] == "wave"
-        else digest([frame, doc["evidence"]])
+    saved = None
+    if frame["purpose"] == "wave":
+        path = directory / "issued" / digest(frame["request"])
+        if path.exists():
+            saved = read(path)
+            prior = saved["document"]
+            authority.verify(
+                folder, _name(prior), encode(prior), bytes.fromhex(saved["signature"])
+            )
+    doc = decide(
+        folder,
+        database,
+        permit,
+        jobs,
+        frame,
+        now,
+        prior=saved["document"] if saved else None,
     )
-    path = directory / "issued" / ref
-    if path.exists():
-        saved = read(path)
-        prior = saved["document"]
-        require(
-            prior["purpose"] == doc["purpose"] and prior["evidence"] == doc["evidence"],
-            "changed evidence for an issued statement",
-        )
-        if "expires_ns" in prior:
-            require(now < prior["expires_ns"], "previous answer expired")
-        authority.verify(
-            folder, _name(prior), encode(prior), bytes.fromhex(saved["signature"])
-        )
+    if saved is not None:
         return saved
+    if frame["purpose"] != "wave":
+        path = directory / "issued" / digest([frame, doc["evidence"]])
+        if path.exists():
+            saved = read(path)
+            prior = saved["document"]
+            require(
+                prior["purpose"] == doc["purpose"]
+                and prior["evidence"] == doc["evidence"],
+                "changed evidence for an issued statement",
+            )
+            if "expires_ns" in prior:
+                require(now < prior["expires_ns"], "previous answer expired")
+            authority.verify(
+                folder, _name(prior), encode(prior), bytes.fromhex(saved["signature"])
+            )
+            return saved
     if doc["purpose"] == "wave":
         budget.fresh(doc, time_ns(), doc["cut_id"])
     # The key path and statement bytes are never selected by the caller.
@@ -504,6 +734,8 @@ def serve(directory, database, until):
                     subprocess.SubprocessError,
                 ) as exc:
                     result = {"hold": str(exc), "stale": isinstance(exc, StaleProposal)}
+                    if isinstance(exc, Replan):
+                        result["retry_ns"] = exc.retry_ns
                 try:
                     _send(channel, result)
                 except OSError:
@@ -519,6 +751,8 @@ def _call(permit, frame):
         _send(channel, frame)
         response = _receive(channel)
     if "hold" in response:
+        if "retry_ns" in response:
+            raise Replan(response["hold"], response["retry_ns"])
         error = StaleProposal if response.get("stale") else ValueError
         raise error(response["hold"])
     return response
@@ -571,11 +805,12 @@ def current(folder, clock, now):
     return permit, _capacity(folder, permit, proof, now)
 
 
-def inputs(c, row):
+def inputs(c, row, cap=None):
     """Export only checked identities. Journal keys stay in the controlling process."""
     lanes = {l: c.slots[l] for l in row["proposed"]}
     clock = row["scope"]["clock"]
-    _, cap = current(c.folder, clock, time_ns())
+    if cap is None:
+        _, cap = current(c.folder, clock, time_ns())
     fields(c.config, clock=clock, evidence=digest(cap))
     approved = transport.receive(
         c.journal.base / "approval" / digest(cap), c.journal.secret
@@ -590,6 +825,7 @@ def inputs(c, row):
             seal = lanes[lane]["releases"][member]
             record = gates._release(store, seal)
             fields(record, scope=scope)
+            gates.placement(store, scope, lanes[lane])
             fields(
                 budget.verify(
                     c.root, scope, record["decision"], record["at"], live=False
@@ -610,7 +846,13 @@ def submit(c, row):
     permit = authority.activation(c.folder)
     if not hasattr(c, "rpc"):
         c.rpc = ThreadPoolExecutor(max_workers=1)
-    frame = {"purpose": "wave", "clock": row["scope"]["clock"], "request": row}
+    frame = {
+        "purpose": "wave",
+        "clock": row["scope"]["clock"],
+        "request": row,
+        "leases": {name: c.leases[name] for name in row["proposed"]},
+        "supervise_until": c.supervise_until,
+    }
 
     def receive():
         result = _call(permit, frame)

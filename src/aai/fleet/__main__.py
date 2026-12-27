@@ -86,6 +86,12 @@ def start(root, profile=None):
         and time.time_ns() + permit["close_ns"] < permit["prepare_until_ns"],
         "preparation boundary",
     )
+    if profile == authority.PROFILE:
+        custody = authority.custody(permit)
+        require(
+            time.time_ns() + permit["close_ns"] < custody["until_ns"],
+            "no archive access window",
+        )
     return campaign.start(root, permit)
 
 
@@ -146,6 +152,9 @@ def dispatch(c, until):
             # reservation boundary enables a read of that timing host.
             delay = 0.1 if issued else min(5.0, delay * 2)
             stop = min(until, active if active and active > now else until)
+            for retry in (getattr(c, "retry_ns", None), getattr(c, "next_open", None)):
+                if retry and retry > now:
+                    stop = min(stop, retry)
             events.wait(max(0, min(delay, (stop - time.time_ns()) / 1e9)))
 
 
@@ -215,7 +224,7 @@ def operate(args, *, guarded=False):
         )
     ):
         if verb in ("stage", "import-host", "enroll"):
-            stop, end = deadline.preparation(root)
+            stop, end = deadline.preparation(root, staging=verb == "stage")
         else:
             clock = campaign.require_clock(root)
             end = min(

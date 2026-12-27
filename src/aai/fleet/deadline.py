@@ -148,7 +148,7 @@ def guarded(fn, stop, close, *, sessions=False):
             os.close(fd)
 
 
-def preparation(root):
+def preparation(root, *, staging=False):
     """Read the independent, nonrenewable preparation authority bound to the clock."""
     from ..campaign import require_clock
     from ..lineage import digest
@@ -160,7 +160,17 @@ def preparation(root):
         digest(permit) == clock["activation"] and permit["code"] == budget.code(),
         "preparation binding",
     )
+    return preparation_window(clock, permit, staging=staging)
+
+
+def preparation_window(clock, permit, *, staging):
+    from . import authority, budget
+
     end = min(budget.COURSE_END, clock["deadline_ns"], permit["prepare_until_ns"])
+    if staging and clock.get("profile") == authority.PROFILE:
+        custody = permit["hosts"][authority.role(permit, "custody")]
+        end = min(end, permit["hard_ns"], custody["until_ns"])
+        require(time_ns() + permit["close_ns"] < end, "archive access expired")
     stop = end - permit["close_ns"]
     require(time_ns() < stop, "preparation expired")
     return stop, end

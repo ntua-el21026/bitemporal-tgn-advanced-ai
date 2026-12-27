@@ -564,6 +564,66 @@ def _disposition(store, row, record, slot, *, ticket, present):
             )
 
 
+def _launch(receipt, ticket, q, grant, w, last, end, pos, interruption):
+    """Authenticate the launcher independently of answer and reference availability."""
+    fields(receipt, ticket=digest(ticket))
+    cutoff = grant["deadline_ns"] - grant["reserve_ns"]
+    require(
+        type(ticket["at"]) is int and max(grant["at"], last) <= ticket["at"] < cutoff,
+        "attempt order",
+    )
+    if end is not None:
+        require(
+            end["receipts"][pos - 1] == digest(receipt) and ticket["at"] <= end["at"],
+            "receipt closure",
+        )
+    if interruption is not None:
+        require(ticket["at"] <= interruption["at"], "late interrupted ticket")
+        for name, item in (("ticket", ticket), ("receipt", receipt)):
+            require(
+                [r[2] for r in interruption["retained"] if r[:2] == [pos, name]]
+                == [digest(item)],
+                "interrupted position identity",
+            )
+    launch = receipt["launch"]
+    if launch is None:
+        require("failure" in receipt, "missing launch")
+        return None, ticket["at"]
+    fields(launch, reservation=ticket["reservation"], cutoff_ns=cutoff)
+    require(
+        type(launch["elapsed_ns"]) is int
+        and launch["elapsed_ns"] > 0
+        and type(launch["served"]) is int
+        and launch["served"] >= 0
+        and type(launch["returncode"]) is int
+        and type(launch["timeout"]) is bool
+        and type(launch["pid"]) is int
+        and launch["pid"] > 0,
+        "launch counters",
+    )
+    if "failure" in receipt and "completed_ns" not in receipt:
+        require(
+            receipt["failure"] == "LaunchError"
+            and (launch["timeout"] or launch["returncode"] != 0)
+            and "context" not in launch
+            and "stratum" not in receipt,
+            "contradictory launch failure",
+        )
+        return launch, ticket["at"]
+    completed = receipt["completed_ns"]
+    _check_time(w, completed)
+    fields(launch, context=q["context"], timeout=False, returncode=0)
+    fields(receipt, stratum=q["stratum"])
+    require(
+        type(completed) is int
+        and ticket["at"] <= completed < cutoff
+        and (end is None or completed <= end["at"])
+        and (interruption is None or completed <= interruption["at"]),
+        "launch completion",
+    )
+    return launch, completed
+
+
 def _records(store, key, slots, cache, proposal, committed):
     paths = _locations(store, key, committed=committed)
     if not paths:
@@ -597,6 +657,9 @@ def _records(store, key, slots, cache, proposal, committed):
         grant = {}
         block_error = scope_error
         disturbed = False
+        reference_error = None
+        end = interruption = None
+        receipts_bound = False
         if not block_error:
             try:
                 begin = store.get(path + "/begin")
@@ -615,9 +678,12 @@ def _records(store, key, slots, cache, proposal, committed):
                 # A lost cold reference prevents verification, but the grant,
                 # ticket and physical query layout still identify child work.
                 if slots[0].audit and source is None:
-                    reference = store.get("references/" + w.schedule)
-                    require(isinstance(reference, dict), "invalid reference")
-                    source = reference
+                    try:
+                        reference = store.get("references/" + w.schedule)
+                        require(isinstance(reference, dict), "invalid reference")
+                        source = reference
+                    except READ_ERROR as exc:
+                        reference_error = "unavailable_reference_" + type(exc).__name__
                 fields(
                     begin["preflight"],
                     stratum=q["stratum"],
@@ -631,38 +697,56 @@ def _records(store, key, slots, cache, proposal, committed):
                     "failed preflight",
                 )
                 require(not number or allowed == seal, "ineligible replacement")
-                decision, begin, end = _bracket(store, path, q)
                 fields(
                     begin, workload=w.key, release=seal, order=[s.key for s in slots]
                 )
+                fields(begin["pre"], stratum=q["stratum"], position="pre")
                 _check_time(w, begin["at"])
-                _check_time(w, end["at"])
-                require(end["at"] < grant["deadline_ns"], "late block closure")
-                require(
-                    len(end["receipts"]) == len(slots) and begin["at"] <= end["at"],
-                    "block coverage",
-                )
-                observed = {p.name for p in (store.base / path).iterdir() if p.is_dir()}
-                expected = {str(i + 1) for i in range(len(slots))}
-                require(
-                    observed == expected or record is not None and observed <= expected,
-                    "slot inventory",
-                )
                 if record is not None:
                     fields(begin, assignment=acceptance.assignment(record["grant"]))
-
-                if not decision["valid"]:
-                    disturbed = not end["intrinsic"]
-                    if disturbed and slots[0].block:
-                        prior = seal
-                    block_error = "external_" + "_".join(decision["reasons"])
+                if store.has(path + "/end"):
+                    decision, begin, end = _bracket(store, path, q)
+                    _check_time(w, end["at"])
+                    close_by = grant["deadline_ns"]
+                    if store.branch == "independent":
+                        close_by -= grant["reserve_ns"]
+                    require(end["at"] < close_by, "late block closure")
+                    require(
+                        len(end["receipts"]) == len(slots) and begin["at"] <= end["at"],
+                        "block coverage",
+                    )
+                    observed = {
+                        p.name for p in (store.base / path).iterdir() if p.is_dir()
+                    }
+                    expected = {str(i + 1) for i in range(len(slots))}
+                    # A lost sibling can invalidate coverage without changing
+                    # the closing digest of this position's receipt.
+                    receipts_bound = observed <= expected
+                    require(
+                        observed == expected or record is not None and receipts_bound,
+                        "slot inventory",
+                    )
+                    if not decision["valid"]:
+                        disturbed = not end["intrinsic"]
+                        if disturbed and slots[0].block:
+                            prior = seal
+                        block_error = "external_" + "_".join(decision["reasons"])
+                else:
+                    # An interrupted block can retain attributable launches.
+                    if store.has(path + "/unclosed"):
+                        interruption = store.get(path + "/unclosed")
+                        fields(
+                            interruption,
+                            begin=digest(begin),
+                            status="interrupted",
+                            eligible=False,
+                        )
+                    block_error = "unclosed_block"
+                    receipts_bound = True
             except READ_ERROR as exc:
-                reason = (
-                    "unavailable_reference_"
-                    if slots[0].audit and source is None and q is not None
-                    else "unclosed_or_invalid_block_"
-                )
-                block_error = reason + type(exc).__name__
+                block_error = "unclosed_or_invalid_block_" + type(exc).__name__
+        if reference_error:
+            block_error = reference_error
         rows = []
         last = 0
         for pos, slot in enumerate(slots, 1):
@@ -743,14 +827,11 @@ def _records(store, key, slots, cache, proposal, committed):
                         pool_bytes=budget,
                         release=seal,
                         grant=digest(begin["grant"]),
+                        block_id=begin["block_id"],
+                        reservation=begin["pre"]["reservation"],
                     )
-                    if slot.audit and source is None:
-                        fields(
-                            ticket,
-                            block_id=begin["block_id"],
-                            reservation=begin["pre"]["reservation"],
-                        )
                     _check_time(w, ticket["at"])
+                    last = max(last, ticket["at"])
                 authenticated = True
                 marker = store.has(prefix + "/started")
                 if marker:
@@ -763,28 +844,38 @@ def _records(store, key, slots, cache, proposal, committed):
                         audit_attempted=True,
                         audit_id=obligation["attempt"],
                     )
-                if not context or (slot.audit and source is None):
+                if not context or (
+                    reference_error and not store.has(prefix + "/receipt")
+                ):
                     continue
                 receipt = store.get(prefix + "/receipt")
-                fields(receipt, ticket=digest(ticket))
-                if not block_error or disturbed:
-                    fields(
-                        ticket,
-                        block_id=begin["block_id"],
-                        reservation=begin["pre"]["reservation"],
-                    )
-                    require(
-                        end["receipts"][pos - 1] == digest(receipt)
-                        and max(last, begin["at"]) <= ticket["at"] <= end["at"],
-                        "attempt order",
-                    )
-                launch = receipt["launch"]
+                if not receipts_bound:
+                    continue
+                launch, last = _launch(
+                    receipt, ticket, q, grant, w, last, end, pos, interruption
+                )
+                if reference_error and not launch:
+                    continue
                 if launch:
-                    fields(
-                        launch,
-                        reservation=ticket["reservation"],
-                        cutoff_ns=grant["deadline_ns"] - grant["reserve_ns"],
-                    )
+                    require(launch["served"] <= row["offered"], "excess launch count")
+                    if reference_error:
+                        # The meter advances only at whole query groups. A
+                        # zero reading cannot exclude additional unrecorded work.
+                        served = launch["served"]
+                        if "failure" in receipt:
+                            require(
+                                "completed_ns" not in receipt,
+                                "contradictory launch status",
+                            )
+                            for group in w.groups:
+                                if not served:
+                                    break
+                                served -= len(group.queries)
+                            require(served == 0, "partial query group")
+                        else:
+                            require(served == row["offered"], "incomplete service")
+                        row.update(started=True, served=launch["served"] or None)
+                        continue
                     row.update(
                         actual_position=slot.position,
                         launch=launch,
@@ -807,17 +898,6 @@ def _records(store, key, slots, cache, proposal, committed):
                         == digest(store.get(prefix + "/" + name, raw=True)),
                         "changed child artifact",
                     )
-                last = receipt["completed_ns"]
-                _check_time(w, last)
-                require(
-                    ticket["at"] <= last < launch["cutoff_ns"]
-                    and launch["timeout"] is False
-                    and launch["returncode"] == 0
-                    and launch["elapsed_ns"] > 0,
-                    "launch evidence",
-                )
-                fields(launch, context=q["context"])
-                fields(receipt, stratum=q["stratum"])
                 require(
                     marker and store.has(prefix + "/started"),
                     "missing child start",
@@ -850,6 +930,9 @@ def _records(store, key, slots, cache, proposal, committed):
                     continue
                 if not isinstance(exc, READ_ERROR):
                     raise
+                if reference_error:
+                    row["reason"] = "invalid_launch_without_reference"
+                    continue
                 if isinstance(exc, FileNotFoundError):
                     if str(exc.filename).endswith("/receipt") and record is None:
                         row.update(reason="missing_receipt", status="interrupted")

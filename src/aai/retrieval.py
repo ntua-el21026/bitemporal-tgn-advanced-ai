@@ -587,8 +587,17 @@ def _refresh_members(root, members, stores, prepared_root=None):
     """Match the selective import's lock and preserve unfinished refresh intent."""
     import fcntl
 
+    from .campaign import require_clock
+    from .fleet import authority
     from .journal import Journal, atomic, encode
 
+    # A refresh persists added stores in the inventory. Never register the
+    # temporary custody export as a lasting source for later preparation.
+    if stores and require_clock(root).get("profile") == authority.PROFILE:
+        require(
+            all(p == root / "objects" and not p.is_symlink() for p in stores),
+            "refresh from staged objects only",
+        )
     directory = root / "evidence"
     with (directory / "import.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

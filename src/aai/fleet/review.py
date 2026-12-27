@@ -26,20 +26,48 @@ def request(c, offers, clock, now):
     last = c.db.execute(
         "select * from requests order by sequence desc limit 1"
     ).fetchone()
-    if (
+    single = clock.get("profile") == authority.PROFILE
+    if single:
+        from . import policy
+
+        permit, cap = policy.current(c.folder, clock, now)
+        fields(c.config, clock=clock, evidence=digest(cap), slots=cap["slots"])
+    reuse = (
         last
         and last["cut"] == identity
         and last["until_ns"] > now
         and last["state"] in ("pending", "approved")
-    ):
+    )
+    if reuse:
         row = json.loads(last["body"])
-    else:
+        require(last["identity"] == digest(row), "changed request")
+        if single:
+            reuse = (
+                row["proposed"].items() <= offers.items()
+                and row["operands"]["approval"]["evidence"] == digest(cap)
+                and row["scope"]["clock"] == clock
+            )
+            if reuse:
+                live = policy.inputs(c, row, cap)
+                policy.live_request(row, live["leases"], time_ns())
+                require(
+                    live == row["operands"] | {"leases": live["leases"]},
+                    "changed proposal evidence",
+                )
+    if not reuse:
         sequence = 1 if last is None else last["sequence"] + 1
-        limit = min(
-            clock["deadline_ns"],
-            budget.COURSE_END,
-            min(c.slots[k]["until_ns"] for k in offers),
-        )
+        limit = min(clock["deadline_ns"], budget.COURSE_END)
+        if single:
+            limit = min(limit, clock["hard_ns"], c.supervise_until, cap["expires_ns"])
+            choices = policy.choose(
+                offers, c.slots, cut, cap, permit, c.graph, now, limit
+            )
+            offers = {name: offer["key"] for name, offer in choices.items()}
+            # This bounds the exchange. Each selected pair must independently
+            # clear its own earlier service, collection and close deadlines.
+            limit = min(limit, max(c.slots[k]["until_ns"] for k in offers))
+        else:
+            limit = min(limit, min(c.slots[k]["until_ns"] for k in offers))
         require(now < limit, "review window closed")
         scopes = {}
         if phase == "recovery":
@@ -69,11 +97,9 @@ def request(c, offers, clock, now):
             "created_ns": now,
             "request_until": limit,
         }
-        if clock.get("profile") == authority.PROFILE:
-            from . import policy
-
+        if single:
             row["supervise_until"] = c.supervise_until
-            row["operands"] = policy.inputs(c, row)
+            row["operands"] = policy.inputs(c, row, cap)
         with c.db:
             c.db.execute(
                 "update requests set state='superseded' where state in ('pending','approved')"
@@ -186,7 +212,11 @@ def admit(c, offers, clock, now):
         return None
     doc = budget._recompute(pin, budget.encode_json(doc), c.ns)
     if clock.get("profile") == authority.PROFILE:
+        from . import policy
+
         now = time_ns()
+        if not policy.usable(doc, now, c.supervise_until):
+            raise policy.Replan("approval no longer fits dispatch supervision")
     budget.fresh(doc, now, digest(c.cut()))
     with c.db:
         previous = c.db.execute(
@@ -249,7 +279,17 @@ def valid_issue(c, g, now):
         require(c.present(g["lane"], now), "lost live placement")
         now = time_ns()
         require(now < cap["expires_ns"], "lost placement protection")
-        if not g["task"]["exclusive"]:
+        offer = doc["wave"][g["lane"]]
+        limits = cap["windows"][g["task"]["profile"]]
+        require(
+            offer["work_ns"] <= limits["work_ns"]
+            and offer["collection_ns"] <= limits["collection_ns"]
+            and offer.get("transfer_ns") == limits.get("transfer_ns"),
+            "profile ceiling changed",
+        )
+        if g["task"]["exclusive"]:
+            fields(doc["scopes"][g["lane"]], affinity=[g["cpu"]])
+        else:
             require(
                 g["admission"] == cap["admissions"][g["task"]["member"]],
                 "changed admission",
@@ -258,10 +298,13 @@ def valid_issue(c, g, now):
     require(
         offer["key"] == g["task"]["key"]
         and offer["stop"] == g["stop"]
-        and now + doc["reserve_ns"] < g["stop"]
-        and now < c.slots[g["lane"]]["until_ns"],
-        "reservation expired",
+        and now < min(g["stop"], c.slots[g["lane"]]["until_ns"]),
+        "invalid or expired reservation",
     )
+    if now + doc["reserve_ns"] >= g["stop"]:
+        if doc.get("profile") == authority.PROFILE and "generation" not in g:
+            raise policy.Replan("insufficient remaining dispatch window")
+        raise ValueError("reservation expired")
     before = doc["cut"]
     live = c.cut()
     for k in (
@@ -327,6 +370,14 @@ def valid_issue(c, g, now):
         require(
             now + doc["reserve_ns"] + worker <= g["stop"],
             "insufficient service after transfer",
+        )
+    if doc.get("profile") == authority.PROFILE:
+        now = time_ns()
+        if "generation" not in g:
+            g["transfer_until"] = policy.transfer_cutoff(doc, g["lane"], live, now)
+        require(
+            now < g["transfer_until"] <= offer["stop"] - doc["reserve_ns"],
+            "controller transfer deadline",
         )
     budget.fresh(doc, now, g["cut_id"])
 

@@ -10,9 +10,10 @@ from tempfile import NamedTemporaryFile
 
 from ..design import require
 from ..evidence import read, save
-from ..journal import Journal, atomic
-from ..lineage import fields, numerical_class, pins
+from ..journal import Journal, atomic, physical
+from ..lineage import digest, fields, numerical_class, pins
 from ..retrieval import Controlled, Index, csv_rows, plan, refresh
+from . import authority, deadline, transport
 
 
 def matrix(private):
@@ -72,15 +73,25 @@ def recover(source, objects, row, active):
             require(file_digest(f, "sha256").hexdigest() == key, "conflicting import")
         return 0
     src = source / key[:2] / key
+    active()
     require(
-        src.resolve() == src and src.is_file() and src.stat().st_size == size,
+        src.resolve() == physical(src) and src.is_file() and src.stat().st_size == size,
         "source path or size",
     )
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     h = sha256()
+    active()
     with src.open("rb") as inp, NamedTemporaryFile(dir=dest.parent) as out:
-        while chunk := inp.read(1 << 20):
+        if physical(source) != source and (
+            transport._mount_id(inp.fileno()) != transport._mount_id(int(source.name))
+            or not os.fstatvfs(inp.fileno()).f_flag & os.ST_RDONLY
+        ):
+            raise RuntimeError("object outside the approved read-only export")
+        while True:
             active()
+            chunk = inp.read(1 << 20)
+            if not chunk:
+                break
             h.update(chunk)
             out.write(chunk)
         require(out.tell() == size and h.hexdigest() == key, "source authentication")
@@ -96,14 +107,60 @@ def recover(source, objects, row, active):
     return size
 
 
+def _source_id(bound):
+    """Match the pinned Linux mount to the planned export without ephemeral mount IDs."""
+    number = transport._mount_id(int(bound.name))
+    (record,) = [
+        line.split()
+        for line in Path("/proc/self/mountinfo").read_text().splitlines()
+        if line.startswith(f"{number} ")
+    ]
+    fs = record.index("-") + 1
+    return digest([record[3], record[fs], record[fs + 1]])
+
+
 def stage(private, source, priority, active):
+    """Bind new imports and interrupted intents to the same custody authority."""
+    from ..campaign import require_clock
+
+    j = Journal(private, "production")
+    clock = require_clock(private) if j.namespace == "production" else {}
+    active()
+    if clock.get("profile") != authority.PROFILE:
+        source = source.resolve(strict=True)
+        require(
+            source.is_dir() and not source.is_relative_to(private),
+            "read-only external source",
+        )
+        return _stage(private, source, priority, active, j, {})
+    permit = authority.activation(private / "fleet")
+    authority.check_clock(clock, permit)
+    stop, _ = deadline.preparation_window(clock, permit, staging=True)
+    custody = authority.custody(permit)
+    require(
+        source == Path(custody["root"]) and not source.is_relative_to(private),
+        "unapproved custody source",
+    )
+
+    def within():
+        active()
+        deadline.check_write()
+
+    with deadline.writes_before(stop), transport.mounted(source, "production") as bound:
+        within()
+        require(
+            os.statvfs(bound).f_flag & os.ST_RDONLY
+            and _source_id(bound) == custody["source"],
+            "unapproved or writable custody mount",
+        )
+        return _stage(
+            private, bound, priority, within, j, {"activation": clock["activation"]}
+        )
+
+
+def _stage(private, source, priority, active, j, binding):
     """Pin intent before I/O, then resume a member-local refresh even across a torn update."""
     directory = private / "evidence"
-    source = source.resolve(strict=True)
-    require(
-        source.is_dir() and not source.is_relative_to(private),
-        "read-only external source",
-    )
     objects = private / "objects"
     with (directory / "import.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -117,18 +174,17 @@ def stage(private, source, priority, active):
         )
         index = Index.open(private)
         intent = directory / "pending-import.json"
-        j = Journal(private, "production")
         if intent.exists():
             raw = intent.read_bytes()
             require(j.sign(raw[32:]) == raw[:32], "changed import intent")
             work = json.loads(raw[32:])
-            fields(work, priority=priority)
+            fields(work, priority=priority, **binding)
         else:
             report = plan(index, csv_rows(directory / "missing.csv"))
             rows = [r for r in report["objects"] if r["priority"] == priority]
             if not rows:
                 return {"objects": 0}
-            work = {"priority": priority, "rows": rows}
+            work = {"priority": priority, "rows": rows, **binding}
             data = json.dumps(work).encode()
             atomic(intent, j.sign(data) + data, new=True)
         reader = Controlled(index)
@@ -170,6 +226,7 @@ def stage(private, source, priority, active):
             try:
                 transferred += recover(source, objects, row, active)
             except (OSError, ValueError) as error:
+                active()
                 failures[row["key"]] = str(error)
             else:
                 affected.update(tuple(e["member"]) for e in row["dependencies"])
@@ -183,10 +240,10 @@ def stage(private, source, priority, active):
             "affected": sorted(affected),
             "failures": failures,
         }
-        save(
-            directory / "retrieval-plan.json",
-            plan(index, csv_rows(directory / "missing.csv")),
-        )
+        remaining = plan(index, csv_rows(directory / "missing.csv"))
+        active()
+        save(directory / "retrieval-plan.json", remaining)
+        active()
         save(directory / f"import-{priority}.json", status)
         active()
         intent.unlink()

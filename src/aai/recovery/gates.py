@@ -96,10 +96,14 @@ def qualify(store, cpus, model=None):
         from ..fleet.deadline import guarded, preparation
 
         return guarded(lambda: _qualify(store, cpus, model), *preparation(store.root))
+    if store.branch == "independent":
+        from .independent import supervise_setup
+
+        return supervise_setup(store, lambda proof: _qualify(store, cpus, model, proof))
     return _qualify(store, cpus, model)
 
 
-def _qualify(store, cpus, model):
+def _qualify(store, cpus, model, proof=None):
     store.clock()
     generated = store.namespace == "development"
     # Inject equal readings only for exercising the development harness.
@@ -111,7 +115,10 @@ def _qualify(store, cpus, model):
             from . import detached
             from .independent import _restored_trace, authorize
 
-            require(model == "M2", "restored qualification")
+            require(
+                model == "M2" and proof == store.get("isolation"),
+                "restored qualification",
+            )
             if detached.single(store.clock()):
                 trace = _restored_trace(store)
                 started = time_ns()
@@ -125,6 +132,11 @@ def _qualify(store, cpus, model):
             model=model,
             branch=store.branch,
         )
+        if proof is not None:
+            require(
+                authorize(store) == digest(proof),
+                "changed isolation during qualification",
+            )
         if trace is not None:
             store.put(
                 "trace-qualification/" + q["stratum"],
@@ -132,6 +144,35 @@ def _qualify(store, cpus, model):
             )
         store.put("qualifications/" + q["stratum"], q)
     return q["stratum"]
+
+
+def preflight(store, model, stratum):
+    """The idle observation precedes a release and has no execution grant."""
+
+    def inspect(proof=None):
+        if proof is not None:
+            from .independent import authorize
+
+            require(
+                model == "M2" and authorize(store) == digest(proof),
+                "restored preflight",
+            )
+        q = qualification(store, model, stratum)
+        with host.reserve(store.root, q) as reservation:
+            record = reservation.preflight()
+            if proof is not None:
+                require(
+                    authorize(store) == digest(proof),
+                    "changed isolation during preflight",
+                )
+            store.put("preflight/" + reservation.token, record)
+        return {"stratum": stratum, "health": record["health"]}
+
+    if store.branch == "independent":
+        from .independent import supervise_setup
+
+        return supervise_setup(store, inspect)
+    return inspect()
 
 
 def _select(store, kind, model, key):
@@ -178,6 +219,22 @@ def _deployment(runtime, context):
         require(runtime[package.replace("-", "_")] == version, "host numerical class")
 
 
+def placement(store, scope, slot):
+    """Authenticate affinity before assigning even a new generation of a release."""
+    q = qualification(store, scope["model"], scope["stratum"])
+    fields(
+        scope, qualification=_identity(q), host=q["context"]["boot"], clock=q["clock"]
+    )
+    fields(slot, boot=scope["host"], stratum=scope["stratum"], runtime=scope["runtime"])
+    affinity = q["context"]["affinity"]
+    require(
+        type(slot["cpu"]) is int and affinity == [slot["cpu"]],
+        "different qualified CPU",
+    )
+    if "affinity" in scope:
+        fields(scope, affinity=affinity)
+
+
 def review_inputs(store, model, *, stratum=None):
     """Describe the exact scope a separate capacity and scientific decision must cover."""
     isolation = None
@@ -217,7 +274,13 @@ def review_inputs(store, model, *, stratum=None):
                 "qualification predates trace or uses a different boot",
             )
     _deployment(case.decision["runtime"], q["context"])
+    from ..fleet.authority import PROFILE
+
+    delegated = (
+        store.branch == "primary" and (q["clock"] or {}).get("profile") == PROFILE
+    )
     return {
+        **({"affinity": q["context"]["affinity"]} if delegated else {}),
         "case": case.key,
         "preparation": digest(manifest),
         "assessment": evidence,
@@ -251,6 +314,16 @@ def _decision(store, scope, decision, at, *, live):
 
 def release(store, model, *, stratum=None, decision=None):
     """Pin scientific and host authority. Only a separate grant permits a block."""
+    if store.branch == "independent":
+        from .independent import supervise_setup
+
+        return supervise_setup(
+            store, lambda proof: _issue_release(store, model, stratum, decision, proof)
+        )
+    return _issue_release(store, model, stratum, decision)
+
+
+def _issue_release(store, model, stratum, decision, proof=None):
     with store.writer("release/" + model):
         store.clock()
         scope = review_inputs(store, model, stratum=stratum)
@@ -258,9 +331,26 @@ def release(store, model, *, stratum=None, decision=None):
         approval = _decision(store, scope, decision, at, live=False)
         if approval is not None:
             fields(approval, purpose="release")
+            if "affinity" in scope:
+                from ..fleet import policy
+
+                _, cap = policy.current(store.root / "fleet", scope["clock"], at)
+                fields(approval, evidence=digest(cap))
+                policy.release_placement(cap, scope, at)
         record = {"scope": scope, "at": at, "decision": decision}
         key = digest(record)
-        store.put("releases/" + key, record)
+        if proof is not None:
+            from ..fleet.deadline import writes_before
+            from .independent import authorize
+
+            with writes_before(approval["expires_ns"]):
+                require(
+                    scope["isolation"] == authorize(store) == digest(proof),
+                    "changed release isolation",
+                )
+                store.put("releases/" + key, record)
+        else:
+            store.put("releases/" + key, record)
         return key
 
 
@@ -390,7 +480,10 @@ def grant(store, key, seal, decision, at, *, live):
             proof["cut"]["assessment"] == scope["assessment"],
             "changed independent assessment",
         )
-        windows = [isolation["expires_ns"], proof["expires_ns"], proof["stop_ns"]]
+        from ..fleet.budget import independent_window
+
+        _, close = independent_window(proof, isolation)
+        windows = [close]
     if "bounded" in proof:
         require(key in proof["bounded"]["keys"], "unapproved initial observation")
         deadline = min(deadline, proof["bounded"]["stop_ns"])

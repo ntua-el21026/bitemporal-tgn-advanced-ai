@@ -105,11 +105,7 @@ def main():
         print(json.dumps(commands.reconcile(store, a.key)))
         return
     if action == "preflight":
-        q = gates.qualification(store, a.model, a.stratum)
-        with host.reserve(root, q) as reservation:
-            record = reservation.preflight()
-            store.put("preflight/" + reservation.token, record)
-            print(json.dumps({"stratum": a.stratum, "health": record["health"]}))
+        print(json.dumps(gates.preflight(store, a.model, a.stratum)))
         return
     if action == "qualify":
         require(a.cpu is not None, "one fixed CPU")

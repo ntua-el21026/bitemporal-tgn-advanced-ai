@@ -115,10 +115,37 @@ def _attestation(store, proof=None):
     return digest(proof)
 
 
+def supervise_setup(store, operation):
+    """Guard prerequisites under the signed isolation window before a grant exists."""
+    from ..fleet.deadline import guarded
+
+    require(
+        store.namespace == "production" and store.branch == "independent",
+        "restored prerequisites",
+    )
+    proof = budget.approved(store.root / "fleet", "isolation")
+    clock = store.clock()
+    fields(proof, clock=clock, branch="independent", version=store.version)
+    close = min(
+        budget.COURSE_END,
+        clock["deadline_ns"],
+        clock.get("hard_ns", budget.COURSE_END),
+        proof["expires_ns"],
+    )
+    stop = close - clock["close_ns"]
+    require(proof["issued_ns"] <= time_ns() < stop, "isolation preparation expired")
+    return guarded(lambda: operation(proof), stop, close)
+
+
 def authorize(store):
     """Recheck the signed source manifest at release and during acquisition."""
     isolation = _attestation(store)
-    receipt = store.get("restored")
+    return _check_manifest(store, isolation, store.get("restored"))
+
+
+def _check_manifest(store, isolation, receipt):
+    from ..fleet.deadline import check_write
+
     inventory = receipt["inventory"]
     proof = store.get("isolation")
     require(
@@ -131,6 +158,7 @@ def authorize(store):
     )
     if not detached.single(proof["clock"]):
         _media(proof, _paths(store.root))
+    check_write()
     return isolation
 
 
@@ -263,7 +291,11 @@ def manifest(primary):
 def prepare(root):
     """Rebind verified input copies. Neither release nor host qualification transfers."""
     store = Store(root, "production", exercise=True)
-    proof = budget.approved(root / "fleet", "isolation")
+    return supervise_setup(store, lambda proof: _prepare(store, proof))
+
+
+def _prepare(store, proof):
+    root = store.root
     isolation = _attestation(store, proof) if authority.single(root / "fleet") else None
     with host.shared(root), store.writer("restore"), store.cost("restore"):
         require(store.once("isolation", lambda: proof) == proof, "isolation conflict")
@@ -274,11 +306,12 @@ def prepare(root):
         inventory = _inventory(original, proof["primary_disks"], store)
         require(digest(inventory) == proof["manifest"], "restored manifest differs")
         receipt = {"isolation": isolation, "inventory": inventory}
+        require(isolation == _attestation(store), "changed isolation")
+        _check_manifest(store, isolation, receipt)
         require(
             store.once("restored", lambda: receipt) == receipt,
             "conflicting restoration",
         )
-        require(isolation == authorize(store), "changed isolation")
         return digest(receipt)
 
 
@@ -330,10 +363,7 @@ def trace(root, *, decision):
     fields(proof, purpose="independent")
     clock = store.clock()
     fields(scope, branch="independent", clock=clock, unit=workload.exercise()[0])
-    close = min(
-        proof["stop_ns"], store.get("isolation")["expires_ns"], budget.COURSE_END
-    )
-    stop = close - proof["reserve_ns"]
+    stop, close = budget.independent_window(proof, store.get("isolation"))
     return guarded(lambda: _trace(store, decision, stop), stop, close)
 
 
@@ -344,8 +374,9 @@ def _trace(store, decision, stop):
         issued = time_ns()
         proof = budget.verify(root, scope, decision, issued, live=True)
         require(
-            proof["cut"]["assessment"] == digest(store.get("assessment")),
-            "different detached assessment",
+            proof["cut"]["assessment"] == digest(store.get("assessment"))
+            and budget.independent_window(proof, store.get("isolation"))[0] == stop,
+            "different detached assessment or cutoff",
         )
         require(
             proof["overheads"]["independent"]["pending"] > 0,
@@ -376,10 +407,7 @@ def _trace(store, decision, stop):
             "cutoff_ns": stop,
         }
         pin = store.put("trace", row)
-        if detached.single(scope["clock"]):
-            store.put(
-                "trace-completion", {"trace": digest(row), "durable_ns": time_ns()}
-            )
+        store.put("trace-completion", {"trace": digest(row), "durable_ns": time_ns()})
         return pin
 
 
@@ -393,23 +421,19 @@ def _restored_trace(store):
         row["issued"]
         <= row["completed_ns"]
         < row["cutoff_ns"]
-        == min(
-            proof["stop_ns"], store.get("isolation")["expires_ns"], budget.COURSE_END
-        )
-        - proof["reserve_ns"],
+        == budget.independent_window(proof, store.get("isolation"))[0],
         "late restored trace",
     )
-    if detached.single(scope["clock"]):
-        receipt = store.get("trace-completion")
-        fields(receipt, trace=digest(row))
-        require(
-            row["completed_ns"] <= receipt["durable_ns"] < row["cutoff_ns"]
-            and all(
-                (store.base / key).stat().st_ctime_ns < row["cutoff_ns"]
-                for key in ("trace", "trace-completion")
-            ),
-            "late or incomplete detached trace",
-        )
+    receipt = store.get("trace-completion")
+    fields(receipt, trace=digest(row))
+    require(
+        row["completed_ns"] <= receipt["durable_ns"] < row["cutoff_ns"]
+        and all(
+            (store.base / key).stat().st_ctime_ns < row["cutoff_ns"]
+            for key in ("trace", "trace-completion")
+        ),
+        "late or incomplete detached trace",
+    )
     case = open_case(store.root, _DIAGNOSTIC)
     reader = Worker(
         read_design(), case, _journal(store, scope["isolation"]), readonly=True

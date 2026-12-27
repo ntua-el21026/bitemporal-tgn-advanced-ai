@@ -622,7 +622,14 @@ def write_if_changed(path, data, private=False):
     tmp = Path(f.name)
     if not private:
         tmp.chmod(0o644)
-    tmp.replace(path)
+    from .fleet.deadline import check_write
+
+    try:
+        check_write()
+        tmp.replace(path)
+    except TimeoutError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def table(name, rows):

@@ -287,7 +287,7 @@ def _priority(task):
     return 5
 
 
-def place(ready, free, busy, at, *, opening=False):
+def place(ready, free, busy, at, *, opening=False, timing=None):
     """Maximize distinct bounded choices, then fill remaining compatible capacity.
 
     N03 uses disjoint slots. N04 occupies whole boots. Neither matching grants
@@ -313,6 +313,8 @@ def place(ready, free, busy, at, *, opening=False):
         edges = {}
         for name, s in free.items():
             why = reason(t, s, at)
+            if not why and timing:
+                why = timing(t, s)
             if exclusive and s["boot"] in busy:
                 why = "reserved host"
             if why:

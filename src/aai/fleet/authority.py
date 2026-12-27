@@ -153,6 +153,18 @@ def _permit(doc, operator, delegate):
     return doc
 
 
+def custody(permit):
+    """Require the planned export on new starts and staging, never on historical reads."""
+    host = permit["hosts"][role(permit, "custody")]
+    root = Path(host["root"])
+    require(
+        root.is_absolute() and root != Path("/") and ".." not in root.parts,
+        "custody mount path",
+    )
+    pins(host["source"])
+    return host
+
+
 def activation(folder):
     return verify(
         folder,

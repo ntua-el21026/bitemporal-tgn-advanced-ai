@@ -954,6 +954,28 @@ def _recompute(identity, encoded, namespace):
     return validate(doc, compile_plan(namespace == "development"), namespace)
 
 
+def independent_window(doc, isolation):
+    """Fixed work and close cutoffs for one detached decision, including readback."""
+    scope = doc["scope"]
+    clock = scope["clock"]
+    fields(scope, branch="independent", isolation=digest(isolation))
+    fields(isolation, clock=clock, branch="independent")
+    require(isolation["issued_ns"] <= doc["issued_ns"], "decision before isolation")
+    reserve = doc["reserve_ns"]
+    end = min(
+        COURSE_END,
+        clock["deadline_ns"],
+        clock.get("hard_ns", COURSE_END),
+        isolation["expires_ns"],
+        doc["expires_ns"],
+        doc["stop_ns"],
+        doc.get("bounded", {}).get("stop_ns", doc["stop_ns"]),
+    )
+    work = doc["issued_ns"] + doc["overheads"]["independent"]["limit_ns"]
+    stop = min(work, end - reserve)
+    return stop, stop + reserve
+
+
 def verify(root, scope, decision_id, at, *, live):
     """Reopen an immutable release, an assigned wave or a detached authority."""
     folder = root / "fleet"
@@ -1025,10 +1047,18 @@ def verify(root, scope, decision_id, at, *, live):
                 >= doc["overheads"]["independent"]["limit_ns"] + doc["reserve_ns"],
                 "detached deadline and costs",
             )
+            stop, _ = independent_window(doc, approved(folder, "isolation"))
+            require(at < stop, "detached work cutoff")
             if single:
                 from ..recovery import detached as restored
 
-                restored.current(folder, doc, decision_id, live=live, at=at)
+                if live:
+                    from .deadline import writes_before
+
+                    with writes_before(stop):
+                        restored.current(folder, doc, decision_id, live=True, at=at)
+                else:
+                    restored.current(folder, doc, decision_id, live=False, at=at)
             elif live:
                 current = approved(folder, "current")
                 require(
