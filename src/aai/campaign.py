@@ -19,16 +19,19 @@ def start(private, permit):
         and not (root / "admissions").exists(),
         "clock or prior experimental material already exists",
     )
-    now = time.time_ns()
-    from .lineage import digest
-
-    require(permit["from_ns"] <= now < permit["until_ns"], "expired activation")
     from .fleet import authority
+    from .lineage import digest
 
     extra = {}
     if "profile" in permit:
         require(permit == authority.activation(root / "fleet"), "changed activation")
+        if "google_controller" in permit:
+            ledger = root / "fleet/control.sqlite"
+            require(not os.path.lexists(ledger), "existing controller ledger")
+            authority.controller_ledger(permit, ledger.parent)
         extra = {k: permit[k] for k in ("profile", "policy", "run", "hard_ns")}
+    now = time.time_ns()
+    require(permit["from_ns"] <= now < permit["until_ns"], "expired activation")
     store = Journal(root, "production", True)
     body = encode(
         {

@@ -26,17 +26,9 @@ from .controller import readonly
 def _binding(folder, permit, clock):
     proof = budget.approved(folder, "binding")
     fields(proof, clock=clock)
-    boots = proof["boots"]
-    pins(proof["inventory"], *boots.values())
+    authority.inventory(permit, proof)
     require(
-        set(boots)
-        == {
-            i
-            for i, h in permit["hosts"].items()
-            if h["role"] in ("preparer", "worker", "controller")
-        }
-        and len(set(boots.values())) == len(boots)
-        and boots[authority.role(permit, "controller")] == host._boot(),
+        proof["boots"][authority.role(permit, "controller")] == host._boot(),
         "host inventory or controller boot changed",
     )
     return proof
@@ -86,6 +78,8 @@ def check_slots(permit, proof, slots):
         name = s["host_id"]
         h = permit["hosts"][name]
         fields(h, role="worker")
+        if "google_controller" in permit:
+            fields(s, provider="google")
         fields(s, boot=proof["boots"][name], held=False)
         require(
             lane.isidentifier()
@@ -541,6 +535,7 @@ def decide(folder, database, permit, jobs, frame, now, *, prior=None):
     lanes = _lanes(permit, proof, cap)
     if purpose == "lanes":
         return lanes
+    authority.controller_ledger(permit, database)
     if purpose == "release":
         scope = frame["scope"]
         fields(

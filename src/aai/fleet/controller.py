@@ -251,6 +251,10 @@ class Controller:
         self.journal = Journal(root, self.ns)
         path = self.folder / "control.sqlite"
         require(path.is_file() != create, "controller initialization")
+        if not self.dev and authority.single(self.folder):
+            permit = authority.activation(self.folder)
+            authority.check_clock(authority.recorded(self.root), permit)
+            authority.controller_ledger(permit, self.folder if create else path)
         self.db = sqlite3.connect(path, timeout=30)
         self.db.row_factory = sqlite3.Row
         if create:
@@ -285,10 +289,28 @@ class Controller:
         return self.db.execute("select * from control").fetchone()
 
     def log(self, event, **detail):
-        self.db.execute(
+        cursor = self.db.execute(
             "insert into events(at,event,detail) values(?,?,?)",
             (time_ns(), event, json.dumps(detail)),
         )
+        if event in ("transfer", "readback"):
+            self._payload_seq = cursor.lastrowid
+
+    def _interruption(self, event, token, elapsed, **detail):
+        # A mount can fail on exit after its payload was committed. The
+        # single writer performs at most one payload operation per meter.
+        # Check the row on failure only, since a timer can roll back its insert.
+        if self._payload_seq is not None:
+            row = self.db.execute(
+                """select detail from events where seq=? and event in ('transfer','readback')
+                   and json_extract(detail,'$.token')=?""",
+                (self._payload_seq, token),
+            ).fetchone()
+            if row:
+                elapsed -= json.loads(row["detail"])["elapsed_ns"]
+                detail["payload_seq"] = self._payload_seq
+        with self.db:
+            self.log(event, token=token, elapsed_ns=elapsed, **detail)
 
     def configure(self):
         stamp = tuple(
@@ -1066,6 +1088,7 @@ class Controller:
     def dispatch(self, g):
         # Only the initial dispatch owns a separate interruption meter.
         # A retry runs under the handoff's existing mount and meter.
+        self._payload_seq = None
         start = monotonic_ns()
         with transport.meter() as stats:
             try:
@@ -1074,13 +1097,9 @@ class Controller:
                 ) as base:
                     self._dispatch(g, base)
             except (OSError, _Boundary):
-                with self.db:
-                    self.log(
-                        "transfer_interrupted",
-                        token=g["token"],
-                        elapsed_ns=monotonic_ns() - start,
-                        **stats,
-                    )
+                self._interruption(
+                    "transfer_interrupted", g["token"], monotonic_ns() - start, **stats
+                )
                 raise
 
     def _dispatch(self, g, base):
@@ -1464,6 +1483,7 @@ class Controller:
                 self.log("paused")
 
     def _handoff(self, row, limit, *, capture=False):
+        self._payload_seq = None
         with transport.meter() as stats:
             began = time_ns()
             start = monotonic_ns()
@@ -1477,14 +1497,13 @@ class Controller:
                 if not yielded:
                     self._unavailable(row, exc, began=began)
                 if yielded or any(stats.values()) or not capture:
-                    with self.db:
-                        self.log(
-                            "handoff yield" if yielded else "incomplete_io",
-                            token=row["token"],
-                            phase=row["status"],
-                            elapsed_ns=elapsed,
-                            **stats,
-                        )
+                    self._interruption(
+                        "handoff yield" if yielded else "incomplete_io",
+                        row["token"],
+                        elapsed,
+                        phase=row["status"],
+                        **stats,
+                    )
             except (
                 TypeError,
                 KeyError,

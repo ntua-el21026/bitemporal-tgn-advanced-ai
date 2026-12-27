@@ -110,6 +110,13 @@ def evidence(folder, proof, visible, now):
     binding = budget.approved(folder, "binding")
     fields(binding, clock=clock)
     pins(proof["primary_boot"], proof["boot"])
+    if "google_controller" in permit:
+        selected = permit["google_controller"]
+        require(
+            proof["primary_boot"] == selected["boot"]
+            and selected["ledger_disk"] in proof["primary_disks"],
+            "unrecognized primary controller or disk",
+        )
     require(
         proof["boot"] != proof["primary_boot"]
         and proof["boot"] not in binding["boots"].values()

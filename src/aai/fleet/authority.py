@@ -117,10 +117,21 @@ def _permit(doc, operator, delegate):
     )
     for name in ("controller", "preparer", "restore", "custody"):
         role(doc, name)
+    controller = "oracle"
+    if "google_controller" in doc:
+        selection = doc["google_controller"]
+        require(
+            type(selection) is dict
+            and set(selection) == {"identity", "boot", "ledger_disk"},
+            "invalid controller selection",
+        )
+        fields(selection, identity=role(doc, "controller"))
+        pins(selection["boot"], selection["ledger_disk"])
+        controller = "google"
     for identity, h in hosts.items():
         fields(
             h,
-            provider="oracle" if h["role"] == "controller" else "google",
+            provider=controller if h["role"] == "controller" else "google",
             paid=False,
             held=False,
             protected=True,
@@ -151,6 +162,46 @@ def _permit(doc, operator, delegate):
                 "early preparer cutoff",
             )
     return doc
+
+
+def controller_ledger(permit, path):
+    """Check the prospective Google binding only on the live controller."""
+    if "google_controller" not in permit:
+        return
+    from ..recovery import host, independent
+
+    selection = permit["google_controller"]
+    # Before initialization the directory is the future SQLite volume.
+    device = host._mount(path.resolve(strict=True))["device"]
+    require(
+        not path.is_symlink()
+        and host._boot() == selection["boot"]
+        and independent._disk(Path("/sys/dev/block") / device)
+        == selection["ledger_disk"],
+        "changed controller boot or ledger volume",
+    )
+
+
+def inventory(permit, proof):
+    """Check signed host assignments without assuming the reader owns a lane."""
+    boots = proof["boots"]
+    pins(proof["inventory"], *boots.values())
+    require(
+        set(boots)
+        == {
+            i
+            for i, h in permit["hosts"].items()
+            if h["role"] in ("preparer", "worker", "controller")
+        }
+        and len(set(boots.values())) == len(boots),
+        "overlapping or incomplete boot inventory",
+    )
+    if "google_controller" in permit:
+        selection = permit["google_controller"]
+        require(
+            boots[selection["identity"]] == selection["boot"],
+            "changed selected controller boot",
+        )
 
 
 def custody(permit):
@@ -224,6 +275,7 @@ def verify(folder, name, raw, signature):
     if not single(folder):
         require(
             "profile" not in doc
+            and "google_controller" not in doc
             and "profile"
             not in (doc.get("scope", {}).get("clock") or doc.get("clock") or {}),
             "foreign authorization profile",
@@ -234,6 +286,7 @@ def verify(folder, name, raw, signature):
     if name == "activation":
         budget.verify_bytes(operator, raw, signature)
         return _permit(doc, operator, delegate)
+    require("google_controller" not in doc, "controller selected only at activation")
     permit = activation(folder)
     fields(doc, **binding(permit))
     # Filenames and branches determine which principal may act. No key selector
@@ -276,6 +329,8 @@ def verify(folder, name, raw, signature):
             check_clock(doc["clock"], permit)
         delegated = name in ("preparer", "lanes")
     budget.verify_bytes(delegate if delegated else operator, raw, signature)
+    if name == "binding" and "google_controller" in permit:
+        inventory(permit, doc)
     if delegated:
         proof = budget.approved(folder, "binding")
         check_clock(proof["clock"], permit)

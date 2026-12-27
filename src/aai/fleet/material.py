@@ -135,6 +135,7 @@ def stage(private, source, priority, active):
         return _stage(private, source, priority, active, j, {})
     permit = authority.activation(private / "fleet")
     authority.check_clock(clock, permit)
+    authority.controller_ledger(permit, private / "fleet")
     stop, _ = deadline.preparation_window(clock, permit, staging=True)
     custody = authority.custody(permit)
     require(
