@@ -30,6 +30,7 @@ CREATE TABLE progress(epoch);
 INSERT INTO progress VALUES(0);
 CREATE TABLE control(mode,namespace,code,assessment,start);
 CREATE TABLE approvals(sequence INTEGER PRIMARY KEY,identity UNIQUE,manifest);
+CREATE TABLE delivery(sequence,lane,decision,opened_ns,cutoff_ns,PRIMARY KEY(sequence,lane));
 CREATE TABLE tasks(id PRIMARY KEY,state,generation,ready,remaining,release);
 CREATE TABLE attempts(token PRIMARY KEY,id,generation,lane,grant,started,expires,
     status,beat,receipt,output,reason,ended, UNIQUE(id,generation));
@@ -37,7 +38,7 @@ CREATE UNIQUE INDEX one_live ON attempts(lane) WHERE ended IS NULL;
 CREATE TABLE recovery_publications(token PRIMARY KEY,signature BLOB NOT NULL);
 CREATE TABLE events(seq INTEGER PRIMARY KEY,at,event,detail);
 CREATE TRIGGER charge AFTER INSERT ON events
-WHEN NEW.event IN ('transfer','readback','transfer_interrupted','incomplete_io')
+WHEN NEW.event IN ('transfer','readback','transfer_interrupted','incomplete_io','handoff yield')
 BEGIN UPDATE progress SET epoch=epoch+1; END;
 CREATE TRIGGER reserve AFTER INSERT ON attempts BEGIN UPDATE progress SET epoch=epoch+1; END;
 CREATE TRIGGER transition AFTER UPDATE OF ended,grant,status,output ON attempts BEGIN UPDATE progress SET epoch=epoch+1; END;
@@ -525,7 +526,7 @@ class Controller:
             costs=[
                 list(r)
                 for r in self.db.execute("""select event,count(*),sum(json_extract(detail,'$.elapsed_ns')),sum(json_extract(detail,'$.bytes')) from events
-            where event in ('transfer','readback','transfer_interrupted','incomplete_io') group by event order by event""")
+            where event in ('transfer','readback','transfer_interrupted','incomplete_io','handoff yield') group by event order by event""")
             ],
         )
         if not self.db.in_transaction:
@@ -899,8 +900,12 @@ class Controller:
                         "select token,grant from attempts where ended is null"
                     )
                 }
+                prior = self.db.execute(
+                    "select * from delivery where sequence=? and lane=?",
+                    (doc["sequence"], lane),
+                ).fetchone()
                 transfer = policy.transfer_cutoff(
-                    doc, lane, {"reservations": active}, now
+                    doc, lane, {"reservations": active}, now, prior=prior
                 )
                 end = min(end, transfer)
         else:
@@ -910,7 +915,24 @@ class Controller:
         token = secrets.token_hex(16)
         try:
             with _controller_window(end):
-                return self._claim(lane, t, doc, transfer, token)
+                # Persist the approved interval before processing the
+                # manifest or loading a reader, even without a generation.
+                if transfer is not None and prior is None:
+                    with self.db:
+                        prior = self.db.execute(
+                            """insert into delivery
+                               select a.sequence,?,a.identity,?,? from approvals a
+                               join requests r using(sequence)
+                               where a.sequence=? and r.state='approved'
+                               returning decision""",
+                            (lane, now, transfer, doc["sequence"]),
+                        ).fetchone()
+                        require(prior, "missing delivery approval")
+                decision = digest(doc) if self.reviewed else None
+                if transfer is not None:
+                    require(prior["decision"] == decision, "changed delivery decision")
+                    check_write()
+                return self._claim(lane, t, doc, transfer, token, decision)
         except _Boundary as exc:
             # Delivery may already be visible. Reconcile the original token
             # before scheduling again, including after a lost acknowledgment.
@@ -924,7 +946,7 @@ class Controller:
                 raise TimeoutError("delivery limit reached before reservation") from exc
             raise policy.Replan("collection due before reservation") from exc
 
-    def _claim(self, lane, t, doc, transfer, token):
+    def _claim(self, lane, t, doc, transfer, token, decision):
         slot = self.slots[lane]
         deadline = slot["until_ns"]
         grant = {
@@ -970,8 +992,8 @@ class Controller:
             budget.fresh(doc, time_ns(), doc["cut_id"])
             offer = doc["wave"][lane]
             grant.update(
-                authority=digest(doc),
-                decision=None if self.dev and t["exclusive"] else digest(doc),
+                authority=decision,
+                decision=None if self.dev and t["exclusive"] else decision,
                 sequence=doc["sequence"],
                 cut_id=doc["cut_id"],
                 decision_until=doc["expires_ns"],
@@ -1042,8 +1064,24 @@ class Controller:
         )["runtime"]
 
     def dispatch(self, g):
-        with transport.mounted(Path(self.slots[g["lane"]]["root"]), self.ns) as base:
-            self._dispatch(g, base)
+        # Only the initial dispatch owns a separate interruption meter.
+        # A retry runs under the handoff's existing mount and meter.
+        start = monotonic_ns()
+        with transport.meter() as stats:
+            try:
+                with transport.mounted(
+                    Path(self.slots[g["lane"]]["root"]), self.ns
+                ) as base:
+                    self._dispatch(g, base)
+            except (OSError, _Boundary):
+                with self.db:
+                    self.log(
+                        "transfer_interrupted",
+                        token=g["token"],
+                        elapsed_ns=monotonic_ns() - start,
+                        **stats,
+                    )
+                raise
 
     def _dispatch(self, g, base):
         if self.reviewed:
@@ -1057,18 +1095,7 @@ class Controller:
         job = transport.secure(base / "jobs" / g["token"], base)
         job.mkdir(parents=True, mode=0o700, exist_ok=True)
         start = monotonic_ns()
-        with transport.meter() as stats:
-            try:
-                size = transport.transfer(self.root, job, g, self.ns)
-            except (OSError, _Boundary):
-                with self.db:
-                    self.log(
-                        "transfer_interrupted",
-                        token=g["token"],
-                        elapsed_ns=monotonic_ns() - start,
-                        **stats,
-                    )
-                raise
+        size = transport.transfer(self.root, job, g, self.ns)
         with self.db:
             self.db.execute("begin immediate")
             require(
@@ -1085,12 +1112,7 @@ class Controller:
                 ),
             )
             require(changed.rowcount == 1, "lost transfer reservation")
-            self.log(
-                "transfer",
-                token=g["token"],
-                bytes=size,
-                elapsed_ns=monotonic_ns() - start,
-            )
+            elapsed = monotonic_ns() - start
             if self.reviewed:
                 self.clock()
                 self.configure()
@@ -1105,6 +1127,7 @@ class Controller:
                 if self.reviewed:
                     review.valid_issue(self, g, time_ns())
             transport.send(base / "grant", self.link(g["lane"]), g)
+            self.log("transfer", token=g["token"], bytes=size, elapsed_ns=elapsed)
             self.log("delivered", token=g["token"])
 
     def finish(
@@ -1308,7 +1331,7 @@ class Controller:
                 self.log("recovered grant", token=row["token"])
             return self._active(row)
 
-    def _unavailable(self, row, error):
+    def _unavailable(self, row, error, *, began=None):
         # The handoff can already have committed a renewal or receipt before
         # transport failed. Neither stale expiry nor EIO proves absence.
         with self.db:
@@ -1329,7 +1352,11 @@ class Controller:
             )
             if not g["task"]["exclusive"]:
                 delay = min(delay, g["lease_ns"] // 3)
-            retry = min(time_ns() + delay, transport.deadline(g))
+            now = time_ns()
+            # A speculative failure must not spend the first due attempt,
+            # even if the operation itself crossed the worker stop.
+            early = (began if began is not None else now) < g["stop"]
+            retry = min(now + delay, g["stop"] if early else transport.deadline(g))
             self.db.execute(
                 "insert or replace into handoff values(?,?,?,?)",
                 (token, count, retry, str(error)),
@@ -1438,19 +1465,24 @@ class Controller:
 
     def _handoff(self, row, limit, *, capture=False):
         with transport.meter() as stats:
+            began = time_ns()
             start = monotonic_ns()
             try:
                 with _controller_window(limit):
                     self._receive(row, capture=capture)
                 return True
             except (OSError, _Boundary) as exc:
-                self._unavailable(row, exc)
-                if any(stats.values()) or not capture:
+                elapsed = monotonic_ns() - start
+                yielded = isinstance(exc, _Boundary)
+                if not yielded:
+                    self._unavailable(row, exc, began=began)
+                if yielded or any(stats.values()) or not capture:
                     with self.db:
                         self.log(
-                            "incomplete_io",
+                            "handoff yield" if yielded else "incomplete_io",
                             token=row["token"],
-                            elapsed_ns=monotonic_ns() - start,
+                            phase=row["status"],
+                            elapsed_ns=elapsed,
                             **stats,
                         )
             except (
@@ -1517,7 +1549,7 @@ class Controller:
             else:
                 # The original transfer cutoff includes any earlier copying.
                 if not capture:
-                    self.dispatch(g)
+                    self._dispatch(g, base)
                 return
         if row["status"] == "publishing":
             self.publish(row, job)

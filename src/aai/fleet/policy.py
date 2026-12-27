@@ -325,11 +325,17 @@ def choose(offers, slots, cut, cap, permit, jobs, now, horizon):
     return wave
 
 
-def transfer_cutoff(doc, lane, cut, now):
-    """Recheck elapsed signing and earlier transfers before creating an attempt."""
+def transfer_cutoff(doc, lane, cut, now, *, prior=None):
+    """A consumed delivery interval remains anchored to its first opening."""
     offer = doc["wave"][lane]
     end = offer["stop"] - doc["reserve_ns"]
-    cutoff = now + offer["transfer_ns"] if "transfer_ns" in offer else end
+    opened = now if prior is None else prior["opened_ns"]
+    cutoff = opened + offer["transfer_ns"] if "transfer_ns" in offer else end
+    require(
+        doc["issued_ns"] <= opened <= now
+        and (prior is None or prior["cutoff_ns"] == cutoff),
+        "invalid delivery interval",
+    )
     if now >= cutoff or cutoff > end:
         raise Replan("insufficient remaining dispatch window")
     for start, finish in _windows(cut):

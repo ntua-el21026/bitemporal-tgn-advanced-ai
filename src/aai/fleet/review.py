@@ -376,9 +376,20 @@ def valid_issue(c, g, now):
         # Preparation already consumed part of the one signed delivery
         # allowance. Rechecking placement cannot restart that allowance.
         cutoff = g["transfer_until"]
+        saved = c.db.execute(
+            "select * from delivery where sequence=? and lane=?",
+            (g["sequence"], g["lane"]),
+        ).fetchone()
         require(
-            now < cutoff <= offer["stop"] - doc["reserve_ns"]
-            and ("transfer_ns" not in offer or cutoff <= now + offer["transfer_ns"])
+            saved
+            and saved["decision"] == row["identity"]
+            and saved["cutoff_ns"] == cutoff
+            and doc["issued_ns"] <= saved["opened_ns"] <= now
+            and now < cutoff <= offer["stop"] - doc["reserve_ns"]
+            and (
+                "transfer_ns" not in offer
+                or cutoff == saved["opened_ns"] + offer["transfer_ns"]
+            )
             and all(
                 k == g["task"]["key"]
                 or r["collect_until"] <= now
