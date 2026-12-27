@@ -254,3 +254,211 @@ def requalify(previous, target, ident, expected):
         return candidate.decision
 
     return preparation.compute(target, operation, role="diagnosis")
+
+
+def _carry_payload(source, destination, descriptor):
+    """Reuse only private immutable payloads, never signed envelopes or live ledgers."""
+    from ..journal import sync_directory
+    from . import deadline, transport
+
+    pin, length = descriptor
+    info = source.stat()
+    require(
+        source.is_file()
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o077
+        and info.st_size == length,
+        "unsafe carried payload",
+    )
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if info.st_dev != destination.parent.stat().st_dev:
+        transport.put(destination, authenticated(source, pin, length))
+        return
+    with source.open("rb") as stream:
+        require(
+            file_digest(stream, "sha256").hexdigest() == pin, "changed carried payload"
+        )
+        deadline.check_write()
+        transport._link(source, destination)
+        require(
+            os.path.samestat(info, os.fstat(stream.fileno()))
+            and os.path.samestat(info, destination.stat()),
+            "payload replaced",
+        )
+    sync_directory(destination.parent)
+
+
+def carry(previous, target, ident, expected):
+    """Carry one approved sibling admission before the new controller starts.
+
+    The external preparation receipt belongs to the original decision. Keep it
+    distinct from a new preparation and publish the derived decision last.
+    """
+    import fcntl
+    from time import time_ns
+
+    from .. import campaign, sealed
+    from ..evidence import read
+    from ..journal import encode
+    from ..lineage import pins
+    from . import authority, budget, deadline, preparation, transport
+    from .handoff import _lock
+
+    pins(expected)
+    member = "/".join(map(str, ident))
+    before = Journal(previous, "production")
+    after = Journal(target, "production")
+    require(
+        not before.base.samefile(after.base) and before.secret != after.secret,
+        "separate admission journals",
+    )
+    folder = target / "fleet"
+    permit = authority.activation(folder)
+    earlier = authority.activation(previous / "fleet")
+    fields(earlier, namespace="production", dispatcher_uid=os.getuid())
+    fields(
+        permit,
+        code=budget.code(),
+        **{
+            k: earlier[k]
+            for k in (
+                "namespace",
+                "run",
+                "plan",
+                "operator_sha256",
+                "policy_sha256",
+                "dispatcher_uid",
+                "policy_uid",
+                "google_controller",
+            )
+        },
+    )
+    authority.controller_ledger(permit, folder)
+    fields(
+        permit["continuation"],
+        previous_clock=earlier["continuation"]["previous_clock"],
+        predecessor_code=earlier["continuation"]["predecessor_code"],
+    )
+    fields(permit["carry_from"], activation=digest(earlier))
+    require(
+        permit["carry_from"]["members"].get(member) == expected,
+        "unapproved sibling admission",
+    )
+    prior = authority.recorded(previous)
+    authority.check_clock(prior, earlier)
+    scope, stop, _ = preparation.window(target, controller=True)
+    clock = campaign.require_clock(target)
+    fields(scope, clock=clock)
+    require(clock != prior and time_ns() < stop, "invalid admission window")
+
+    def inactive():
+        require(not (folder / "revoked").exists(), "revoked admission authority")
+        for root in (previous, target):
+            require(
+                not (root / "fleet/control.sqlite").exists()
+                and not (root / "fleet/continuation.json").exists()
+                and not (root / "n04/production/primary/assessment").exists(),
+                "admission-only controllers required",
+            )
+
+    with (
+        _lock(folder / "controller.lock"),
+        (previous / "evidence/import.lock").open("rb") as old_lock,
+        (target / "evidence/import.lock").open("a") as new_lock,
+        deadline.writes_before(stop),
+    ):
+        for lock in (old_lock, new_lock):
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        inactive()
+        old_scope = budget.approved(previous / "fleet", "preparer")
+        for j, current in ((before, old_scope), (after, scope)):
+            require(
+                transport.receive(j.base / "preparer", j.secret) == current,
+                "changed preparer",
+            )
+        edition = preparation._edition(previous)
+        require(edition == preparation._edition(target), "changed input edition")
+        ticket = {"scope": digest(old_scope), "edition": edition}
+        row = manifest(before, expected)
+        decision = read(admission.decision_path(previous, ident))
+        fields(
+            decision,
+            member=list(ident),
+            clock=prior,
+            namespace="production",
+            role="diagnosis",
+            schema="aai-admission-v1",
+            code=admission._implementation(),
+        )
+        require(
+            decision == row["decision"]
+            and digest(decision) == expected
+            and digest(decision["runtime"])
+            in set(old_scope["runtimes"]) & set(scope["runtimes"]),
+            "unqualified sibling decision",
+        )
+        receipt = preparation._receipt(before, ticket, decision)
+        case = sealed.open_case(previous, ident)
+        require(case.key == expected, "changed physical projection")
+        fields(
+            row,
+            nodes=case.nodes,
+            warm=len(case.warmup),
+            test=len(case.events),
+            catalog=list(case.catalog),
+            chronology=list(case.chronology),
+        )
+        witness = sealed._signed(before, sealed._name(before, ident))
+        fields(
+            witness,
+            schema="n03-signed-admission-v1",
+            decision=expected,
+            nodes=row["nodes"],
+            warmup=row["warm"],
+            events=row["test"],
+            catalog=digest(row["catalog"]),
+            chronology=row["chronology"],
+        )
+        candidate = decision | {"clock": clock}
+        key = digest(candidate)
+        path = transport.secure(admission.decision_path(target, ident), target)
+        require(
+            key != expected and (not path.exists() or read(path) == candidate),
+            "conflicting admission",
+        )
+        old = before.base / "members" / expected
+        new = after.base / "members" / key
+        for name in ("state", "events"):
+            _carry_payload(
+                transport.secure(old / name, before.base),
+                transport.secure(new / name, after.base),
+                row[name],
+            )
+
+        def publish(path, record):
+            body = canonical(record)
+            transport.put(transport.secure(path, after.base), after.sign(body) + body)
+
+        publish(new / "manifest", row | {"decision": candidate})
+        publish(sealed._name(after, ident), witness | {"decision": key})
+        publish(
+            after.base / "carry" / key,
+            {
+                "schema": "aai-admission-carry-v1",
+                "member": member,
+                "activation": digest(earlier),
+                "target": digest(permit),
+                "prior": expected,
+                "decision": key,
+                "ticket": ticket,
+                "receipt": transport.receive(before.base / receipt, before.secret),
+            },
+        )
+        inactive()
+        require(
+            campaign.require_clock(target) == clock
+            and preparation._edition(target) == edition,
+            "changed admission context",
+        )
+        transport.put(path, encode(candidate))
+        return candidate

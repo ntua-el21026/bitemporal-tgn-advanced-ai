@@ -596,7 +596,9 @@ def _check_midpoint(p, mid, reference):
     )
 
 
-def verify(w, policy, pool_bytes, measured, audit, reference, *, exposure=None):
+def verify(
+    w, policy, pool_bytes, measured, audit, reference, *, exposure=None, references=None
+):
     """Fail closed on an absent answer, changed queue, wrong branch or altered support."""
     config = rules(w, policy, pool_bytes)
     require(
@@ -635,8 +637,11 @@ def verify(w, policy, pool_bytes, measured, audit, reference, *, exposure=None):
     ledger = Ledger(w, config, access=Access(w))
     p = Policy(w, config, _Readback())
     midpoint = False
+    cold = reference["groups"]
+    if references is not None:
+        cold = cold.reference_words(references)
     for g, row, rep, ref in zip(
-        w.groups, measured["groups"], audit["groups"], reference["groups"], strict=True
+        w.groups, measured["groups"], audit["groups"], cold, strict=True
     ):
         if not midpoint and g.tick > w.midpoint:
             _check_midpoint(p, audit["midpoint"], reference["midpoint"])
@@ -649,13 +654,24 @@ def verify(w, policy, pool_bytes, measured, audit, reference, *, exposure=None):
             "pre-repair backlog",
         )
         p.repair()
+        if references is None:
+            matches = (
+                row["tick"] == ref["tick"]
+                and row["index"] == ref["index"]
+                and p.committed == ref["positions"]
+                and digest(row["state"]) == digest(ref["state"])
+                and digest(row["answers"]) == digest(ref["answers"])
+            )
+        else:
+            matches = ref == digest(
+                [row["tick"], row["index"], p.committed, row["state"], row["answers"]]
+            )
         require(
-            row["tick"] == ref["tick"] == g.tick
-            and row["index"] == ref["index"] == g.index
-            and p.committed == ref["positions"] == _history(w, g.tick)
-            and digest(p.actions) == digest(row["actions"])
-            and digest(row["state"]) == digest(ref["state"])
-            and digest(row["answers"]) == digest(ref["answers"]),
+            matches
+            and row["tick"] == g.tick
+            and row["index"] == g.index
+            and p.committed == _history(w, g.tick)
+            and digest(p.actions) == digest(row["actions"]),
             "incorrect service",
         )
         eligible = _check_answers(g, row["answers"])
@@ -665,7 +681,8 @@ def verify(w, policy, pool_bytes, measured, audit, reference, *, exposure=None):
     terminal = {
         "native": reference["terminal"],
         "policy": p.snapshot(),
-        "state": ref["state"],
+        # Projected scores and state must match the cold owner before this point.
+        "state": ref["state"] if references is None else row["state"],
         "delayed": [
             i for i, e in enumerate(w.events) if e.available > w.groups[-1].tick
         ],

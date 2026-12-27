@@ -283,7 +283,43 @@ def _records(c, cut):
     return {unit: groups for unit, groups in committed.items() if groups}
 
 
-def snapshot(root, *, compare=False):
+def _retained(reader, unit, expected, receipt):
+    """Authenticate exact packet bytes before using a previously verified export."""
+    import hmac
+
+    j = reader.journal
+    if receipt is None:
+        return False
+    saved = receipt["record"]
+    # One freshly authenticated immutable seed per member of this snapshot.
+    tag = j.observed.get(reader.case)
+    seed = tag.hex() if tag is not None else j.seed(reader.case)
+    if (
+        receipt["seed"] != seed
+        or saved["key"] != unit.key
+        or saved["member"] != unit.member
+        or saved["version"] != reader.version
+        or saved["admission"] != reader.case.key
+        or {g: pin for g, pin, _ in saved["groups"]} != expected
+        or saved["attempts"] != digest(j.attempts(unit))
+    ):
+        return False
+    require(
+        set(j.folder(unit).glob("*.group")) == {j.path(unit, g) for g in expected},
+        "unowned legacy groups",
+    )
+    for g, expected_pin in expected.items():
+        raw = j.path(unit, g).read_bytes()
+        body = memoryview(raw)[32:]
+        require(
+            hmac.compare_digest(j.sign(body), raw[:32])
+            and sha256(body).hexdigest() == expected_pin,
+            "changed verified predecessor packet",
+        )
+    return True
+
+
+def snapshot(root, *, compare=False, prepared=None):
     """Verify an externally trusted, quiescent archive. No controller is constructed."""
     folder = root / "fleet"
     permit = authority.activation(folder)
@@ -342,9 +378,19 @@ def snapshot(root, *, compare=False):
             cache = {}
         unit = reader.units[key]
         if compare:
-            comparisons[key] = export(reader, unit, expected, cache)
+            saved = (prepared or {}).get(key)
+            if _retained(reader, unit, expected, saved):
+                comparisons[key] = saved["record"]
+            else:
+                comparisons[key] = export(reader, unit, expected, cache)
         else:
             records[key] = readback(reader, unit, expected, cache)
+    for key, entry in comparisons.items():
+        require(
+            entry["parents"]
+            == {p: comparisons[p]["seal"] for p in reader.units[key].parents},
+            "different inherited parent",
+        )
     history = {
         "activation": digest(permit),
         "proof": digest(proof),
@@ -399,12 +445,15 @@ def source_pin(source):
     return digest(files)
 
 
-def predecessor(root, source, pin, timeout, *, compare=False):
+def predecessor(
+    root, source, pin, timeout, *, compare=False, prepared=None, selected=None
+):
     """Read an immutable old release in a clean interpreter with the v1 controller fenced."""
     import fcntl
     import os
     import subprocess
     import sys
+    from contextlib import nullcontext
     from pathlib import Path
 
     pins(pin)
@@ -431,7 +480,10 @@ require(Path(budget.__file__).resolve() == src / "src/aai/fleet/budget.py"
 __package__ = "aai.fleet"
 """
     tail = """
-permit, proof, cap, history = snapshot(root, compare=compare)
+if selected is None:
+    permit, proof, cap, history = snapshot(root, compare=compare, prepared=prepared)
+else:
+    history = closed(root, selected, prepared=prepared)
 require(history["code"] == str(expected), "legacy identity")
 print(json.dumps(history))
 """
@@ -440,8 +492,16 @@ print(json.dumps(history))
         for k, v in os.environ.items()
         if not k.startswith(("PYTHON", "AAI_SCAN_")) or k == "PYTHONHASHSEED"
     }
-    with (root / "fleet/controller.lock").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    # Only a twice-observed closed subset can be inspected during acquisition.
+    # A full handoff always requires the original controller lock.
+    gate = (
+        (root / "fleet/controller.lock").open("rb")
+        if selected is None
+        else nullcontext()
+    )
+    with gate as lock:
+        if lock is not None:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         result = subprocess.run(
             [sys.executable, "-sPB", "-", source, root, permit["code"]],
             cwd=source,
@@ -450,6 +510,7 @@ print(json.dumps(history))
                 harness
                 + Path(__file__).read_text()
                 + f"\ncompare={bool(compare)!r}\n"
+                + f"prepared, selected = _load({json.dumps([prepared, selected])!r})\n"
                 + tail
             ).encode(),
             stdout=subprocess.PIPE,
@@ -559,7 +620,7 @@ def export(reader, unit, expected, cache, *, witness=False):
     return result
 
 
-def closed(root, ledger_pin):
+def closed(root, ledger_pin, *, prepared=None):
     """Check selected immutable v1 controls/originals without pausing dispatch.
 
     Run inside the genuine predecessor interpreter. The independently held
@@ -635,7 +696,11 @@ def closed(root, ledger_pin):
             if k in selected and task["member"] == member:
                 admission, expected = selected[k]
                 require(reader.case.key == admission, "different acceptance")
-                reports[k] = export(reader, reader.units[k], expected, cache)
+                saved = (prepared or {}).get(k)
+                if _retained(reader, reader.units[k], expected, saved):
+                    reports[k] = saved["record"]
+                else:
+                    reports[k] = export(reader, reader.units[k], expected, cache)
     require(selected == observe(), "changed acceptance")
     return {
         "code": permit["code"],

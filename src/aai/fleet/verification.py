@@ -5,13 +5,17 @@ import hmac
 import json
 import os
 import resource
+import secrets
+import select
 import signal
 import stat
 import struct
+import subprocess
 import sys
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from functools import cache
 from hashlib import sha256
 from multiprocessing import get_context
 from pathlib import Path, PurePosixPath
@@ -157,7 +161,8 @@ class _ReadOnly:
     )
     namespace = "development"
 
-    def __init__(self, files, histories):
+    def __init__(self, files, histories, namespace="development"):
+        self.namespace = namespace
         self.base = _Path(files)
         self.members, self.observed = {}, {}
         self.histories = histories
@@ -170,7 +175,7 @@ class _ReadOnly:
         return sha256(body).digest()
 
 
-def _dependencies(c, grant):
+def _dependencies(c, grant, *, authenticated=None):
     """A sibling append is harmless. A change to this child's history is not."""
     j, t = c.journal, grant["task"]
     paths = [j.base / "immutable" / grant["admission"]]
@@ -183,19 +188,45 @@ def _dependencies(c, grant):
 
         from .continuation import FILE
 
-        histories["continuation"] = sha256((c.folder / FILE).read_bytes()).digest()
+        path = transport.secure(c.folder / FILE, c.folder)
+
+        def identity():
+            s = path.lstat()
+            require(stat.S_ISREG(s.st_mode), "non-file continuation")
+            return s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size
+
+        stamp = identity()
+        cached = getattr(c, "_transition_stamp", None)
+        if cached is None or cached[0] != stamp:
+            content = sha256(path.read_bytes()).digest()
+            require(identity() == stamp, "unstable continuation")
+            cached = c._transition_stamp = (stamp, content)
+        histories["continuation"] = cached[1]
         for record in transition["prior"]["comparison"].values():
             if record["member"] == t["member"]:
                 paths.append(j.base / "immutable" / record["admission"])
                 break
     for unit in _units(c.units, t):
-        history = j.attempts(unit)
+        # A guard can reuse a body authenticated by this writer just before
+        # BEGIN. Hold no reusable history across publications or generations.
+        path = j.folder(unit) / "attempts.jsonl"
+        before = _stat(j, path) if authenticated is not None else None
+        if authenticated is not None and unit.key in authenticated:
+            stamp, body = authenticated[unit.key]
+            require(before == stamp, "attempts changed during publication")
+        else:
+            history = j.attempts(unit)
+            if unit.family == "isolated":
+                history = [line for line in history if line["child"] in t["groups"]]
+            body = encode(history)
+            if authenticated is not None:
+                require(before == _stat(j, path), "unstable attempts")
+                authenticated[unit.key] = before, body
         if unit.family == "isolated":
-            history = [line for line in history if line["child"] in t["groups"]]
             paths.extend(j.path(unit, i) for i in t["groups"])
         else:
             paths.extend(sorted(j.folder(unit).glob("*.group")))
-        histories[unit.key] = encode(history)
+        histories[unit.key] = body
     stamps = tuple((str(p.relative_to(j.base)), _stat(j, p)) for p in paths)
     return stamps, histories
 
@@ -864,6 +895,9 @@ class Readback:
 
     @classmethod
     def start(cls, cpu, memory, grant, scope, reader, rejected, parents):
+        # Only the historical generated qualification uses a fork. Production
+        # processes must exec a clean interpreter with no inherited journal.
+        require(grant["namespace"] == "development", "unscoped fork")
         # Forking a process with a live numerical thread pool is unsafe.
         if (
             type(cpu) is not int
@@ -949,3 +983,436 @@ class Readback:
         return {int(i): v for i, v in output.items()}, {
             int(i): v for i, v in failed.items()
         }
+
+
+def _physical_projection(reader):
+    """Export physical operands from the controller's already verified witness."""
+    from ..sealed import verify_sealed
+
+    case = reader.case
+    if case.namespace == "development":
+        return development_projection(case)
+    verify_sealed(case)
+    require(case.namespace == "production", "unknown projection")
+
+    def events(rows):
+        return [
+            [e.eid, e.source, e.destination, e.src, e.dst, e.tick, e.available]
+            for e in rows
+        ]
+
+    return encode(
+        [
+            case.key,
+            case.dataset,
+            case.model,
+            case.seed,
+            case.catalog,
+            case.nodes,
+            events(case.events),
+            events(case.warmup),
+            case.chronology,
+        ]
+    )
+
+
+def _decoder(meta, blocks):
+    """Replay the native decoder with no admission issuer, model or signing key.
+
+    Only the writer can delegate an opened admission and checked transition.
+    This adapter never registers a projection with the admission registry.
+    """
+    from ..readback import Event
+    from ..sealed import Projection
+
+    key, ds, model, seed, catalog, nodes, events, warm, chronology = json.loads(
+        blocks[meta["projection"]]
+    )
+    ns = meta["namespace"]
+    task = meta["task"]
+    member = f"{ds}/{model}/{seed}"
+    require(
+        ns in ("development", "production")
+        and key == meta["admission"]
+        and member == task["member"],
+        "foreign read-only projection",
+    )
+    case = Projection(
+        ds,
+        model,
+        seed,
+        key,
+        nodes,
+        tuple(catalog),
+        tuple(Event(*e, ()) for e in warm),
+        tuple(Event(*e, ()) for e in events),
+        tuple(chronology),
+        namespace=ns,
+    )
+    files = {path: blocks[pin] for path, pin in meta["files"].items()}
+    histories = {name: blocks[pin] for name, pin in meta["histories"].items()}
+
+    return _decoder_type()(meta, case, files, histories)
+
+
+@cache
+def _decoder_type():
+    from ..outcomes import Warmup
+    from ..plan import plan
+    from .bridge import BridgeWorker, _DecodingInputs, _Journal
+
+    class Decoder(BridgeWorker):
+        def __init__(self, meta, case, files, histories):
+            ds, model, seed = case.dataset, case.model, case.seed
+            nodes, ns = case.nodes, case.namespace
+            member = meta["task"]["member"]
+            self.study = read_design()
+            self.units = plan(self.study)
+            self.case = case
+            self.warm = Warmup(case.warmup)
+            self.simple, self.batch = False, True
+            self.journal = _ReadOnly(files, histories, ns)
+            self.journal.attach(case)
+            self.original = meta["original"]
+            self.proofs = {}
+            require(self.version == meta["version"], "reader implementation mismatch")
+            if self.original:
+                require("continuation" in histories, "no bridge")
+                prior = next(iter(self.original.values()))["admission"]
+                require(
+                    all(
+                        row["member"] == member
+                        and row["admission"] == prior
+                        and row["key"] == k
+                        and k in meta["records"]
+                        for k, row in self.original.items()
+                    ),
+                    "foreign predecessor",
+                )
+                old = _ReadOnly(files, histories, ns)
+                self.projection = _DecodingInputs(
+                    prior,
+                    ds,
+                    model,
+                    seed,
+                    nodes,
+                    case.catalog,
+                    case.warmup,
+                    case.events,
+                )
+                old.attach(self.projection)
+                old.seed(self.projection)
+                self.journal = _Journal(self.journal, old, self.original)
+                self.transition = {"bridge": {"records": meta["records"]}}
+
+        def execute(self, *args, **kwargs):
+            raise PermissionError("verification only")
+
+    return Decoder
+
+
+def _frame(stream, limit):
+    raw = stream.readline(limit + 1)
+    if not raw:
+        raise EOFError
+    require(len(raw) <= limit and raw.endswith(b"\n"), "oversize reader frame")
+    return json.loads(raw)
+
+
+def _send(out, record):
+    raw = encode(record)
+    require(len(raw) <= _RESULT_LIMIT, "oversize reader result")
+    out.write(raw + b"\n")
+    out.flush()
+
+
+def _serve(source, out):
+    """One forced-command endpoint. No files, network or job control after setup."""
+    from ..recovery.host import _boot
+    from . import budget
+
+    config = _frame(source, 4096)
+    cpu, memory = config["cpu"], config["memory"]
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    try:
+        require(_boot() == config["boot"], "reader boot")
+        require(budget.code() == config["code"], "reader release")
+        require(
+            all(os.environ.get(k) == v for k, v in _ENV.items()), "reader environment"
+        )
+        require(len(os.listdir("/proc/self/task")) == 1, "reader threads")
+        _sandbox(cpu, memory, ())
+        require(os.sched_getaffinity(0) == {cpu}, "reader placement")
+    except (ValueError, RuntimeError, OSError) as exc:
+        _send(
+            out,
+            {"fault": str(exc) if isinstance(exc, ValueError) else "reader isolation"},
+        )
+        return
+    _send(out, {"ready": digest(config), "pid": os.getpid()})
+    blocks = {}
+    while True:
+        signal.setitimer(signal.ITIMER_REAL, 300)
+        try:
+            frame = _frame(source, min(memory, 32 << 20))
+        except EOFError:
+            return
+        meta = frame["meta"]
+        remaining = (meta["until"] - time_ns()) / 1e9
+        require(remaining > 0 and digest(meta) == frame["binding"], "stale request")
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        start = monotonic_ns()
+        sizes = meta["sizes"]
+        require(
+            sum(sizes.values()) < memory and all(size > 0 for size in sizes.values()),
+            "oversized read",
+        )
+        blocks = {k: v for k, v in blocks.items() if k in sizes}
+        for pin in frame["send"]:
+            raw = source.read(sizes[pin])
+            require(
+                len(raw) == sizes[pin] and sha256(raw).hexdigest() == pin,
+                "changed verification input",
+            )
+            blocks[pin] = raw
+        require(blocks.keys() == sizes.keys(), "missing verification input")
+        del frame["send"]
+        received = monotonic_ns()
+        began = time_ns()
+        reader = _decoder(meta, blocks)
+        parents = {name: blocks[pin] for name, pin in meta["parents"].items()}
+        _, output, failed = transport.verify_diagnostic(
+            reader,
+            meta["task"],
+            {int(k): v for k, v in meta["rejected"].items()},
+            expected=parents,
+        )
+        del reader, parents
+        _send(
+            out,
+            {
+                "binding": frame["binding"],
+                "reader_started_ns": began,
+                "reader_ended_ns": time_ns(),
+                "output": output,
+                "failed": failed,
+                "elapsed_ns": monotonic_ns() - received,
+                "receive_ns": received - start,
+                "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            },
+        )
+
+
+class Channel:
+    """One authenticated, nonblocking reader stream with one outstanding return.
+
+    The remote command is a signed private launcher with a pinned host and
+    forced command. It owns transport credentials. The model-free endpoint sees
+    only stdin and stdout. Local readers use an independent interpreter.
+    """
+
+    def __init__(self, epoll, spec, code):
+        self.spec = spec
+        self.epoll = epoll
+        self.config = {k: spec[k] for k in ("boot", "cpu", "memory")} | {"code": code}
+        env = _ENV | {
+            k: os.environ[k]
+            for k in ("PYTHONPATH", "AAI_SCAN_MANIFEST", "AAI_SCAN_SHA256", "PATH")
+            if k in os.environ
+        }
+        argv = spec.get(
+            "command", [sys.executable, "-B", "-m", "aai.fleet.verification"]
+        )
+        require(
+            isinstance(argv, list) and Path(argv[0]).is_absolute(), "reader command"
+        )
+        self.child = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            close_fds=True,
+        )
+        self.send = self.child.stdin.fileno()
+        self.recv = self.child.stdout.fileno()
+        self.ready = None
+        self.index = {}
+        self.claims = {}
+        self.token = None
+        self.data = bytearray()
+        self.pending = []
+        try:
+            # Larger pipes reduce dispatch wakeups during cold transfers.
+            import fcntl
+
+            try:
+                fcntl.fcntl(self.send, fcntl.F_SETPIPE_SZ, 1 << 20)
+            except OSError:
+                pass
+            os.set_blocking(self.send, False)
+            os.set_blocking(self.recv, False)
+            epoll.register(self.recv, select.EPOLLIN)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        for stream in (self.child.stdin, self.child.stdout):
+            if not stream.closed:
+                try:
+                    self.epoll.unregister(stream.fileno())
+                except (OSError, KeyError):
+                    pass
+                stream.close()
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.wait()
+        self.pending.clear()
+
+    def submit(self, c, grant, scope, reader, rejected, parents, snapshot, until):
+        stamps, histories, key = snapshot
+        self.submitted = monotonic_ns()
+        self.sent = self.reused = self.received = 0
+        self.until = until
+        self.token, self.scope = grant["token"], scope
+        task = grant["task"]
+        blobs, index, sizes = {}, {}, {}
+
+        def add(source, create):
+            if source in self.index:
+                pin, size = self.index[source]
+                self.reused += size
+            else:
+                raw = create()
+                pin, size = sha256(raw).hexdigest(), len(raw)
+                blobs[pin] = raw
+            index[source] = (pin, size)
+            sizes[pin] = size
+            return pin
+
+        def immutable(rows):
+            return {
+                name: add(("body", sha256(raw).digest()), lambda raw=raw: raw)
+                for name, raw in rows.items()
+            }
+
+        original = {
+            k: rec
+            for k, rec in getattr(reader, "original", {}).items()
+            if k in histories
+        }
+        records = {k: reader.transition["bridge"]["records"][k] for k in original}
+        meta = {
+            "scope": scope,
+            "nonce": secrets.token_hex(16),
+            "token": self.token,
+            "until": until,
+            "task": task,
+            "namespace": c.ns,
+            "admission": grant["admission"],
+            "version": reader.version,
+            "original": original,
+            "records": records,
+            "rejected": {str(k): v for k, v in rejected.items()},
+            "projection": add(
+                ("projection", reader.case.key), lambda: _physical_projection(reader)
+            ),
+            "parents": immutable(parents),
+            "histories": immutable(histories),
+            "files": {
+                path: add(
+                    (path, stamp, key),
+                    lambda path=path, stamp=stamp: _copy(c, [(path, stamp)])[path],
+                )
+                for path, stamp in stamps
+                if stamp is not None
+            },
+            "sizes": sizes,
+        }
+        # Bind every claimed output to the content hash of the exact native
+        # packet authenticated by this writer, including a reused prefix.
+        hashes = {}
+        for wire in meta["files"].values():
+            hashes[wire] = (
+                blobs[wire][:32].hex() if wire in blobs else self.claims[wire]
+            )
+        self.claims = hashes
+        unit = c.units[task["unit"]]
+        self.expected = {}
+        for group in task["groups"]:
+            path = str(c.journal.path(unit, group).relative_to(c.journal.base))
+            if path in meta["files"]:
+                self.expected[group] = hashes[meta["files"][path]]
+        self.binding = digest(meta)
+        header = (
+            encode({"meta": meta, "binding": self.binding, "send": list(blobs)}) + b"\n"
+        )
+        self.index = index
+        self.pending = [memoryview(b) for b in [header, *blobs.values()][::-1]]
+        self.held = sum(map(len, self.pending))
+        if self.ready is None:
+            self.pending.append(memoryview(encode(self.config) + b"\n"))
+        self.epoll.register(self.send, select.EPOLLOUT)
+        self.submission = None
+
+    def poll(self):
+        """Bound each pump so large snapshots cannot starve the writer."""
+        for _ in range(32):
+            try:
+                if self.pending and (self.ready is not None or not self.sent):
+                    view = self.pending[-1]
+                    n = os.write(self.send, view[:65536])
+                    self.sent += n
+                    if n == len(view):
+                        self.pending.pop()
+                    else:
+                        self.pending[-1] = view[n:]
+                    if not self.pending or self.ready is None:
+                        self.epoll.unregister(self.send)
+                    continue
+                chunk = os.read(self.recv, 65536)
+            except BlockingIOError:
+                break
+            if not chunk:
+                raise BrokenPipeError("reader exited")
+            self.received += len(chunk)
+            self.data.extend(chunk)
+            require(len(self.data) <= _RESULT_LIMIT + 1, "oversize response")
+            if self.data.endswith(b"\n"):
+                from ..evidence import unique
+
+                row = json.loads(self.data, object_pairs_hook=unique)
+                require(type(row) is dict, "malformed reader response")
+                self.data.clear()
+                if self.ready is None:
+                    if row.get("ready") != digest(self.config):
+                        raise PermissionError(
+                            row.get("fault", "reader isolation or release mismatch")
+                        )
+                    self.ready = row["pid"]
+                    self.epoll.register(self.send, select.EPOLLOUT)
+                    continue
+                require(
+                    not self.pending
+                    and row["binding"] == self.binding
+                    and isinstance(row["output"], dict)
+                    and isinstance(row["failed"], dict)
+                    and all(
+                        type(row[k]) is int and row[k] >= 0
+                        for k in (
+                            "reader_started_ns",
+                            "reader_ended_ns",
+                            "elapsed_ns",
+                            "receive_ns",
+                            "peak_kib",
+                        )
+                    ),
+                    "stale verification result",
+                )
+                return row
+        return None
+
+
+if __name__ == "__main__":
+    _serve(sys.stdin.buffer, sys.stdout.buffer)

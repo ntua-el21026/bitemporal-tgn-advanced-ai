@@ -107,7 +107,8 @@ def validate(folder, doc, *, live):
         cap = policy._capacity(folder, permit, proof, time_ns())
         fields(doc, resources=cap)
         require(
-            policy._lanes(permit, proof, cap) == budget.approved(folder, "lanes"),
+            policy._lanes(permit, proof, cap, folder=folder)
+            == budget.approved(folder, "lanes"),
             "unapproved operating placement",
         )
         require(
@@ -132,9 +133,22 @@ def load(root):
     return validate(folder, doc, live=False)
 
 
-def reader(root, study, case, journal, *, readonly=False, doc=None):
+def reader(root, study, case, journal, *, readonly=False, doc=None, package=None):
+    direct, imported = Worker, bridge.BridgeWorker
+    if package is not None:
+        from .resident import Resident, ResidentBridge
+
+        require(not readonly, "independent readers cannot use producer caches")
+        direct, imported = Resident, ResidentBridge
+
+    def owner(cls, *args, **kwargs):
+        worker = cls(*args, **kwargs)
+        if package is not None:
+            worker.package = package
+        return worker
+
     if journal.namespace != "production":
-        return Worker(study, case, journal, readonly=readonly)
+        return owner(direct, study, case, journal, readonly=readonly)
     if doc is None:
         doc = load(root)
     member = f"{case.dataset}/{case.model}/{case.seed}"
@@ -144,7 +158,8 @@ def reader(root, study, case, journal, *, readonly=False, doc=None):
             if readonly
             else case.decision
         )
-        return bridge.BridgeWorker(
+        return owner(
+            imported,
             study,
             case,
             journal,
@@ -154,7 +169,7 @@ def reader(root, study, case, journal, *, readonly=False, doc=None):
             readonly=readonly,
             transition=doc,
         )
-    return Worker(study, case, journal, readonly=readonly)
+    return owner(direct, study, case, journal, readonly=readonly)
 
 
 def transfer(root, job, grant, source, target):
@@ -206,7 +221,50 @@ def check(controller):
         controller.continuation = doc
 
 
-def _inputs(archive, target, prior):
+def _prepared(journal, context):
+    """Only locally authenticated results of both scientific readers are reusable."""
+    folder = transport.secure(journal.base / "verified-imports", journal.base)
+    selected = {}
+    for path in folder.glob("*.json"):
+        item = transport.receive(path, journal.secret)
+        fields(item, schema="aai-import-readback-v1")
+        key = item["record"]["key"]
+        require(path.stem == digest(key), "misplaced import record")
+        if item["context"] == context:
+            selected[key] = item
+    return selected
+
+
+def _proof(owner, key, saved, seed, context):
+    record = owner.original[key]
+    unit = owner.units[key]
+    if (
+        saved is None
+        or saved["context"] != context
+        or saved["record"] != record
+        or saved["seed"] != seed
+        or saved["admission"] != owner.case.key
+        or saved["version"] != owner.version
+    ):
+        return None
+    require(
+        record["parents"] == {p: owner.original[p]["seal"] for p in unit.parents},
+        "changed inherited parents",
+    )
+    expected = digest(
+        [
+            "aai-verified-import-v2",
+            digest(record),
+            owner.case.key,
+            owner.version,
+            record["seal"],
+        ]
+    )
+    require(saved["proof"] == expected, "changed import proof")
+    return expected
+
+
+def _inputs(archive, target, prior, context, prepared, *, subset=False):
     """One member at a time under the successor's sealed numerical identities."""
     journal = Journal(target, "production")
     study = read_design()
@@ -217,6 +275,8 @@ def _inputs(archive, target, prior):
     members = {r["member"] for r in prior["comparison"].values()}
     for ident in study.roster("diagnosis"):
         member = "/".join(map(str, ident))
+        if subset and member not in members:
+            continue
         if not admission.decision_path(target, ident).exists():
             require(member not in members, "unqualified accepted member")
             continue
@@ -236,14 +296,41 @@ def _inputs(archive, target, prior):
                 previous_clock=prior["clock"],
             )
             cache = {}
+            seed = owner.journal.previous.observed[owner.projection].hex()
             for key, record in owner.original.items():
                 unit = owner.units[key]
                 require(
                     record["complete"] or unit.family == "isolated",
                     "finish continuous history under the original producer",
                 )
-                owner.read(unit, cache, partial=not record["complete"])
-                proofs[key] = owner.proofs[key]
+                # A partially staged import must repeat every duplicate and
+                # mixed-sibling check against the current destination journal.
+                staged = journal.folder(unit).exists()
+                proof = (
+                    None
+                    if staged
+                    else _proof(owner, key, prepared.get(key), seed, context)
+                )
+                if proof is None:
+                    owner.read(unit, cache, partial=not record["complete"])
+                    proof = owner.proofs[key]
+                    # New or extended isolated siblings supersede only the cached
+                    # comparison. Every original group and attempt remains intact.
+                    path = journal.base / "verified-imports" / (digest(key) + ".json")
+                    transport.send(
+                        transport.secure(path, journal.base),
+                        journal.secret,
+                        {
+                            "schema": "aai-import-readback-v1",
+                            "context": context,
+                            "seed": seed,
+                            "record": record,
+                            "admission": case.key,
+                            "version": owner.version,
+                            "proof": proof,
+                        },
+                    )
+                proofs[key] = proof
         else:
             owner = Worker(study, case, journal, readonly=True)
         versions[member] = owner.version
@@ -259,19 +346,59 @@ def _inputs(archive, target, prior):
     }
 
 
+def _review(archive, target, source, pin, timeout, *, anchor=None, selected=None):
+    permit = _linked(target, archive)
+    context = digest([pin, permit, authority.recorded(target)])
+    prepared = _prepared(Journal(target, "production"), context)
+    prior = legacy.predecessor(
+        archive,
+        source,
+        pin,
+        timeout,
+        compare=True,
+        prepared=prepared,
+        selected=selected,
+    )
+    if selected is None:
+        require(anchor == digest(prior["tables"]), "unrecognized predecessor ledger")
+    else:
+        require(set(prior["comparison"]) == set(selected), "incomplete closed subset")
+    imports = _inputs(
+        archive, target, prior, context, prepared, subset=selected is not None
+    )
+    return permit, prior, imports
+
+
+def precompute(archive, target, source, pin, timeout, done):
+    """Inspect an independently retained map of closed controls and originals.
+
+    This produces no placement or authority. The paused full ledger, actual
+    dependency bytes and all memberships are reconciled afresh at transition.
+    """
+    require(done, "empty background review")
+    campaign.require_clock(target)
+    _, _, imports = _review(archive, target, source, pin, timeout, selected=done)
+    return imports
+
+
 def proposal(archive, target, source, pin, timeout, anchor):
     """Produce the exact unsigned transition from a separately retained position."""
     pins(pin, anchor)
-    permit = _linked(target, archive)
-    prior = legacy.predecessor(archive, source, pin, timeout, compare=True)
-    require(anchor == digest(prior["tables"]), "unrecognized predecessor ledger")
+    permit, prior, imports = _review(
+        archive, target, source, pin, timeout, anchor=anchor
+    )
+    doc = _statement(target, permit, prior, imports, pin, anchor)
+    return validate(target / "fleet", doc, live=True)
+
+
+def _statement(target, permit, prior, imports, pin, anchor):
     cap = budget.approved(target / "fleet", "capacity")
-    doc = {
+    return {
         "namespace": "production",
         "run": permit["run"],
         "code": permit["code"],
         "prior": prior,
-        "bridge": _inputs(archive, target, prior),
+        "bridge": imports,
         "resources": cap,
         "predecessor_source": pin,
         "anchor": anchor,
@@ -280,7 +407,6 @@ def proposal(archive, target, source, pin, timeout, anchor):
         "paid": False,
         "purpose": "n03-transition-v2",
     }
-    return validate(target / "fleet", doc, live=True)
 
 
 def _import(archive, target, doc):
@@ -384,16 +510,28 @@ def install(archive, previous, target, source, timeout, authorization, anchor):
         pending = folder / ("switch-" + identity + ".sqlite")
         with closing(sqlite3.connect(old)) as db:
             if not pending.exists():
+                validate(folder, doc, live=True)
+                # Requalify only changed inputs. Both controller histories, all
+                # packet MACs, current admissions and the independent anchor
+                # remain mandatory even after a complete background review.
+                approval, prior, imports = _review(
+                    archive,
+                    target,
+                    source,
+                    doc["predecessor_source"],
+                    timeout,
+                    anchor=anchor,
+                )
                 require(
-                    proposal(
-                        archive,
+                    doc
+                    == _statement(
                         target,
-                        source,
+                        approval,
+                        prior,
+                        imports,
                         doc["predecessor_source"],
-                        timeout,
                         anchor,
-                    )
-                    == doc,
+                    ),
                     "unverified proposal",
                 )
                 _import(archive, target, doc)

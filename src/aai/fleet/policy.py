@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import time_ns
 
-from .. import admission, campaign, sealed
+from .. import campaign, sealed
 from ..design import require
 from ..evidence import read, unique
 from ..journal import Journal, atomic, encode, private_dir
@@ -35,9 +35,12 @@ def _binding(folder, permit, clock):
 
 
 def preparer(permit, proof):
+    from .requalification import supplemental
+
     name = authority.role(permit, "preparer")
     h = permit["hosts"][name]
     return authority.binding(permit) | {
+        **supplemental(permit, proof),
         "purpose": "preparation",
         "provider": "google",
         "role": "cpu",
@@ -73,14 +76,26 @@ def _capacity(folder, permit, proof, now):
 
 def check_slots(permit, proof, slots):
     prep = preparer(permit, proof)
-    preparation._separate(prep, slots)
+    preparation._separate(
+        prep, slots, partition=permit["hosts"][authority.role(permit, "preparer")]
+    )
     for lane, s in slots.items():
         name = s["host_id"]
         h = permit["hosts"][name]
-        fields(h, role="worker")
+        if name != authority.role(permit, "preparer"):
+            fields(h, role="worker")
+        else:
+            fields(h, role="preparer", sizing=False)
+            require(s["until_ns"] <= h["worker_until_ns"], "outside worker partition")
         if "google_controller" in permit:
             fields(s, provider="google")
         fields(s, boot=proof["boots"][name], held=False)
+        if "cpu_cores" in h:
+            require(
+                s["core"] == h["cpu_cores"][str(s["cpu"])]
+                and ("worker_cpus" not in h or s["cpu"] in h["worker_cpus"]),
+                "unapproved processor partition",
+            )
         require(
             lane.isidentifier()
             and s["runtime"] in h["runtimes"]
@@ -98,10 +113,15 @@ def check_slots(permit, proof, slots):
         )
 
 
-def _lanes(permit, proof, cap):
+def _lanes(permit, proof, cap, *, folder=None):
     slots = cap["slots"]
-    check_slots(permit, proof, slots)
-    authority.storage_limits(permit, proof, cap["storage"])
+    # Enrollment adds execution scope without changing the research clock's
+    # original activation or re-signing existing admission evidence.
+    hosts, inventory = permit, proof
+    if folder is not None and "standing" in cap and authority._extended(folder):
+        hosts, inventory = authority._extension(folder, permit, proof)
+    check_slots(hosts, inventory, slots)
+    authority.storage_limits(hosts, inventory, cap["storage"])
     require(
         all(
             cap["issued_ns"] < s["until_ns"]
@@ -128,7 +148,13 @@ def _lanes(permit, proof, cap):
         from . import standing
 
         standing.configuration(cap, permit)
+        standing.readers(cap, hosts, inventory)
         extra["standing"] = digest(cap["standing"])
+        if "enrollment" in inventory:
+            fields(cap, enrollment=inventory["enrollment"])
+            extra["enrollment"] = inventory["enrollment"]
+        else:
+            require("enrollment" not in cap, "missing signed enrollment")
     return authority.binding(permit) | {
         **extra,
         "purpose": "lanes",
@@ -205,6 +231,15 @@ def _earliest(now, work, collection, transfer, close, windows):
     return start
 
 
+def _delivery_open(now, work, transfer, close, windows):
+    """Standing grants share a bounded inbox, but delivery cannot preempt collection."""
+    start = now
+    for left, right in windows:
+        if start < right and left < start + (transfer or work - close):
+            start = right
+    return start
+
+
 def _continuation(cut):
     require(
         not cut["failed"] and not cut["intrinsic"],
@@ -218,15 +253,17 @@ def timing(c, now, free):
         from . import standing
 
         cut = standing.cut(c)
+        blocked = set(cut["failed"])
+        last = None
     else:
         cut = c.cut()
-    _continuation(cut)
-    last = c.db.execute(
-        "select cut,state,until_ns,sequence from requests order by sequence desc limit 1"
-    ).fetchone()
+        _continuation(cut)
+        blocked = set()
+        last = c.db.execute(
+            "select cut,state,until_ns,sequence from requests order by sequence desc limit 1"
+        ).fetchone()
     if (
         last
-        and not getattr(c, "standing", None)
         and last["state"] in ("pending", "approved")
         and last["until_ns"] > now
         and last["cut"] == digest(cut)
@@ -267,10 +304,18 @@ def timing(c, now, free):
     profiles = {}
 
     def reason(task, slot):
+        if blocked and (
+            task["key"] in blocked or blocked.intersection(task["parents"])
+        ):
+            return "failed task or dependency"
         profile = task["profile"]
         if profile not in profiles:
             work, collection, transfer = _limits(cap, permit, profile)
-            start = _earliest(now, work, collection, transfer, close, windows)
+            start = (
+                _delivery_open(now, work, transfer, close, windows)
+                if getattr(c, "standing", None)
+                else _earliest(now, work, collection, transfer, close, windows)
+            )
             profiles[profile] = start, start + work + collection + close
         start, end = profiles[profile]
         if end >= min(horizon, slot["until_ns"]):
@@ -283,29 +328,50 @@ def timing(c, now, free):
     return reason
 
 
-def choose(offers, slots, cut, cap, permit, jobs, now, horizon):
+def choose(offers, slots, cut, cap, permit, jobs, now, horizon, *, capture=False):
     """Select a finite subset with serial dispatch ahead of all due collections."""
-    _continuation(cut)
+    if not capture:
+        _continuation(cut)
+    blocked = set(cut["failed"])
     close = cap["overheads"]["close"]["observed_ns"]
     occupied = _windows(cut)
     windows = occupied.copy()
     wave, seen, retries = {}, set(), []
     cursor = now
-    for lane, key in sorted(offers.items()):
+    if capture:
+        require(
+            cap["pricing"] == "diagnosis"
+            and "standing" in cap
+            and not cut["assessment"]
+            and not cut["intrinsic"]
+            and len(offers) == len(set(offers.values()))
+            and all(not jobs[k]["exclusive"] for k in offers.values()),
+            "invalid capture scope",
+        )
+    for lane, key in offers.items() if capture else sorted(offers.items()):
+        if blocked and (key in blocked or blocked.intersection(jobs[key]["parents"])):
+            continue
         profile = jobs[key]["profile"]
         if profile in seen and (cap["pricing"] == "bounded" or cut["assessment"]):
             continue
         work, collection, transfer = _limits(cap, permit, profile)
         limit = min(horizon, slots[lane]["until_ns"], cap["expires_ns"])
-        start = _earliest(now, work, collection, transfer, close, occupied)
+        start = (
+            _delivery_open(now, work, transfer, close, occupied)
+            if capture
+            else _earliest(now, work, collection, transfer, close, occupied)
+        )
         if start + work + collection + close >= limit:
             continue
         if start > now:
             retries.append(start)
             continue
         stop = now + work
+        # A standing offer is conditional. The writer reserves one actual
+        # transfer at a time, checking its measured ceiling and every pending
+        # collection again on opening. Equal predicted returns may coexist.
         finish = cursor + transfer if transfer else stop - close
-        if (
+        if not capture and (
             cursor >= finish
             or finish > stop - close
             or any(
@@ -546,7 +612,7 @@ def decide(folder, database, permit, jobs, frame, now, *, prior=None):
         )
         return preparer(permit, proof)
     cap = _capacity(folder, permit, proof, now)
-    lanes = _lanes(permit, proof, cap)
+    lanes = _lanes(permit, proof, cap, folder=folder)
     if purpose == "lanes":
         return lanes
     authority.controller_ledger(permit, database)
@@ -785,6 +851,8 @@ def _call(permit, frame):
 
 
 def _admissions(root, slots, clock, journal, selected=None):
+    from .standing import member_path
+
     result = {}
     seen = {}
     for s in slots.values():
@@ -797,7 +865,7 @@ def _admissions(root, slots, clock, journal, selected=None):
             seen[member] = runtime
             ds, model, seed = member.split("/")
             ident = (ds, model, int(seed))
-            decision = read(admission.decision_path(root, ident))
+            decision = read(member_path(root, member))
             fields(
                 decision,
                 member=list(ident),
@@ -927,7 +995,7 @@ def authorize(root, purpose, model=None, stratum=None):
         expected = preparer(permit, proof)
     else:
         _, cap = current(folder, clock, before)
-        expected = _lanes(permit, proof, cap)
+        expected = _lanes(permit, proof, cap, folder=folder)
         if purpose == "lanes":
             margin = cap["approval_slower_ppm"]
             require(budget.natural(margin) and margin > 10**6, "approval margin")
@@ -968,14 +1036,30 @@ def authorize(root, purpose, model=None, stratum=None):
             budget.approved(folder, "capacity") == cap, "capacity changed during review"
         )
     if purpose == "lanes":
-        # Refresh only while drained. Preserve each prior signed placement.
+        # Keep each granted generation bound to its original signed placement.
         db = folder / "control.sqlite"
         if db.exists():
             with readonly(db, expected, graph.compile_plan()) as c:
-                require(
-                    c.row()["mode"] == "paused" and not c.cut()["running"],
-                    "drain before replacement",
-                )
+                if "standing" in cap:
+                    from . import standing
+
+                    auth = standing.load(folder, expected)
+                    for (raw_grant,) in c.db.execute(
+                        "select grant from attempts where ended is null"
+                    ):
+                        standing.retain(folder, expected, auth, json.loads(raw_grant))
+                else:
+                    require(
+                        c.row()["mode"] == "paused" and not c.cut()["running"],
+                        "drain before replacement",
+                    )
+        if "standing" in cap:
+            # An additive enrollment changes the policy envelope. Retain the
+            # original signed scope for every already issued owner.
+            trust = folder / "placements" / (digest(doc) + ".trust")
+            for item in authority.chain(folder):
+                transport.put(trust / item, (folder / item).read_bytes())
+            authority.verify(trust, "lanes", raw, sig)
         for suffix, payload in ((".json", raw), (".sig", sig)):
             transport.put(folder / "placements" / (digest(doc) + suffix), payload)
             atomic(folder / (name + suffix), payload)

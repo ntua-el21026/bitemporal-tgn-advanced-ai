@@ -2,7 +2,7 @@
 
 from bisect import bisect_left
 from collections import Counter
-from functools import lru_cache
+from functools import cache, lru_cache
 from itertools import groupby
 
 from ..design import read_design, require
@@ -397,3 +397,80 @@ def place(ready, free, busy, at, *, opening=False, timing=None):
         for name in free
         if name not in grants
     }
+
+
+class DiagnosticIndex:
+    """Immutable placement edges and downstream service paths for a signed N03 capacity."""
+
+    def __init__(self, jobs, cap):
+        self.edges = {}
+        for lane, slot in cap["slots"].items():
+            for key in slot["allowed"]:
+                self.edges.setdefault(key, []).append(lane)
+        children = {}
+        for key, task in jobs.items():
+            if not task["exclusive"]:
+                for parent in task["parents"]:
+                    children.setdefault(parent, []).append(key)
+
+        self.children = children
+
+        @cache
+        def path(key):
+            task = jobs[key]
+            terms = cap["windows"].get(task["profile"])
+            # Use the graph's event-based priority for still unpriced descendants.
+            own = terms["work_ns"] if terms else task["critical"] * 10**6
+            return own + max((path(k) for k in children.get(key, ())), default=0)
+
+        self.order = {
+            k: (len(lanes), -len(children.get(k, ())), -path(k))
+            for k, lanes in self.edges.items()
+        }
+
+    def match(self, jobs, ready, free, timing):
+        """Maximize occupied partitions. A move can never evict a preferred task."""
+        eligible = {}
+        placements = {}
+        priority = {}
+        siblings = {s["siblings"] for s in free.values() if "siblings" in s}
+
+        def rank(k):
+            width, unlock, cost = self.order[k]
+            # Promote age in the same units as service. Class scarcity and
+            # dependency fan-out do not depend on the names of free lanes.
+            reuse = (jobs[k]["unit"], jobs[k]["profile"]) in siblings
+            return width, unlock, not reuse, ready[k] + cost, ready[k], k
+
+        def augment(k, visited):
+            def preference(lane):
+                return (
+                    lane in placements,
+                    free[lane].get("siblings") != (jobs[k]["unit"], jobs[k]["profile"]),
+                    free[lane].get("resident") != jobs[k]["member"],
+                    lane,
+                )
+
+            for lane in sorted(eligible[k], key=preference):
+                if lane in visited:
+                    continue
+                visited.add(lane)
+                if lane not in placements or augment(placements[lane], visited):
+                    placements[lane] = k
+                    return True
+            return False
+
+        for key in sorted(ready.keys() & self.edges.keys(), key=rank):
+            if len(placements) == len(free):
+                break
+            task = jobs[key]
+            targets = [
+                lane
+                for lane in self.edges[key]
+                if lane in free and not timing(task, free[lane])
+            ]
+            if targets:
+                eligible[key] = targets
+                priority[key] = rank(key)
+                augment(key, set())
+        return dict(sorted(placements.items(), key=lambda pair: priority[pair[1]]))

@@ -33,7 +33,7 @@ def _read(c, name):
         return json.loads(body)
 
 
-def _initialize(c):
+def _initialize(c, report):
     c.db.execute("""create table if not exists allocation
                     (id text primary key, body blob not null, mac blob not null)""")
     if _read(c, "installation"):
@@ -47,14 +47,16 @@ def _initialize(c):
     c.db.execute("drop index one_live")
     c.db.execute("""create unique index one_live on attempts(lane)
                     where ended is null and status!='captured'""")
-    c.db.execute("""create table captures(token text primary key, size integer not null,
+    c.db.execute("""create table if not exists captures(token text primary key, size integer not null,
                        body blob not null, mac blob not null)""")
+    c.db.execute("""create index if not exists allocation_gap on attempts(lane,ended)
+                 where ended is not null and json_extract(cast(receipt as text),'$.allocation') is null""")
     _write(
         c,
         "installation",
         {
             "at": time_ns(),
-            "controller": storage.sample(c.root),
+            "controller": report,
             "through": c.db.execute(
                 "select coalesce(max(rowid),0) from attempts"
             ).fetchone()[0],
@@ -62,18 +64,8 @@ def _initialize(c):
     )
 
 
-def _settle(c):
+def _settle(c, report, rows):
     """Replay the gap after a crash between disposition and settlement."""
-    cut = _read(c, "installation")["through"]
-    rows = c.db.execute(
-        """select a.* from attempts a left join allocation p
-            on p.id=a.token where a.rowid>? and a.ended is not null and p.id is null
-            order by a.ended""",
-        (cut,),
-    ).fetchall()
-    if not rows:
-        return
-    report = storage.sample(c.root)
     for row in rows:
         grant = json.loads(row["grant"])
         receipt = json.loads(row["receipt"] or "null") or {}
@@ -124,9 +116,57 @@ def _settle(c):
 
 
 def settle(c):
+    # The single dispatcher owns the files. A restart repeats only the gap.
+    require(not c.db.in_transaction, "inventory under writer lock")
+    cut = _read(c, "installation")["through"]
+    rows = c.db.execute(
+        """select a.* from attempts a left join allocation p
+            on p.id=a.token where a.rowid>? and a.ended is not null and p.id is null
+            order by a.ended""",
+        (cut,),
+    ).fetchall()
+    if not rows:
+        return
+    report = storage.sample(c.root)
     with c.db:
         c.db.execute("begin immediate")
-        _settle(c)
+        _settle(c, report, rows)
+
+
+def _sidecars(c):
+    return sum(
+        p.stat().st_blocks * 512
+        for p in (
+            c.folder / ("control.sqlite" + suffix)
+            for suffix in ("", "-journal", "-wal", "-shm")
+        )
+        if p.is_file()
+    )
+
+
+def prepare(c, grant):
+    """Sample before the generation claim. Reuse a cut only within one issue wave."""
+    require(not c.db.in_transaction, "inventory under writer lock")
+    prior = getattr(c, "_volume_cut", None)
+    if prior is None:
+        baseline = _sidecars(c)
+        local = storage.sample(c.root)
+        c._volume_cut = local, baseline
+    else:
+        local, baseline = prior
+    # Dispatch writes to the remote mailbox. Locally, count ledger growth
+    # across earlier claims and sidecars. Keep the floor for transaction overlap.
+    local = local | {
+        "allocated": local["allocated"] + max(0, _sidecars(c) - baseline),
+        "free": storage.available(c.root),
+    }
+    boot = grant["boot"]
+    reports = {
+        k: _worker(c, k, k == grant["lane"])
+        for k, s in c.slots.items()
+        if s["boot"] == boot
+    }
+    return local, reports
 
 
 def _worker(c, name, current):
@@ -157,15 +197,20 @@ def _worker(c, name, current):
     return lane
 
 
-def _measure(c, grant):
+def _measure(c, grant, local, report):
     boot = grant["boot"]
     cfg = c.standing
     names = [k for k, s in c.slots.items() if s["boot"] == boot]
-    local = storage.sample(c.root)
     external = cfg["outside"]
     # Roots are disjoint private lane exports. Cache aliases inside a lane
     # are counted by (device,inode) during the native worker scan.
-    report = {k: _worker(c, k, k == grant["lane"]) for k in names}
+    require(set(report) == set(names), "changed storage placement")
+    if (
+        not 0
+        <= time_ns() - report[grant["lane"]]["at"]
+        < c.slots[grant["lane"]]["lease_ns"]
+    ):
+        raise CapacityHeld("worker report expired during claim")
     observed = {k: record["allocation"] for k, record in report.items()}
     tail = 0
     for name in names:
@@ -220,19 +265,19 @@ def _measure(c, grant):
     return volumes, observed
 
 
-def reserve(c, grant):
+def reserve(c, grant, prepared):
     """Call in the same IMMEDIATE transaction as the generation CAS."""
     require(
         c.db.in_transaction and not grant["task"]["exclusive"], "physical issue scope"
     )
-    _initialize(c)
-    _settle(c)
+    _initialize(c, prepared[0])
     terms = c.standing
     capacity = terms["capacity"]
     limits = capacity["storage"]
     charge = storage.charge(c.slots[grant["lane"]], grant["task"])
     require(grant.get("charge", charge) == charge, "assignment charge changed")
-    volumes, observed = _measure(c, grant)
+    volumes, observed = _measure(c, grant, *prepared)
+    volumes["controller"]["free"] = storage.available(c.root)
     live = []
     # Captures have no remaining worker writes or staging. The primary files
     # are in this measurement and the reserved floor protects SQLite closure.

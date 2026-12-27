@@ -102,7 +102,7 @@ class Rows:
     def __len__(self):
         return self.record["count"]
 
-    def __iter__(self):
+    def _links(self):
         parent = _EMPTY
         size = 0
         for i in range(len(self)):
@@ -112,14 +112,41 @@ class Rows:
             )
             parent = sha256(data).digest()
             size += 32 + len(data)
-            yield json.loads(
-                zlib.decompress(data[_HEAD.size :]), object_pairs_hook=unique
-            )
+            yield parent, data
         require(
             parent.hex() == self.record["tail"]
             and size == self.record["journal_bytes"],
             "incomplete or changed evidence chain",
         )
+
+    def authenticate(self):
+        """Recheck every signed link and the descriptor before reusing a result."""
+        for _ in self._links():
+            pass
+
+    @staticmethod
+    def _decode(data):
+        return json.loads(zlib.decompress(data[_HEAD.size :]), object_pairs_hook=unique)
+
+    def __iter__(self):
+        for _, data in self._links():
+            yield self._decode(data)
+
+    def reference_words(self, cache):
+        """Immutable comparison keys only. Every pass authenticates the whole chain."""
+        from ..lineage import digest
+
+        for link, data in self._links():
+            words = cache.get(link)
+            if words is None:
+                row = self._decode(data)
+                words = digest(
+                    [row[k] for k in ("tick", "index", "positions", "state", "answers")]
+                )
+                if len(cache) >= 8192:
+                    cache.popitem(last=False)
+                cache[link] = words
+            yield words
 
 
 def open_rows(store, key, record):

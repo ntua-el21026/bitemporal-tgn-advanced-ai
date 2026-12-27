@@ -138,17 +138,44 @@ def scale(n, record, slow):
     return (n * (record["slower_ppm"] if slow else 1000000) + 999999) // 1000000
 
 
+def chunk(t, slot, accepted):
+    """Stop at a restart anchor within the approved ceiling or finish the suffix."""
+    width = slot.get("chunk")
+    if (
+        not width
+        or not slot.get("align_restart")
+        or t["exclusive"]
+        or t["family"] in ("catalog", "intervention", "isolated")
+    ):
+        return width
+    from ..restart import PERIOD
+
+    require(
+        type(accepted) is int and 0 <= accepted < len(t["groups"]),
+        "invalid accepted prefix",
+    )
+    if accepted + width >= len(t["groups"]):
+        return len(t["groups"]) - accepted
+    # Position zero is a checkpoint. Only shorten a grant if a new
+    # checkpoint is reachable, including after an interrupted return.
+    aligned = width - (accepted + width - 1) % PERIOD
+    return aligned if aligned > 0 else width
+
+
 def segments(t, slot, remaining):
     """The child batch already is a restart unit. Split only sequential decisions."""
-    width = (
-        slot.get("chunk")
-        if not t["exclusive"]
-        and t["family"] not in ("catalog", "intervention", "isolated")
-        else None
-    )
-    width = width or len(remaining)
-    for i in range(0, len(remaining), width):
-        yield remaining[i : i + width]
+    if t["exclusive"] or t["family"] in ("catalog", "intervention", "isolated"):
+        if remaining:
+            yield remaining
+        return
+    accepted = len(t["groups"]) - len(remaining)
+    if slot.get("align_restart"):
+        require(t["groups"][accepted:] == remaining, "noncontiguous prefix")
+    start = 0
+    while start < len(remaining):
+        width = chunk(t, slot, accepted + start) or len(remaining)
+        yield remaining[start : start + width]
+        start += width
 
 
 def route(task, slot, groups):

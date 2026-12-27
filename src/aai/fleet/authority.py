@@ -36,7 +36,104 @@ def single(folder):
 
 
 def chain(folder):
-    return CHAIN if single(folder) else ("reviewer.pem",)
+    if not single(folder):
+        return ("reviewer.pem",)
+    return CHAIN + (("enrollment.json", "enrollment.sig") if _extended(folder) else ())
+
+
+def _extended(folder):
+    files = [folder / ("enrollment." + suffix) for suffix in ("json", "sig")]
+    require(
+        all(p.exists() for p in files) == any(p.exists() for p in files),
+        "partial enrollment",
+    )
+    return files[0].exists()
+
+
+def _extension(folder, permit, proof):
+    """Expand only N03 execution roles, retaining the original clock and proof."""
+    from . import budget
+
+    raw = (folder / "enrollment.json").read_bytes()
+    operator, delegate = ((folder / k).read_bytes() for k in CHAIN[:2])
+    budget.verify_bytes(operator, raw, (folder / "enrollment.sig").read_bytes())
+    doc = json.loads(raw, object_pairs_hook=unique)
+    fields(
+        doc,
+        purpose="n03-enrollment",
+        **binding(permit),
+        prior=digest(proof),
+        clock=proof["clock"],
+        approved=True,
+        paid=False,
+    )
+    check_clock(proof["clock"], permit)
+    require(
+        "continuation" in permit
+        and permit["from_ns"] <= doc["issued_ns"] < permit["hard_ns"],
+        "invalid enrollment window",
+    )
+    hosts = permit["hosts"].copy()
+    new = doc["workers"]
+    require(
+        not hosts.keys() & new.keys() and new.keys() == doc["boots"].keys(),
+        "replacement or incomplete enrollment",
+    )
+    for h in new.values():
+        fields(h, role="worker")
+        require(doc["issued_ns"] < h["until_ns"], "expired enrollment")
+    hosts.update(new)
+    for identity, partition in doc["partitions"].items():
+        h = hosts[identity]
+        prep = h["role"] == "preparer"
+        allowed = {"worker_cpus", "cpu_cores", "reader_cpus"}
+        if prep:
+            allowed |= {"preparer_cpus", "worker_until_ns", "sizing"}
+            fields(partition, sizing=False)
+            require(
+                doc["issued_ns"] < partition["worker_until_ns"] <= h["until_ns"]
+                and partition["preparer_cpus"],
+                "invalid preparer split",
+            )
+        require(
+            h["role"] in ("worker", "preparer") and set(partition) <= allowed,
+            "unapproved partition",
+        )
+        cpus = [
+            i
+            for k in ("worker_cpus", "reader_cpus", "preparer_cpus")
+            for i in partition.get(k, [])
+        ]
+        cores = partition["cpu_cores"]
+        require(
+            "worker_cpus" in partition
+            and cpus
+            and all(type(i) is int and i >= 0 and cores[str(i)] for i in cpus)
+            and len({cores[str(i)] for i in cpus}) == len(cpus),
+            "overlapping physical processors",
+        )
+        hosts[identity] = h | partition
+    effective = _permit(permit | {"hosts": hosts}, operator, delegate)
+    updated = proof | {
+        "boots": proof["boots"] | doc["boots"],
+        "enrollment": digest(doc),
+    }
+    inventory(effective, updated)
+    return effective, updated
+
+
+def enrolled(folder, permit):
+    if not _extended(folder):
+        return permit
+    from . import budget
+
+    return _extension(folder, permit, budget.approved(folder, "binding"))[0]
+
+
+def enrolled_binding(folder, proof):
+    if not _extended(folder):
+        return proof
+    return _extension(folder, activation(folder), proof)[1]
 
 
 @lru_cache(maxsize=8)
@@ -392,6 +489,11 @@ def verify(folder, name, raw, signature):
         check_clock(proof["clock"], permit)
         scope = doc.get("scope", doc)
         fields(scope, clock=proof["clock"])
+        if doc["purpose"] == "lanes" and "standing" in doc and _extended(folder):
+            permit, proof = _extension(folder, permit, proof)
+            fields(doc, enrollment=proof["enrollment"])
+        else:
+            require("enrollment" not in doc, "missing or inapplicable enrollment")
         _delegated(doc, permit, proof)
     return doc
 
@@ -436,6 +538,6 @@ def storage_limits(permit, proof, limits):
     caps = {"controller": permit["hosts"][role(permit, "controller")]["storage"]}
     for identity, boot in proof["boots"].items():
         h = permit["hosts"][identity]
-        if h["role"] == "worker":
+        if h["role"] == "worker" or h.get("worker_cpus"):
             caps[boot] = h["storage"]
     require(all(v["limit"] <= caps[k] for k, v in limits.items()), "storage ceiling")

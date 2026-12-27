@@ -65,6 +65,15 @@ def _memory_error(left, right, err):
         pairs = zip(left, right, strict=True)
     else:
         pairs = _coordinates(left, right)
+    if err is None:
+        # Even after a discrepancy, check every remaining word and subtraction.
+        passed = True
+        for a, b in pairs:
+            if a != b:
+                require(isfinite(a - b), "invalid state subtraction")
+                if not in_band(a, b):
+                    passed = False
+        return passed
     n = inside = outside = 0
     peak, norm, reference = err["max_abs"], err["l2"], err["reference_l2"]
     for a, b in pairs:
@@ -88,7 +97,7 @@ def _memory_error(left, right, err):
     return outside == 0
 
 
-def compare_state(actual, reference, nodes, model):
+def compare_state(actual, reference, nodes, model, *, collect_errors=True):
     """Order and indices are discrete. Compare aligned memory coordinates in their own roles."""
     owners = {str(i) for i in range(nodes)}
     require(
@@ -113,7 +122,9 @@ def compare_state(actual, reference, nodes, model):
                 label = ("user." if "previous_item" in expected else "item.") + field
             if owner != "-1":
                 applicable[label] += 1
-            if field == "memory":
+            if field == "memory" and not collect_errors:
+                passed = _memory_error(fields[field], base, None)
+            elif field == "memory":
                 key = label if owner != "-1" else "sentinel.memory"
                 err = errors.setdefault(
                     key,

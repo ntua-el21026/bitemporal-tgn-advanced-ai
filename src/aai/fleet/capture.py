@@ -2,7 +2,8 @@
 
 import hmac
 import json
-import signal
+import os
+import select
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic_ns, time_ns
@@ -11,7 +12,7 @@ from ..design import require
 from ..journal import Journal, encode, sync_directory
 from ..lineage import digest
 from . import storage, transport
-from .verification import Readback, _dependencies, _stat, _units
+from .verification import Channel, _core, _dependencies, _stat, _units
 
 
 def _memory():
@@ -37,7 +38,7 @@ def _memory():
     return max(0, value)
 
 
-def _identity(c, row, g):
+def _identity(c, row, g, *, snapshot=None, authenticated=None):
     from .controller import _placement
 
     c.configure()
@@ -74,8 +75,10 @@ def _identity(c, row, g):
         generation, token, output = parent
         keys.append((unit.key, generation, token, sha256(output).hexdigest()))
         parents[unit.key] = output
-    stamps, history = _dependencies(c, g)
+    stamps, history = _dependencies(c, g, authenticated=authenticated)
     key = _stat(c.journal, c.journal.base / "authority.key")
+    if snapshot is not None:
+        snapshot.extend((stamps, history, key))
     scope = digest(
         [
             digest(g),
@@ -97,7 +100,8 @@ def stage(c, row, g, job, receipt):
     terms = c.standing["capture"]
     count, held = c.db.execute("""select count(*), coalesce(sum(size),0) from captures
                    join attempts using(token) where status='captured' and ended is null""").fetchone()
-    if count >= terms["depth"]:
+    pool = getattr(c, "readback", None)
+    if count >= terms["depth"] or (pool and pool.overloaded(c, g, count)):
         return
     unit = c.units[g["task"]["unit"]]
     source = Journal(job, c.ns)
@@ -183,130 +187,403 @@ def stage(c, row, g, job, receipt):
         )
 
 
+def _positions(c):
+    from ..recovery.host import _boot
+
+    terms = c.standing["capture"]
+    positions = {}
+    cores = set()
+    cpus = terms.get("reader_cpus", [])
+    if "reader_cpu" in terms:
+        cpus = [terms["reader_cpu"]]
+    if cpus:
+        used = {_core(cpu) for cpu in os.sched_getaffinity(0)}
+        for cpu in cpus:
+            core = _core(cpu)
+            if core in used or core in cores:
+                with c.db:
+                    c.log(
+                        "reader unavailable", core=cpu, reason="physical core overlap"
+                    )
+                continue
+            cores.add(core)
+            name = f"local/{cpu}"
+            positions[name] = {
+                "name": name,
+                "cpu": cpu,
+                "boot": _boot(),
+                "memory": terms.get("reader_memory", terms["memory"] // len(cpus)),
+                "profiles": terms.get("reader_profiles"),
+            }
+    for spec in terms.get("readers", []):
+        name = spec["name"]
+        require(name not in positions and spec["boot"] != _boot(), "reader collision")
+        positions[name] = spec
+    return positions
+
+
+class _Readers:
+    """Only immutable inputs can survive a read. SQLite owns the durable queue."""
+
+    def __init__(self, c):
+        self.positions = _positions(c)
+        self.binding = c.standing["capture"].copy()
+        self.writer = os.sched_getaffinity(0)
+        self.active = {}
+        self.idle = {}
+        self.retry = {}
+        self.failures = {}
+        self.detached_only = False
+        self.service = {}
+        self.epoll = select.epoll()
+        self.fd = self.epoll.fileno()
+
+    def __bool__(self):
+        return bool(self.active or self.idle)
+
+    def close(self):
+        for ch in [*self.active.values(), *self.idle.values()]:
+            ch.close()
+        self.active.clear()
+        self.idle.clear()
+        self.epoll.close()
+
+    def available(self, c, grant):
+        now = time_ns()
+        for name, spec in self.positions.items():
+            if (not c.dev and spec["boot"] == grant["boot"]) or (
+                "host_id" in spec
+                and spec["host_id"] == c.slots[grant["lane"]]["host_id"]
+            ):
+                continue
+            if (
+                spec["profiles"] is not None
+                and grant["task"]["profile"] not in spec["profiles"]
+            ):
+                continue
+            if (
+                "until_ns" in spec
+                and transport.deadline(grant) > spec["until_ns"]
+                or self.retry.get(name, 0) > now
+            ):
+                continue
+            yield name
+
+    def overloaded(self, c, grant, count):
+        # Pace only early intake using observed wall service (including wire
+        # and controller contention). Never suppress a due collection.
+        now = time_ns()
+        eligible = set(self.available(c, grant))
+        busy = {ch.spec["name"] for ch in self.active.values()}
+        if (
+            now >= grant["stop"]
+            or not eligible
+            or eligible - busy
+            or eligible - self.service.keys()
+        ):
+            return False
+        waiting = max(count - len(busy), 0)
+        delay = (1 + waiting // len(eligible)) * min(self.service[n] for n in eligible)
+        return now + delay >= transport.deadline(grant)
+
+    def drop(self, c, ch, reason, *, isolation=False, retry=True):
+        token, name = ch.token, ch.spec["name"]
+        self.active.pop(token, None)
+        self.idle.pop(name, None)
+        ch.close()
+        if isolation:
+            self.positions.pop(name, None)
+        elif retry:
+            self.retry[name] = time_ns() + 1_000_000_000
+        if token is not None:
+            if retry:
+                self.failures.setdefault(token, set()).add(name)
+            with c.db:
+                c.log(
+                    "verification lost",
+                    token=token,
+                    reader=name,
+                    reason=reason,
+                    submission=ch.submission,
+                    isolation=isolation,
+                    elapsed_ns=monotonic_ns() - ch.submitted,
+                    sent_bytes=ch.sent,
+                    received_bytes=ch.received,
+                    status=ch.child.returncode,
+                )
+
+    def start(self, c, spec, grant, scope, reader, rejected, parents, snapshot):
+        name = spec["name"]
+        ch = self.idle.pop(name, None)
+        if ch is not None and ch.child.poll() is not None:
+            ch.close()
+            ch = None
+        start = monotonic_ns()
+        try:
+            if ch is None:
+                ch = Channel(self.epoll, spec, c.version)
+            end = transport.deadline(grant)
+            ch.submit(
+                c,
+                grant,
+                scope,
+                reader,
+                rejected,
+                parents,
+                snapshot,
+                min(end, time_ns() + end - grant["stop"]),
+            )
+            ch.response = None
+            self.active[ch.token] = ch
+            with c.db:
+                ch.submission = c.log(
+                    "verification submitted",
+                    token=ch.token,
+                    reader=name,
+                    core=spec["cpu"],
+                    boot=spec["boot"],
+                    scope=scope,
+                    binding=ch.binding,
+                    writer_ns=monotonic_ns() - start,
+                    input_bytes=ch.held,
+                    reused_bytes=ch.reused,
+                    concurrent=len(self.active),
+                    remote="command" in spec,
+                )
+        except BaseException:
+            self.active.pop(grant["token"], None)
+            if ch is not None:
+                ch.close()
+            raise
+
+
 def shutdown(c):
-    proc = getattr(c, "readback", None)
-    if proc:
-        proc.close()
+    pool = getattr(c, "readback", None)
+    if pool is not None:
+        pool.close()
         c.readback = None
 
 
-def _discard(c, proc, reason):
-    shutdown(c)
-    c.reader_refused = True
-    with c.db:
-        c.log(
-            "verification lost",
-            token=proc.token,
-            elapsed_ns=monotonic_ns() - proc.submitted,
-            reason=reason,
-            status=proc.status,
-        )
-
-
 def supervise(c):
-    proc = getattr(c, "readback", None)
-    if not proc:
+    pool = getattr(c, "readback", None)
+    if pool is None:
         return
+    if not c.dev and pool.active:
+        from . import standing
+
+        try:
+            c.configure()
+            standing.current(c, time_ns())
+        except (ValueError, KeyError, TypeError, OSError):
+            shutdown(c)
+            raise
     if (
-        time_ns() >= proc.until
-        or not c.standing
-        or c.standing["capture"].get("reader_cpu") != proc.cpu
-        or not c.db.execute(
-            """select 1 from attempts a join tasks t using(id,generation)
-                              where a.token=? and a.status='captured' and a.ended is null
-                              and t.state='active'""",
-            (proc.token,),
-        ).fetchone()
+        not c.standing
+        or c.standing["capture"] != pool.binding
+        or os.sched_getaffinity(0) != pool.writer
     ):
-        _discard(c, proc, "expired or superseded")
+        shutdown(c)
+        return
+    now = time_ns()
+    for ch in list(pool.idle.values()):
+        if ch.child.poll() is not None or now >= ch.spec.get("until_ns", now + 1):
+            pool.drop(c, ch, "idle timeout", retry=False)
+    for token, ch in list(pool.active.items()):
+        if not c.db.execute(
+            """select 1 from attempts a join tasks t using(id,generation)
+               where a.token=? and a.status='captured' and a.ended is null
+               and t.state='active'""",
+            (token,),
+        ).fetchone():
+            pool.drop(c, ch, "superseded", retry=False)
+        elif now >= ch.until:
+            pool.drop(c, ch, "reader deadline")
+        elif ch.response is None:
+            try:
+                ch.response = ch.poll()
+                if ch.response is not None:
+                    ch.completed = monotonic_ns()
+            except PermissionError as exc:
+                pool.drop(c, ch, str(exc), isolation=True)
+            except (ValueError, KeyError, TypeError):
+                pool.drop(c, ch, "invalid reader response", isolation=True)
+            except OSError:
+                pool.drop(c, ch, "reader disconnected")
+
+
+def _pool(c):
+    pool = getattr(c, "readback", None)
+    if pool is not None and (
+        pool.binding != c.standing["capture"] or pool.writer != os.sched_getaffinity(0)
+    ):
+        shutdown(c)
+        pool = None
+    if pool is None:
+        pool = c.readback = _Readers(c)
+    return pool
+
+
+def _claims(answer, expected, groups, rejected):
+    def positions(mapping):
+        require(
+            type(mapping) is dict and all(k == str(int(k)) for k in mapping),
+            "invalid reader positions",
+        )
+        return {int(k): value for k, value in mapping.items()}
+
+    output, failed = positions(answer["output"]), positions(answer["failed"])
+    require(
+        output.keys().isdisjoint(failed)
+        and output.keys() | failed.keys() <= set(groups)
+        and output == {i: pin for i, pin in expected.items() if i not in failed}
+        and all(type(value) is str for value in failed.values())
+        and all(failed.get(int(k)) == v for k, v in rejected.items()),
+        "invalid reader claims",
+    )
+    return output, failed
 
 
 def verify(c, row, g):
-    proc = getattr(c, "readback", None)
-    answer = None
     start = monotonic_ns()
-    if proc and proc.token == row["token"]:
-        previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
-        try:
-            answer = proc.poll()
-            if answer is None:
-                return None
-            if answer is False:
-                _discard(c, proc, "unavailable isolated reader")
-            else:
-                start = proc.submitted
-                c.readback = None
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-    elif proc and time_ns() < g["stop"]:
+    token = row["token"]
+    if not c.dev:
+        from . import standing
+
+        c.configure()
+        standing.check(c, g, time_ns(), collecting=True)
+    pool = _pool(c)
+    ch = pool.active.get(token)
+    if ch is not None and ch.response is None:
         return None
     body, mac = c.db.execute(
-        "select body,mac from captures where token=?", (row["token"],)
+        "select body,mac from captures where token=?", (token,)
     ).fetchone()
     require(hmac.compare_digest(mac, c.journal.sign(body)), "unverified capture")
     prior = json.loads(body)
-    scope, parents = _identity(c, row, g)
+    snapshot, authenticated = [], {}
+    scope, parents = _identity(
+        c, row, g, snapshot=snapshot, authenticated=authenticated
+    )
     require(scope == prior["scope"], "captured inputs changed")
-    if answer:
-        require(proc.scope == scope, "stale read-only result")
-        result = (prior["installed"], *answer)
+    metrics = {}
+    if ch is not None:
+        answer = ch.response
+        if ch.until <= time_ns() or ch.spec["name"] not in pool.available(c, g):
+            pool.drop(c, ch, "expired reader authority")
+            return None
+        try:
+            require(
+                scope == ch.scope and answer["binding"] == ch.binding,
+                "stale read-only result",
+            )
+            output, failed = _claims(
+                answer, ch.expected, g["task"]["groups"], prior["rejected"]
+            )
+        except (ValueError, KeyError, TypeError):
+            # A corrupt reader is a transport incident. Preserve the actual
+            # attempt and all authenticated negatives for a fresh read.
+            pool.drop(c, ch, "invalid reader claims", isolation=True)
+            return None
+        result = prior["installed"], output, failed
+        elapsed = ch.completed - ch.submitted
+        name = ch.spec["name"]
+        previous = pool.service.get(name, elapsed)
+        pool.service[name] = (previous * 3 + elapsed) // 4
+        metrics = {
+            "reader": name,
+            "submission": ch.submission,
+            "binding": ch.binding,
+            "pid": ch.ready,
+            "core": ch.spec["cpu"],
+            "boot": ch.spec["boot"],
+            "reader_ns": answer["elapsed_ns"],
+            "reader_started_ns": answer["reader_started_ns"],
+            "reader_ended_ns": answer["reader_ended_ns"],
+            "receive_ns": answer["receive_ns"],
+            "sent_bytes": ch.sent,
+            "received_bytes": ch.received,
+            "peak_kib": answer["peak_kib"],
+            "reused_bytes": ch.reused,
+            "writer_ns": monotonic_ns() - start,
+        }
+        del pool.active[token]
+        ch.token = None
+        ch.response = None
+        pool.idle[name] = ch
     else:
+        candidates = (
+            []
+            if getattr(c, "reader_refused", False)
+            else [
+                name
+                for name in pool.available(c, g)
+                if name not in pool.failures.get(token, ())
+            ]
+        )
+        busy = {active.spec["name"] for active in pool.active.values()}
+        free = [name for name in candidates if name not in busy]
+        if not free and (candidates or pool.detached_only):
+            return None
         reader = c._reader(g["task"])
         require(reader.case.key == g["admission"], "changed capture admission")
         rejected = {int(k): v for k, v in prior["rejected"].items()}
-        terms = c.standing["capture"]
-        if (
-            proc is None
-            and not getattr(c, "reader_refused", False)
-            and "reader_cpu" in terms
-            and time_ns() < g["stop"]
-            and (
-                "reader_profiles" not in terms
-                or g["task"]["profile"] in terms["reader_profiles"]
+        if free:
+            name = min(
+                free,
+                key=lambda n: (
+                    n not in pool.idle
+                    or ("projection", reader.case.key) not in pool.idle[n].index,
+                    pool.service.get(n, 0),
+                ),
             )
-        ):
-            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
-            try:
+            spec = pool.positions[name]
+            terms = c.standing["capture"]
+            held = sum(
+                channel.held for channel in pool.active.values() if channel.pending
+            )
+            demand = sum(s[-1] for _, s in snapshot[0] if s)
+            if (
+                demand + held <= min(_memory(), terms["memory"])
+                and demand < spec["memory"]
+            ):
                 try:
-                    c.readback = Readback.start(
-                        terms["reader_cpu"],
-                        terms["memory"],
-                        g,
-                        scope,
-                        reader,
-                        rejected,
-                        parents,
-                    )
-                except (ValueError, OSError):
-                    c.readback = None
-                with c.db:
-                    c.log(
-                        "verification submitted"
-                        if c.readback
-                        else "reader unavailable",
-                        token=row["token"],
-                        core=terms["reader_cpu"],
-                    )
-                if c.readback:
+                    pool.start(c, spec, g, scope, reader, rejected, parents, snapshot)
                     return None
-                c.reader_refused = True
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                except OSError as exc:
+                    pool.retry[name] = time_ns() + 1_000_000_000
+                    with c.db:
+                        c.log(
+                            "reader unavailable",
+                            token=token,
+                            reader=name,
+                            reason=str(exc),
+                        )
+            elif held:
+                return None
+        if pool.detached_only:
+            return None
+        # The controller is independent of every producer. A transport outage
+        # never supplies evidence. Reopen the captured inputs from scratch.
         result = transport.verify_diagnostic(
             reader, g["task"], rejected, count=prior["installed"], expected=parents
         )
+        elapsed = monotonic_ns() - start
+    pool.failures.pop(token, None)
+    age = max(0, time_ns() - prior["at"])
     with c.db:
         c.log(
             "verification",
-            token=row["token"],
-            elapsed_ns=monotonic_ns() - start,
-            detached=bool(answer),
-            queue_ns=max(0, time_ns() - prior["at"] - (monotonic_ns() - start)),
+            token=token,
+            elapsed_ns=elapsed,
+            detached=bool(ch),
+            capture_ns=age,
+            queue_ns=max(0, age - elapsed),
+            **metrics,
         )
 
     def guard(current):
         return (
-            _identity(c, current, g)[0] == scope
+            _identity(c, current, g, authenticated=authenticated)[0] == scope
             and c.db.execute(
                 "select 1 from captures where token=? and body=? and mac=?",
                 (current["token"], body, mac),
@@ -318,18 +595,41 @@ def verify(c, row, g):
 
 
 def drain(c):
-    """Refill a released lane first. Respect every earlier collection boundary."""
+    """Flush ready answers first. Keep other readers busy across durable captures."""
     pending = c._pending()
-    if pending:
+    if not pending:
+        return
+    pool = _pool(c)
+    now = time_ns()
+    # A captured lease has no further mailbox work. Its collection cutoff
+    # still fences the result. Uncaptured returns retain their earlier stop.
+    stop = min(
+        transport.deadline(json.loads(r["grant"]))
+        if r["status"] == "captured"
+        else json.loads(r["grant"])["stop"]
+        for r in pending
+    )
+    pending.sort(key=lambda r: r["token"] not in pool.active)
+    for row in pending:
+        if row["status"] != "captured" or (row["next_ns"] or 0) > now:
+            continue
+        ch = pool.active.get(row["token"])
+        if ch is not None and ch.response is None:
+            continue
+        g = json.loads(row["grant"])
         now = time_ns()
-        stop = min(json.loads(r["grant"])["stop"] for r in pending)
-        proc = getattr(c, "readback", None)
-        if proc:
-            pending.sort(key=lambda r: r["token"] != proc.token)
-        for row in pending:
-            if row["status"] == "captured" and (row["next_ns"] or 0) <= now:
-                g = json.loads(row["grant"])
-                end = now + transport.deadline(g) - g["stop"]
-                if end <= stop or proc and row["token"] == proc.token and now < stop:
-                    c._handoff(row, min(end, stop))
-                break
+        end = now + transport.deadline(g) - g["stop"]
+        if now >= stop or now >= g["stop"]:
+            continue
+        if ch is None and pool.active:
+            candidates = set(pool.available(c, g))
+            busy = {active.spec["name"] for active in pool.active.values()}
+            if candidates and candidates <= busy:
+                continue
+        pool.detached_only = end > stop
+        try:
+            c._handoff(row, min(end, stop))
+        finally:
+            pool.detached_only = False
+        if not pool.active and ch is None:
+            break

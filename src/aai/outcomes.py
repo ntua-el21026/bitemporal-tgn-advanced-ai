@@ -387,7 +387,9 @@ def reduce_probe(probe):
     state = compare_state(d["state"], ca["state"], n, model)
     # Validate state coverage, shapes and finite words even in the counterfactual arms.
     for arm in ("CH", "CP"):
-        audit = compare_state(arms[arm]["state"], ca["state"], n, model)
+        audit = compare_state(
+            arms[arm]["state"], ca["state"], n, model, collect_errors=False
+        )
         if arm == "CP" and probe["phase"] == "post":
             require(
                 not audit["affected"]

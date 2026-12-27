@@ -1,7 +1,8 @@
 """One cohort key per exclusive reservation. No timing resumes inside a block."""
 
+import json
 import secrets
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 from time import monotonic_ns, time_ns
 
@@ -371,7 +372,65 @@ def _obligation(identity, slot, ticket):
     return identity
 
 
-def _answers(store, w, slot, budget, prefix, ticket, row, source):
+class _Review:
+    """Bounded immutable operands, confined to controller reads and final reduction."""
+
+    def __init__(self, *, provisional=False):
+        self.references = OrderedDict()
+        self.minimal = OrderedDict() if provisional else None
+
+    def check(self, store, w, slot, budget, ticket, identity, measured, audit, source):
+        from .chunks import Rows
+
+        items = measured, audit, source
+        require(
+            all(isinstance(item["groups"], Rows) for item in items),
+            "missing authenticated traversal",
+        )
+        reuse = self.minimal is not None and slot.role == "minimal"
+        if reuse:
+            # Workload identity binds the physical events, calendar and query layout.
+            # Each signed descriptor fixes its path, count, byte length and chain tip.
+            key = digest(
+                [
+                    str(store.base),
+                    store.version,
+                    w.key,
+                    slot.key,
+                    budget,
+                    ticket,
+                    identity,
+                    [item | {"groups": item["groups"].record} for item in items],
+                ]
+            )
+            if key in self.minimal:
+                for item in items:
+                    item["groups"].authenticate()
+                return json.loads(self.minimal[key])
+        exposure = {}
+        counters = service.verify(
+            w,
+            slot.policy,
+            budget,
+            measured,
+            audit,
+            source,
+            exposure=exposure,
+            references=self.references,
+        )
+        if reuse:
+            if len(self.minimal) >= 256:
+                self.minimal.popitem(last=False)
+            self.minimal[key] = json.dumps([counters, exposure], allow_nan=False)
+        return counters, exposure
+
+
+# Profile publication rechecks the same minimal positions. No cached disposition,
+# authorization, timing, eligibility or duplicate decision survives a new read.
+_PUBLICATION = _Review(provisional=True)
+
+
+def _answers(store, w, slot, budget, prefix, ticket, row, source, review=None):
     evidence = store.get(prefix + "/answers")
     fields(evidence, ticket=digest(ticket))
     measured = evidence["result"]
@@ -396,10 +455,15 @@ def _answers(store, w, slot, budget, prefix, ticket, row, source):
     row["audit_attempted"] = True
     audit = store.get(prefix + "/audit")
     fields(audit, identity=identity)
-    exposure = {}
-    counters = service.verify(
-        w, slot.policy, budget, measured, audit["result"], source, exposure=exposure
-    )
+    if review is None:
+        exposure = {}
+        counters = service.verify(
+            w, slot.policy, budget, measured, audit["result"], source, exposure=exposure
+        )
+    else:
+        counters, exposure = review.check(
+            store, w, slot, budget, ticket, identity, measured, audit["result"], source
+        )
     if exposure:
         row["checkpoint"] = exposure
     require(
@@ -655,7 +719,7 @@ def _launch(receipt, ticket, q, grant, w, last, end, pos, interruption):
     return launch, completed
 
 
-def _records(store, key, slots, cache, proposal, committed):
+def _records(store, key, slots, cache, proposal, committed, review):
     paths = _locations(store, key, committed=committed)
     if not paths:
         return
@@ -929,7 +993,7 @@ def _records(store, key, slots, cache, proposal, committed):
                     eligible=not block_error,
                     installation_ns=receipt["installation_ns"],
                 )
-                _answers(store, w, slot, budget, prefix, ticket, row, source)
+                _answers(store, w, slot, budget, prefix, ticket, row, source, review)
                 row.update(served_exact=True, verified_exact=True)
                 if slot.audit:
                     require(
@@ -1029,6 +1093,12 @@ def _verify(store, key, proposal):
         if proposal is None
         else {}
     )
+    review = None
+    if store.branch == "primary":
+        if proposal is not None:
+            review = _PUBLICATION
+        elif key is None:
+            review = _Review()
     for name in keys:
         rows.extend(
             _records(
@@ -1038,6 +1108,7 @@ def _verify(store, key, proposal):
                 cache,
                 proposal if name == key else None,
                 inventory.get(name, {}),
+                review,
             )
         )
 

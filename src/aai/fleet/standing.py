@@ -1,12 +1,88 @@
 """Bounded N03 grants under an operator capacity and a policy-signed lane set."""
 
 import json
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
 from time import time_ns
 
-from .. import campaign
+from .. import admission, campaign
 from ..design import require
 from ..lineage import digest, fields, pins
 from . import authority, budget, graph, storage
+
+
+def readers(cap, permit, inventory):
+    """Validate processor and memory isolation against the enrolled physical topology."""
+    terms = cap["standing"]["capture"]
+    local = terms.get("reader_cpus", [])
+    if "reader_cpu" in terms:
+        require(not local, "ambiguous local reader pool")
+        local = [terms["reader_cpu"]]
+    require(
+        len(set(local)) == len(local) and all(type(i) is int and i >= 0 for i in local),
+        "invalid local reader partition",
+    )
+    if local:
+        memory = terms.get("reader_memory", terms["memory"] // len(local))
+        require(
+            budget.natural(memory) and len(local) * memory <= terms["memory"],
+            "unbounded local readers",
+        )
+        controller = permit["hosts"][authority.role(permit, "controller")]
+        if "reader_cpus" in controller:
+            require(
+                set(local) <= set(controller["reader_cpus"]), "unapproved local reader"
+            )
+    remote = terms.get("readers", [])
+    if not remote:
+        return
+    used, names = set(), set()
+    memory, width = Counter(), Counter()
+    qualified = {}
+    for slot in cap["slots"].values():
+        host = slot["host_id"]
+        memory[host] += slot["memory"]
+        width[host] += 1
+        used.add((slot["boot"], slot["core"]))
+        for profile in slot["envelopes"]:
+            qualified.setdefault(profile, set()).add(slot["runtime"])
+    for spec in remote:
+        name, cpu, identity = spec["name"], spec["cpu"], spec["host_id"]
+        h = permit["hosts"][identity]
+        fields(h, role="worker", protected=True, paid=False, held=False)
+        fields(spec, boot=inventory["boots"][identity])
+        require(
+            isinstance(name, str)
+            and name
+            and not name.startswith("local/")
+            and name not in names
+            and type(cpu) is int
+            and cpu >= 0
+            and cpu in h["reader_cpus"]
+            and budget.natural(spec["memory"])
+            and cap["issued_ns"] < spec["until_ns"] <= h["until_ns"]
+            and spec["profiles"]
+            and all(qualified[k] <= set(h["runtimes"]) for k in spec["profiles"])
+            and isinstance(spec["command"], list)
+            and spec["command"]
+            and all(isinstance(part, str) and part for part in spec["command"])
+            and Path(spec["command"][0]).is_absolute()
+            and ".." not in Path(spec["command"][0]).parts,
+            "unqualified remote reader",
+        )
+        position = spec["boot"], h["cpu_cores"][str(cpu)]
+        memory[identity] += spec["memory"]
+        width[identity] += 1
+        require(
+            position[1] not in ("", None)
+            and position not in used
+            and memory[identity] <= h["memory"]
+            and width[identity] <= h["width"],
+            "reader and producer capacity overlap",
+        )
+        names.add(name)
+        used.add(position)
 
 
 def configuration(cap, permit):
@@ -21,6 +97,7 @@ def configuration(cap, permit):
     )
     require(
         "continuation" in permit
+        and not {"index", "renewed_until", "archive"}.intersection(spec)
         and cap["pricing"] == "diagnosis"
         and spec["revocation"] == "policy-and-local"
         and budget.natural(spec["renew_ns"])
@@ -29,11 +106,18 @@ def configuration(cap, permit):
     )
     for k in ("bytes", "memory", "depth", "reserve"):
         require(budget.natural(spec["capture"][k]), "unbounded capture")
+    pins(*spec.get("retain", []))
     jobs = graph.compile_plan()
     for slot in cap["slots"].values():
         require(
             slot.get("allowed") and len(set(slot["allowed"])) == len(slot["allowed"]),
             "explicit task set required",
+        )
+        require(
+            type(slot.get("align_restart", False)) is bool
+            and type(slot.get("resident_width", 1)) is int
+            and slot.get("resident_width", 1) in (1, 2, 4),
+            "invalid restart or resident width",
         )
         allowed = set(slot["allowed"])
         narrow = slot | {"allowed": allowed}
@@ -58,13 +142,83 @@ def load(folder, config):
     proof = budget.approved(folder, "binding")
     cap = policy._capacity(folder, permit, proof, time_ns())
     require(
-        config == policy._lanes(permit, proof, cap), "different delegated placement"
+        config == policy._lanes(permit, proof, cap, folder=folder),
+        "different delegated placement",
     )
     return cap["standing"] | {
         "capacity": cap,
         "identity": digest(config),
         "permit": permit,
     }
+
+
+def retain(folder, config, auth, grant):
+    """Continue an explicitly retained grant under its original signed deadlines."""
+    from .controller import _placement
+
+    pin = grant["standing"]
+    if pin == auth["identity"]:
+        return config, auth["capacity"]
+    pins(pin)
+    require(pin in auth.get("retain", ()), "placement no longer authorized")
+    archive = auth.setdefault("archive", {})
+    if pin not in archive:
+        trust = folder / "placements" / (pin + ".trust")
+        if not trust.exists():
+            trust = folder
+        else:
+            require(
+                all(
+                    (trust / k).read_bytes() == (folder / k).read_bytes()
+                    for k in authority.CHAIN
+                ),
+                "different original trust anchors or campaign binding",
+            )
+
+        def original(name, subdir, identity):
+            pins(identity)
+            path = folder / subdir / identity
+            doc = authority.verify(
+                trust,
+                name,
+                path.with_suffix(".json").read_bytes(),
+                path.with_suffix(".sig").read_bytes(),
+            )
+            require(digest(doc) == identity, "changed signed placement archive")
+            return doc
+
+        lanes = original("lanes", "placements", pin)
+        cap = original("capacity", "measurements", lanes["evidence"])
+        fields(
+            lanes,
+            clock=config["clock"],
+            code=config["code"],
+            standing=digest(cap["standing"]),
+            slots=cap["slots"],
+        )
+        fields(
+            cap,
+            clock=config["clock"],
+            binding=auth["capacity"]["binding"],
+            protected=True,
+            paid=False,
+            pricing="diagnosis",
+        )
+        archive[pin] = lanes, cap
+    lanes, cap = archive[pin]
+    task = grant["task"]
+    slot = config["slots"][grant["lane"]]
+    require(
+        _placement(slot) == grant["placement"]
+        and not graph.reason(task, slot, grant["issued_ns"])
+        and grant["admission"] == auth["capacity"]["admissions"][task["member"]]
+        and grant["charge"] == storage.charge(slot, task)
+        and grant["collect_until"]
+        + auth["capacity"]["overheads"]["close"]["observed_ns"]
+        < min(slot["until_ns"], auth["capacity"]["expires_ns"]),
+        "incompatible live reservation",
+    )
+    return lanes, cap
 
 
 def renewal(folder, permit, frame, now):
@@ -111,25 +265,126 @@ def current(c, now):
 
 
 def cut(c):
-    # The policy window depends on open reservations only. Avoid the historical done map.
+    # Approval is scoped to the task and its accepted parents. An adverse
+    # local disposition remains in the ledger and blocks its descendants and
+    # assessment. The controller's global run and revocation gates still apply.
     require(
-        not c.row()["assessment"]
-        and not c.db.execute(
-            "select 1 from tasks where state in ('failed','unresolved') limit 1"
-        ).fetchone(),
-        "scientific stop or changed phase",
+        not c.row()["assessment"] and c.row()["mode"] == "running",
+        "changed phase or stopped controller",
     )
     return {
-        "failed": [],
+        "failed": [
+            key
+            for (key,) in c.db.execute(
+                "select id from tasks where state in ('failed','unresolved')"
+            )
+        ],
         "intrinsic": [],
         "assessment": None,
         "reservations": {
-            k: json.loads(raw)
-            for k, raw in c.db.execute(
-                "select token,grant from attempts where ended is null"
+            k: {"stop": stop, "collect_until": end}
+            for k, stop, end in c.db.execute(
+                """select token,json_extract(cast(grant as text),'$.stop'),
+                          json_extract(cast(grant as text),'$.collect_until')
+                   from attempts where ended is null"""
             )
         },
     }
+
+
+@lru_cache(maxsize=128)
+def member_path(root, member):
+    """Memoize the immutable roster lookup only, never the existence or contents."""
+    ds, model, seed = member.split("/")
+    return admission.decision_path(root, (ds, model, int(seed)))
+
+
+def _index(c):
+    if "index" not in c.standing:
+        c.standing["index"] = graph.DiagnosticIndex(c.graph, c.standing["capacity"])
+    return c.standing["index"]
+
+
+def advance(c):
+    """Rebuild once on restart. Only accepted parents can unlock new work."""
+    if getattr(c, "to_advance", None) is None:
+        c.advance()
+        c.to_advance = set()
+    if not c.to_advance:
+        return
+    children = _index(c).children
+    candidates = {key for parent in c.to_advance for key in children.get(parent, ())}
+    accepted = {}
+
+    def done(parent):
+        if parent not in accepted:
+            accepted[parent] = c.db.execute(
+                "select 1 from tasks where id=? and state='accepted'", (parent,)
+            ).fetchone()
+        return accepted[parent]
+
+    with c.db:
+        c.db.executemany(
+            "update tasks set state='ready',ready=? where id=? and state='waiting'",
+            (
+                (time_ns(), key)
+                for key in candidates
+                if all(map(done, c.graph[key]["parents"]))
+            ),
+        )
+    c.to_advance.clear()
+
+
+def plan(c, at, free):
+    """Read only ready IDs. Materialize positions for matched tasks alone."""
+    from . import policy
+
+    c.next_open = budget.COURSE_END
+    auth = c.standing
+    current(c, at)
+    index = _index(c)
+    eligible = {}
+    ready = {}
+    for key, since in c.db.execute("select id,ready from tasks where state='ready'"):
+        if key not in index.edges:
+            continue
+        member = c.graph[key]["member"]
+        if member not in eligible:
+            eligible[member] = member_path(c.root, member).exists()
+        if eligible[member]:
+            ready[key] = since
+
+    if not ready:
+        return []
+    terms = auth["capture"]
+    depth, held = c.db.execute(
+        """select count(*), coalesce(sum(size),0) from captures
+           join attempts using(token) where status='captured' and ended is null"""
+    ).fetchone()
+    if depth >= terms["depth"] or held >= min(terms["bytes"], terms["memory"]):
+        reason = "capture queue at capacity"
+        offers = {}
+    else:
+        reason = "no compatible ready task in the protected window"
+        offers = index.match(c.graph, ready, free, policy.timing(c, at, free))
+    idle = {k: reason for k in free if k not in offers}
+    if idle and getattr(c, "idle", None) != idle:
+        with c.db:
+            c.log("wait", reasons=idle, ready=len(ready))
+    c.idle = idle
+    if not offers:
+        return []
+    c.ready = {}
+    for key in offers.values():
+        remaining, prior = c.db.execute(
+            "select remaining,release from tasks where id=? and state='ready'", (key,)
+        ).fetchone()
+        task = c.graph[key] | {"since": ready[key], "prior": prior}
+        if task["family"] == "isolated":
+            task["groups"] = json.loads(remaining)
+        c.ready[key] = task
+    doc = proposal(c, offers, time_ns())
+    return {k: v["key"] for k, v in doc["wave"].items()}, doc
 
 
 def proposal(c, offers, now):
@@ -145,6 +400,7 @@ def proposal(c, offers, now):
         c.graph,
         now,
         c.supervise_until,
+        capture=True,
     )
     return {
         "profile": authority.PROFILE,
@@ -192,6 +448,23 @@ def bind(c, g, doc):
         not t["exclusive"] and doc["standing"] == c.standing["identity"],
         "unapproved grant",
     )
+    slot = c.slots[g["lane"]]
+    if t["family"] == "isolated":
+        if slot.get("resident_width", 1) > 1:
+            g["resident_width"] = slot["resident_width"]
+    elif (
+        slot.get("align_restart")
+        and slot.get("chunk")
+        and t["family"] not in ("catalog", "intervention")
+    ):
+        remaining = json.loads(
+            c.db.execute(
+                "select remaining from tasks where id=?", (t["key"],)
+            ).fetchone()[0]
+        )
+        accepted = len(t["groups"]) - len(remaining)
+        require(t["groups"][accepted:] == remaining, "discontinuous assignment")
+        g.update(accepted_prefix=accepted, chunk=budget.chunk(t, slot, accepted))
     g.update(
         standing=doc["standing"],
         authority=doc["standing"],
@@ -214,6 +487,17 @@ def verify(g, lanes, cap, now, *, collecting=False, identity=None):
     s = lanes["slots"][lane]
     pin = identity or digest(lanes)
     pins(pin, g["cut_id"])
+    aligned = (
+        s.get("align_restart")
+        and s.get("chunk")
+        and task["family"] not in ("catalog", "intervention", "isolated")
+    )
+    require(
+        bool(aligned) == ("accepted_prefix" in g)
+        and g.get("resident_width", 1)
+        == (s.get("resident_width", 1) if task["family"] == "isolated" else 1),
+        "unexpected restart or package scope",
+    )
     fields(
         g,
         namespace="production",
@@ -226,7 +510,7 @@ def verify(g, lanes, cap, now, *, collecting=False, identity=None):
         cpu=s["cpu"],
         runtime=s["runtime"],
         boot=s["boot"],
-        chunk=s.get("chunk"),
+        chunk=budget.chunk(task, s, g.get("accepted_prefix")),
         lease_ns=s["lease_ns"],
         admission=cap["admissions"][task["member"]],
         charge=storage.charge(s, task),
@@ -251,20 +535,24 @@ def worker(job, g, clock):
     lanes = budget.approved(folder, "lanes")
     fields(lanes, clock=clock)
     auth = load(folder, lanes)
-    require(auth and not (job.parent.parent / "stop").exists(), "revoked lane")
+    require(
+        auth
+        and not (job.parent.parent / "stop").exists()
+        and not (folder / "revoked").exists(),
+        "revoked lane",
+    )
     verify(g, lanes, auth["capacity"], time_ns(), identity=auth["identity"])
 
 
 def check(c, g, now, *, collecting=False):
     from .controller import _placement
 
-    cap = current(c, now)
+    current(c, now)
+    lanes, cap = retain(c.folder, c.config, c.standing, g)
     t = g["task"]
     key = t["key"]
     lane = g["lane"]
-    verify(
-        g, c.config, cap, now, collecting=collecting, identity=c.standing["identity"]
-    )
+    verify(g, lanes, cap, now, collecting=collecting, identity=g["standing"])
     actual = c.db.execute(
         "select state,generation,remaining from tasks where id=?", (key,)
     ).fetchone()
@@ -273,6 +561,10 @@ def check(c, g, now, *, collecting=False):
     require(
         t["groups"]
         == (remaining if t["family"] == "isolated" else c.graph[key]["groups"])
+        and (
+            "accepted_prefix" not in g
+            or remaining == t["groups"][g["accepted_prefix"] :]
+        )
         and g["placement"] == _placement(c.slots[lane])
         and g["cut_id"] == dependencies(c, t),
         "changed positions or parent",

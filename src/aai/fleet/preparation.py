@@ -21,7 +21,7 @@ from ..sources import FREEZE
 from . import authority, budget, capsule, deadline, transport
 
 
-def _separate(scope, slots):
+def _separate(scope, slots, *, partition=None):
     path = Path(scope["root"])
     pins(scope["controller"], scope["boot"])
     require(
@@ -32,8 +32,28 @@ def _separate(scope, slots):
     )
     for s in slots.values():
         lane = Path(s["root"])
+        if s["boot"] == scope["boot"]:
+            require(
+                partition
+                and partition.get("worker_cpus")
+                and partition.get("preparer_cpus"),
+                "dedicated preparation host",
+            )
+            fields(partition, role="preparer", sizing=False)
+            cores = partition["cpu_cores"]
+            work, prep = partition["worker_cpus"], partition["preparer_cpus"]
+            require(
+                all(type(i) is int and i >= 0 and cores[str(i)] for i in [*work, *prep])
+                and s["cpu"] in work
+                and s["core"] == cores[str(s["cpu"])]
+                and {cores[str(i)] for i in work}.isdisjoint(
+                    cores[str(i)] for i in prep
+                )
+                and s["until_ns"] <= partition["worker_until_ns"],
+                "shared physical core or expired preparation partition",
+            )
         require(
-            s["boot"] not in (scope["boot"], scope["controller"])
+            s["boot"] != scope["controller"]
             and not lane.is_relative_to(path)
             and not path.is_relative_to(lane),
             "preparation and worker roles overlap",
@@ -44,7 +64,12 @@ def check_lanes(root, slots):
     """The controller retains this binding even after the preparation cutoff."""
     j = Journal(root, "production")
     scope = transport.receive(j.base / "preparer", j.secret)
-    _separate(scope, slots)
+    partition = None
+    if any(s["boot"] == scope["boot"] for s in slots.values()):
+        folder = root / "fleet"
+        permit = authority.enrolled(folder, authority.activation(folder))
+        partition = permit["hosts"][authority.role(permit, "preparer")]
+    _separate(scope, slots, partition=partition)
     boot = host._boot()
     require(
         boot != scope["boot"]

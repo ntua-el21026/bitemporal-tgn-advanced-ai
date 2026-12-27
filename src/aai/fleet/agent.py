@@ -65,6 +65,7 @@ class Agent:
         self.version = budget.code()
         self.ns = "development" if development else "production"
         self.resident = None
+        self.package = None
         self.last = None
         self.lock = (self.root / "owner.lock").open("a")
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -102,6 +103,7 @@ class Agent:
     def run(self, g, job):
         t = g["task"]
         if t["exclusive"]:
+            self.package = None
             self.resident = None
             store = Store(job, self.ns)
             commands.execute(
@@ -112,27 +114,48 @@ class Agent:
                 assignment=acceptance.assignment(g),
             )
             return False
-        from .continuation import reader
+        from contextlib import nullcontext
 
+        from .continuation import reader
+        from .resident import Package, service
+
+        setup = time.monotonic_ns()
         with host.shared(job):
             j = Journal(job, self.ns)
             reused = self.resident is not None and self.resident.key == g["admission"]
             if not reused:
                 self.resident = None
                 self.resident = capsule.install(j, g["admission"], t["member"])
-            w = reader(job, read_design(), self.resident, j)
+            self.package = Package.next(self.package if reused else None, g)
+            w = reader(job, read_design(), self.resident, j, package=self.package)
             if getattr(w, "original", None):
                 # The candidate owns a distinct S0 even if every ancestor
                 # was previously closed by the original implementation.
                 j.seed(self.resident, create=True)
             u = w.units[t["unit"]]
-            if u.family == "isolated":
-                w.execute(u, t["groups"])
-            else:
-                limit = g.get("chunk")
-                if limit and u.family not in ("catalog", "intervention"):
-                    limit += len(list(j.folder(u).glob("*.group")))
-                w.execute(u, limit=limit)
+            if "standing" in g:
+                self.service["setup_ns"] = time.monotonic_ns() - setup
+            with service(self.service) if "standing" in g else nullcontext():
+                if u.family == "isolated":
+                    if self.package:
+                        self.service.update(
+                            package=digest(self.package.ids),
+                            width=len(self.package.ids),
+                            reused_ancestors=self.package.seal is not None,
+                        )
+                    w.execute(u, t["groups"])
+                else:
+                    limit = g.get("chunk")
+                    if limit and u.family not in ("catalog", "intervention"):
+                        present = set(j.folder(u).glob("*.group"))
+                        if "accepted_prefix" in g:
+                            expected = t["groups"][: g["accepted_prefix"]]
+                            require(
+                                present == {j.path(u, i) for i in expected},
+                                "assignment prefix differs from installed groups",
+                            )
+                        limit += len(present)
+                    w.execute(u, limit=limit)
             return reused
 
     def _notify(self, grant, job):
@@ -255,6 +278,7 @@ class Agent:
             signal.ITIMER_REAL, max(1e-6, (g["stop"] - time.time_ns()) / 1e9)
         )
         closure = None
+        self.service = {}
         try:
             with writes_before(g["stop"]):
                 reused = self.run(g, job)
@@ -278,6 +302,7 @@ class Agent:
             error = f"{type(exc).__name__} {exc}"
             interruption = isinstance(exc, (KeyboardInterrupt, InterruptedError))
             self.resident = None
+            self.package = None
         finally:
             stop.set()
             try:
@@ -297,6 +322,8 @@ class Agent:
             "elapsed_ns": time.monotonic_ns() - started,
             "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         }
+        if self.service:
+            result["service"] = self.service
         if g.get("physical"):
             self.allocation = storage.sample(self.root, lane=True)
             result.update(

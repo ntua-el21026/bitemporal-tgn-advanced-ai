@@ -13,10 +13,10 @@ def inventory(roots, *, exclude=()):
     seen = set()
     totals = Counter()
 
-    def visit(path, label):
+    def visit(path, label, info=None):
         if path in exclude:
             return
-        s = path.lstat()
+        s = info if info is not None else path.lstat()
         require(
             stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode), "unknown storage object"
         )
@@ -31,7 +31,7 @@ def inventory(roots, *, exclude=()):
         if stat.S_ISDIR(s.st_mode):
             with os.scandir(path) as items:
                 for item in items:
-                    visit(Path(item.path), label)
+                    visit(Path(item.path), label, item.stat(follow_symlinks=False))
         else:
             totals["files"] += 1
             totals["logical"] += s.st_size

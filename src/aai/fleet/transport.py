@@ -396,8 +396,12 @@ def transfer(root, job, grant, namespace):
             "inputs/" + model,
             "qualifications/" + grant["stratum"],
             "releases/" + release,
-            "references/" + schedule,
-            "references/" + schedule + ".groups",
+            # Native and diagnostic comparisons consume no policy reference.
+            *(
+                ("references/" + schedule, "references/" + schedule + ".groups")
+                if t["audits"]
+                else ()
+            ),
             "attempts/" + t["key"],
         ]
         if namespace == "production":

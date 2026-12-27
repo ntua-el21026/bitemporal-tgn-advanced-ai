@@ -585,7 +585,11 @@ def _swap_rows(result, frame, group, available, positions):
             left, right = base["cuts"][str(n)], branch["cuts"][str(n)]
             data = dependency(base["trace"][:n], branch["trace"][:n])
             divergence = compare_state(
-                right["state"], left["state"], result["nodes"], "M1"
+                right["state"],
+                left["state"],
+                result["nodes"],
+                "M1",
+                collect_errors=False,
             )
             changed, support = set(), set()
             different = moved = eligible = 0

@@ -18,9 +18,9 @@ def _score(op, layout, pin):
     scores, access = [], []
     for q in layout:
         values, trace = op.score(q.input)
-        require(not trace["writes"] and op.identity() == pin, "mutating score")
         scores.append(list(values))
         access.append(trace)
+        require(not trace["writes"] and op.identity() == pin, "mutating score")
     return scores, access
 
 
@@ -56,7 +56,9 @@ def observe(events, layout, op, reads, writes, *, twin=None):
             and twin.identity() == op.identity() == pin,
             "detached prediction or live state",
         )
-    else:
+    elif not scores or type(layout) is not tuple:
+        # A nonempty fixed tuple ends at the final per-query owner check.
+        # Other iterators may still execute code while reporting exhaustion.
         require(op.identity() == pin, "changed observation")
     current = Counter(str(i) for row in access for i in row["reads"])
     return {

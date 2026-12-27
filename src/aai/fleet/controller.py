@@ -311,6 +311,17 @@ class Controller:
 
         check(self)
         self.configure()
+        if self.standing:
+            # The live ledger may predate incremental standing dispatch.
+            self.db.executescript("""
+                create table if not exists captures(token text primary key, size integer not null,
+                    body blob not null, mac blob not null);
+                create index if not exists pending_state on tasks(state,id,ready);
+                create index if not exists pending_attempts on attempts(id,generation)
+                    where ended is null;
+                create index if not exists resident_lane on attempts(lane,started desc)
+                    where status in ('captured','accepted');
+            """)
 
     def row(self):
         return self.db.execute("select * from control").fetchone()
@@ -390,10 +401,11 @@ class Controller:
         fields(config, namespace=self.ns, code=self.version)
         if "standing" in config:
             require(not self.dev, "standing placement requires operator and policy")
-            self.standing = standing.load(self.folder, config)
+            delegation = standing.load(self.folder, config)
         else:
-            self.standing = None
+            delegation = None
         if config == self.config:
+            self.standing = delegation
             self.stamp = stamp
             return
         slots = config["slots"]
@@ -455,6 +467,10 @@ class Controller:
                     g["placement"] == _placement(slots[lane]),
                     "changed active lane",
                 )
+            if delegation:
+                standing.retain(self.folder, config, delegation, g)
+        self.standing = delegation
+        self.to_advance = None
         self.stamp = stamp
         self.config, self.slots = config, slots
         self.cached = None
@@ -742,16 +758,24 @@ class Controller:
     def _proposal(self):
         from .policy import timing
 
-        changed = (
-            self.db.execute(
-                "select count(*) from attempts where ended is not null"
-            ).fetchone()[0],
-            self.row()["assessment"],
-        )
-        if getattr(self, "changed", None) != changed:
-            self.advance()
-            self.changed = changed
-        if self.row()["mode"] != "running":
+        if self.standing and self.reviewed:
+            standing.advance(self)
+        else:
+            changed = (
+                self.db.execute(
+                    "select count(*) from attempts where ended is not null"
+                ).fetchone()[0],
+                self.row()["assessment"],
+            )
+            if getattr(self, "changed", None) != changed:
+                self.advance()
+                self.changed = changed
+        if (
+            self.row()["mode"] != "running"
+            or not self.db.execute(
+                "select 1 from tasks where state='ready' limit 1"
+            ).fetchone()
+        ):
             return []
         at = time_ns()
         if self.reviewed:
@@ -772,6 +796,48 @@ class Controller:
                 "select lane,grant from attempts where ended is null and status!='captured'"
             )
         }
+        busy = {g["boot"] for g in active.values()}
+        locked = {g["boot"] for g in active.values() if g["task"]["exclusive"]}
+        free = {
+            k: s
+            for k, s in self.slots.items()
+            if k not in active and s["boot"] not in locked and self.present(k, at)
+        }
+        if not free:
+            reason = {
+                name: "busy"
+                if name in active
+                else "exclusive reservation"
+                if s["boot"] in locked
+                else "unavailable or stale registration"
+                for name, s in self.slots.items()
+            }
+            if getattr(self, "idle", None) != reason:
+                with self.db:
+                    n = self.db.execute(
+                        "select count(*) from tasks where state='ready'"
+                    ).fetchone()[0]
+                    self.log("wait", reasons=reason, ready=n)
+                self.idle = reason
+            return []
+        for lane, slot in free.items():
+            last = self.db.execute(
+                """select grant from attempts where lane=? and status in ('captured','accepted')
+                   order by started desc limit 1""",
+                (lane,),
+            ).fetchone()
+            if last:
+                previous = json.loads(last[0])
+                t = previous["task"]
+                free[lane] = slot | {"resident": t["member"]}
+                if (
+                    previous.get("resident_width", 1) > 1
+                    and self.standing
+                    and previous.get("standing") == self.standing["identity"]
+                ):
+                    free[lane]["siblings"] = t["unit"], t["profile"]
+        if self.standing and self.reviewed:
+            return standing.plan(self, at, free)
         measured = {}
         for key, payload, output in self.db.execute(
             "select id,grant,output from attempts where status='accepted' and id like 'R%'"
@@ -804,34 +870,6 @@ class Controller:
             ready.append(t | {"since": r["ready"], "prior": r["release"]})
         if not ready:
             return []
-        busy = {g["boot"] for g in active.values()}
-        locked = {g["boot"] for g in active.values() if g["task"]["exclusive"]}
-        free = {
-            k: s
-            for k, s in self.slots.items()
-            if k not in active and s["boot"] not in locked and self.present(k, at)
-        }
-        if not free:
-            reason = {
-                name: "busy"
-                if name in active
-                else "exclusive reservation"
-                if s["boot"] in locked
-                else "unavailable or stale registration"
-                for name, s in self.slots.items()
-            }
-            if getattr(self, "idle", None) != reason:
-                with self.db:
-                    self.log("wait", reasons=reason, ready=len(ready))
-                self.idle = reason
-            return []
-        for lane, slot in free.items():
-            last = self.db.execute(
-                "select grant from attempts where lane=? and status='accepted' order by ended desc limit 1",
-                (lane,),
-            ).fetchone()
-            if last:
-                free[lane] = slot | {"resident": json.loads(last[0])["task"]["member"]}
         budget_doc = None
         if not self.dev:
             ready = [
@@ -865,9 +903,9 @@ class Controller:
         if not grants:
             return []
         if self.standing:
-            budget_doc = standing.proposal(self, grants, time_ns())
-            return {k: v["key"] for k, v in budget_doc["wave"].items()}, budget_doc
-        if self.reviewed:
+            require(self.dev and not self.reviewed, "unsigned production placement")
+            budget_doc = standing.proposal(self, grants, at)
+        elif self.reviewed:
             budget_doc = self.admit(at, grants)
             if budget_doc is None:
                 row = self.db.execute(
@@ -923,10 +961,11 @@ class Controller:
         if not proposal:
             return []
         grants, budget_doc = proposal
+        self._volume_cut = None
         issued = []
         delayed = None
         schedules = set()
-        for lane, key in sorted(grants.items()):
+        for lane, key in grants.items() if self.standing else sorted(grants.items()):
             t = self.ready[key]
             if t.get("reference"):
                 require(key[:3] not in schedules, "duplicate reference writer")
@@ -1134,6 +1173,11 @@ class Controller:
         else:
             grant.update(stop=deadline - 10**9, collect_until=deadline)
         require(time_ns() < grant["stop"], "close reserve")
+        measured = (
+            physical.prepare(self, grant)
+            if self.standing and not t["exclusive"]
+            else None
+        )
         with self.db:
             self.db.execute("begin immediate")
             require(self.row()["mode"] == "running", "paused")
@@ -1148,7 +1192,7 @@ class Controller:
             require(gen, "stale readiness")
             grant["generation"] = gen[0]
             if getattr(self, "standing", None) and not t["exclusive"]:
-                physical.reserve(self, grant)
+                physical.reserve(self, grant, measured)
             now = time_ns()
             self.db.execute(
                 "insert into attempts(token,id,generation,lane,grant,started,expires,status) values(?,?,?,?,?,?,?,?)",
@@ -1190,10 +1234,7 @@ class Controller:
     def _runtime(self, t):
         if self.dev:
             return self._reader(t).case.decision["runtime"]
-        u = self.units[t["unit"]]
-        return read(
-            admission.decision_path(self.root, (u.dataset, u.model, u.training_seed))
-        )["runtime"]
+        return read(standing.member_path(self.root, t["member"]))["runtime"]
 
     def dispatch(self, g):
         # Only the initial dispatch owns a separate interruption meter.
@@ -1276,13 +1317,13 @@ class Controller:
         release=None,
         guard=None,
     ):
+        if guard is not None:
+            commit_start = monotonic_ns()
         with self.db:
             self.db.execute("begin immediate")
             token = row["token"]
             if guard is not None and not guard(row):
                 return False
-            if guard is not None:
-                commit_start = monotonic_ns()
             current = self._active(row)
             if current is None or any(
                 current[k] != row[k] for k in ("status", "expires", "beat")
@@ -1339,13 +1380,17 @@ class Controller:
             if self.graph[row["id"]]["exclusive"]:
                 acceptance.seal(self.db, self.journal, token)
             self.log(state, token=token, reason=detail)
-        if json.loads(row["grant"]).get("physical"):
-            physical.settle(self)
+            if state == "accepted" and getattr(self, "to_advance", None) is not None:
+                self.to_advance.add(row["id"])
         if guard is not None:
             with self.db:
                 self.log(
                     "commit", token=token, elapsed_ns=monotonic_ns() - commit_start
                 )
+
+        if json.loads(row["grant"]).get("physical"):
+            self._volume_cut = None
+            physical.settle(self)
 
     def publish(self, row, job):
         # A duplicate notification may refer to a previously completed generation.
