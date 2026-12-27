@@ -9,7 +9,7 @@ from time import time_ns
 from .. import admission, campaign
 from ..design import require
 from ..lineage import digest, fields, pins
-from . import authority, budget, graph, storage
+from . import authority, budget, graph, numerics, storage
 
 
 def readers(cap, permit, inventory):
@@ -48,6 +48,23 @@ def readers(cap, permit, inventory):
         for profile in slot["envelopes"]:
             qualified.setdefault(profile, set()).add(slot["runtime"])
     for spec in remote:
+        eligible = qualified
+        if "members" in spec:
+            members = set(spec["members"])
+            require(members and len(members) == len(spec["members"]), "reader members")
+            eligible = {}
+            jobs = graph.compile_plan()
+            matched = set()
+            for s in cap["slots"].values():
+                for key in s["allowed"]:
+                    task = jobs[key]
+                    if (
+                        task["member"] in members
+                        and task["profile"] in spec["profiles"]
+                    ):
+                        matched.add(task["member"])
+                        eligible.setdefault(task["profile"], set()).add(s["runtime"])
+            require(matched == members, "unplaced reader member")
         name, cpu, identity = spec["name"], spec["cpu"], spec["host_id"]
         h = permit["hosts"][identity]
         fields(h, role="worker", protected=True, paid=False, held=False)
@@ -63,7 +80,10 @@ def readers(cap, permit, inventory):
             and budget.natural(spec["memory"])
             and cap["issued_ns"] < spec["until_ns"] <= h["until_ns"]
             and spec["profiles"]
-            and all(qualified[k] <= set(h["runtimes"]) for k in spec["profiles"])
+            and all(
+                k in eligible and eligible[k] <= set(h["runtimes"])
+                for k in spec["profiles"]
+            )
             and isinstance(spec["command"], list)
             and spec["command"]
             and all(isinstance(part, str) and part for part in spec["command"])
@@ -108,7 +128,27 @@ def configuration(cap, permit):
         require(budget.natural(spec["capture"][k]), "unbounded capture")
     pins(*spec.get("retain", []))
     jobs = graph.compile_plan()
-    for slot in cap["slots"].values():
+    for lane, slot in cap["slots"].items():
+        if (
+            "launch" in slot
+            or "numerical_launch" in permit
+            or numerics.COMPATIBLE in slot["members"]
+        ):
+            numerics.identity(lane, slot)
+            if "numerical_launch" in permit:
+                binding = permit["numerical_launch"]
+                fields(slot["launch"], scanner=binding["scanner"])
+                if numerics.COMPATIBLE in slot["members"]:
+                    fields(
+                        slot,
+                        role="cpu",
+                        host_id=binding["host_id"],
+                        runtime=binding["runtime"],
+                    )
+                    fields(
+                        permit["carry_from"]["members"],
+                        **{numerics.COMPATIBLE: binding["decision"]},
+                    )
         require(
             slot.get("allowed") and len(set(slot["allowed"])) == len(slot["allowed"]),
             "explicit task set required",
@@ -163,17 +203,7 @@ def retain(folder, config, auth, grant):
     require(pin in auth.get("retain", ()), "placement no longer authorized")
     archive = auth.setdefault("archive", {})
     if pin not in archive:
-        trust = folder / "placements" / (pin + ".trust")
-        if not trust.exists():
-            trust = folder
-        else:
-            require(
-                all(
-                    (trust / k).read_bytes() == (folder / k).read_bytes()
-                    for k in authority.CHAIN
-                ),
-                "different original trust anchors or campaign binding",
-            )
+        trust = authority.placement_trust(folder, pin, standing=True)
 
         def original(name, subdir, identity):
             pins(identity)
@@ -449,6 +479,8 @@ def bind(c, g, doc):
         "unapproved grant",
     )
     slot = c.slots[g["lane"]]
+    if "launch" in slot:
+        g["launch"] = numerics.identity(g["lane"], slot)
     if t["family"] == "isolated":
         if slot.get("resident_width", 1) > 1:
             g["resident_width"] = slot["resident_width"]
@@ -485,6 +517,13 @@ def verify(g, lanes, cap, now, *, collecting=False, identity=None):
     task = g["task"]
     lane = g["lane"]
     s = lanes["slots"][lane]
+    if "launch" in s:
+        fields(g, launch=numerics.identity(lane, s))
+    else:
+        require(
+            "launch" not in g and task["member"] != numerics.COMPATIBLE,
+            "unbound launch",
+        )
     pin = identity or digest(lanes)
     pins(pin, g["cut_id"])
     aligned = (
@@ -542,6 +581,9 @@ def worker(job, g, clock):
         "revoked lane",
     )
     verify(g, lanes, auth["capacity"], time_ns(), identity=auth["identity"])
+    from . import preparation
+
+    return preparation.worker_phase(auth["permit"], lanes, g)
 
 
 def check(c, g, now, *, collecting=False):

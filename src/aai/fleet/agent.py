@@ -13,7 +13,16 @@ from ..journal import Journal, atomic, private_dir
 from ..lineage import digest, fields
 from ..recovery import acceptance, commands, host
 from ..recovery.store import Store
-from . import authority, budget, capsule, graph, storage, transport
+from . import (
+    authority,
+    budget,
+    capsule,
+    graph,
+    numerics,
+    preparation,
+    storage,
+    transport,
+)
 from .deadline import writes_before
 
 
@@ -77,10 +86,14 @@ class Agent:
             ),
             "single-thread CPU environment",
         )
+        self.launch = None if development else numerics.startup(self.root, self.version)
+        self.worker_phase = None
         from ..operators import configure_cpu
 
         configure_cpu()
         self.runtime = digest(admission._current())
+        if self.launch:
+            fields(self.launch[1], runtime=self.runtime)
         self.allowed = os.sched_getaffinity(0)
         with host.shared(self.root):
             self.allocation = storage.sample(self.root, lane=True)
@@ -95,6 +108,7 @@ class Agent:
                 "boot": host._boot(),
                 "code": self.version,
                 "runtime": self.runtime,
+                **({"launch": self.launch[0]} if self.launch else {}),
                 "allocation": self.allocation,
                 "free": storage.available(self.root),
             },
@@ -120,7 +134,10 @@ class Agent:
         from .resident import Package, service
 
         setup = time.monotonic_ns()
-        with host.shared(job):
+        with (
+            host.shared(job),
+            preparation.worker_guard(getattr(self, "worker_phase", None)),
+        ):
             j = Journal(job, self.ns)
             reused = self.resident is not None and self.resident.key == g["admission"]
             if not reused:
@@ -225,7 +242,8 @@ class Agent:
             private_dir(self.root / "notice")
             clock = authority.recorded(self.root)
             if "profile" in clock:
-                _approval(job, g, clock)
+                self.worker_phase = _approval(job, g, clock)
+            numerics.grant(self.launch, g)
         fields(
             g,
             namespace=self.ns,
@@ -322,6 +340,8 @@ class Agent:
             "elapsed_ns": time.monotonic_ns() - started,
             "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         }
+        if self.launch:
+            result["launch"] = self.launch[0]
         if self.service:
             result["service"] = self.service
         if g.get("physical"):

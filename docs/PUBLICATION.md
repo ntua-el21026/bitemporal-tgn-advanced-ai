@@ -41,12 +41,23 @@ Inspect the controller's `handoff` and `events` tables on the local controller v
 
 If a mount fails during cleanup after the transfer or readback commits, the interruption record links to that payload event by `payload_seq`. Its elapsed time covers only the remainder of the operation. The original delivery or disposition stands. A rolled-back payload entry confers no deduction. Envelope counters cover the whole operation and remain separate from payload bytes. Partial I/O events count completed envelope reads and installations, excluding kernel caching and network overhead. They are lower bounds on traffic. Never add nested or concurrent times to the elapsed campaign clock.
 
+## Whole-member assessment
+
+The primary [assessment command](REPRODUCTION.md) runs after the diagnostic register closes. A signed standing placement can reserve independent readers in `assessment`. Each entry names a protected host and boot, CPU and physical core, memory allowance, expiry, and reader name. A remote entry also binds a fixed authenticated command for the isolated endpoint `python -m aai.assessment`. Reserve a separate controller core. Stop acquisition and collection on the assigned cores and keep the controller paused. Reader deadlines are independent of producer deadlines and remain within the active host and capacity windows. A placement without an assessment pool retains the serial procedure.
+
+The owner assigns entire members in descending order of predicted read time. The optional `assessment_ns` map covers every admitted member. In its absence, the scheduler uses the number of registered positions weighted by stream size. Neither estimate determines scientific inclusion. A completed member's authenticated physical projection can be staged with `aai.assessment.stage` while acquisition continues. Staging preserves the fresh admission check and the independent final read of every required group.
+
+A fresh reader receives one model-free projection, authenticated histories, the applicable predecessor commitments, and the member's complete dependency graph. The owner authenticates journal packets before transfer. Sessions bind the placement, implementation, ledger, source admission, and consumed inputs. The reader rechecks the native series, boundaries, and summary identities. The owner checks the returned group operands, seals, assignment consistency, and unchanged input stamps. Changed inputs and failed sessions trigger a fresh serial read of affected members. An unresolvable mismatch prevents release.
+
+The owner merges results in register order, reconciles the complete controller history, computes the statistical grids, and writes the edition and withholding records. Source locks, the original clock, all 1,342 units across 50 admitted members, and the signed assessment remain mandatory for recovery. The private readback record distinguishes startup, input preparation, framed bytes, packet service, reader elapsed time, memory, merge time, and serial fallback. Reader durations overlap. Framed bytes exclude network overhead, and small generated examples cannot establish production throughput.
+
 ## Generated checks
 
 From the repository root, use the CPU environment in the [operating guide](FLEET.md#offline-use). Each command selects an isolated development case. Temporary directories are outside the checkout. The block case uses generated operands and separate child processes. It cannot authorize or estimate a production run.
 
 ```bash
 export PYTHONPATH="$PWD/src:$PWD/tests"
+python -m unittest -v test_parallel_assessment
 python -m unittest -v test_handoff.Handoff.test_alias_and_mount
 python -m unittest -v test_handoff.Handoff.test_renewal_cut_and_fence
 python -m unittest -v test_handoff.Handoff.test_partial_diagnostic_copies

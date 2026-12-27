@@ -70,9 +70,18 @@ def assess(store):
         study = read_design()
         units = plan(study)
         folder = store.base / "assessment-tables"
+        from ..assessment import approved
+
+        readers = approved(store.root, clock)
         evidence = {}
         status = publication.reduce_store(
-            study, units, store.root, False, folder, assessment=evidence
+            study,
+            units,
+            store.root,
+            False,
+            folder,
+            assessment=evidence,
+            readers=readers,
         )
         require(
             status["verified"] == len(units)
@@ -100,6 +109,11 @@ def assess(store):
             "historical edition changed during assessment",
         )
         continuation.verification(store.root, report, original=True)
+        if readers is not None:
+            require(
+                readers == approved(store.root, clock),
+                "changed assessment authority or ledger",
+            )
         store.put("assessment", report)
         return digest(report)
 

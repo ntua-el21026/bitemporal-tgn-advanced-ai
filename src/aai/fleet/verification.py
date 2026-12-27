@@ -1164,7 +1164,8 @@ def _serve(source, out):
         start = monotonic_ns()
         sizes = meta["sizes"]
         require(
-            sum(sizes.values()) < memory and all(size > 0 for size in sizes.values()),
+            sum(sizes.values()) + len(encode(frame)) + 1 <= memory
+            and all(size > 0 for size in sizes.values()),
             "oversized read",
         )
         blocks = {k: v for k, v in blocks.items() if k in sizes}
@@ -1175,6 +1176,7 @@ def _serve(source, out):
                 "changed verification input",
             )
             blocks[pin] = raw
+            del raw
         require(blocks.keys() == sizes.keys(), "missing verification input")
         del frame["send"]
         received = monotonic_ns()
@@ -1201,6 +1203,33 @@ def _serve(source, out):
                 "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             },
         )
+        del meta, frame, sizes, output, failed
+
+
+class ReadCapacity(Exception):
+    """The complete transfer must fit before opening any packet payload."""
+
+
+def _read_budget(meta, cache, outbound, header, config, largest, memory, available):
+    """Bound serialized operands in both address spaces, including hot cache.
+
+    Cache keys name authenticated immutable bytes. Reuse never reduces the
+    endpoint's total input. A previous response may have retained blocks
+    until it sees the new frame. The writer copies one packet at a time.
+    """
+    sizes = meta["sizes"]
+    total = sum(sizes.values())
+    wire = header + config + sum(sizes[pin] for pin in outbound)
+    retained = sum(cache.values())
+    endpoint = max(total, retained) + header
+    if header > 32 << 20 or endpoint > memory:
+        raise ReadCapacity("reader input limit")
+    # Include the writer's temporary authentication copy or encoded frame,
+    # whichever is larger. Decoded objects are also subject to RLIMIT_AS.
+    demand = endpoint + wire + max(header, largest) + _RESULT_LIMIT
+    if demand > available:
+        raise ReadCapacity("concurrent read limit")
+    return total, wire, demand
 
 
 class Channel:
@@ -1238,6 +1267,8 @@ class Channel:
         self.recv = self.child.stdout.fileno()
         self.ready = None
         self.index = {}
+        self.cache = {}
+        self.reserved = 0
         self.claims = {}
         self.token = None
         self.data = bytearray()
@@ -1270,14 +1301,26 @@ class Channel:
         self.child.wait()
         self.pending.clear()
 
-    def submit(self, c, grant, scope, reader, rejected, parents, snapshot, until):
+    def submit(
+        self,
+        c,
+        grant,
+        scope,
+        reader,
+        rejected,
+        parents,
+        snapshot,
+        until,
+        *,
+        available=None,
+    ):
         stamps, histories, key = snapshot
         self.submitted = monotonic_ns()
         self.sent = self.reused = self.received = 0
         self.until = until
         self.token, self.scope = grant["token"], scope
         task = grant["task"]
-        blobs, index, sizes = {}, {}, {}
+        blobs, index, sizes, missing = {}, {}, {}, {}
 
         def add(source, create):
             if source in self.index:
@@ -1296,6 +1339,21 @@ class Channel:
                 name: add(("body", sha256(raw).digest()), lambda raw=raw: raw)
                 for name, raw in rows.items()
             }
+
+        def file(path, stamp):
+            source = (path, stamp, key)
+            if source in self.index:
+                pin, size = self.index[source]
+                self.reused += size
+                sizes[pin] = size
+                index[source] = (pin, size)
+            else:
+                # A non-hex placeholder has the exact length of the future
+                # hash. Unknown aliases count separately before reading them.
+                pin = f"p{len(missing):063x}"
+                missing[pin] = source
+                sizes[pin] = stamp[-1]
+            return pin
 
         original = {
             k: rec
@@ -1321,15 +1379,33 @@ class Channel:
             "parents": immutable(parents),
             "histories": immutable(histories),
             "files": {
-                path: add(
-                    (path, stamp, key),
-                    lambda path=path, stamp=stamp: _copy(c, [(path, stamp)])[path],
-                )
-                for path, stamp in stamps
-                if stamp is not None
+                path: file(path, stamp) for path, stamp in stamps if stamp is not None
             },
             "sizes": sizes,
         }
+        config = encode(self.config) + b"\n" if self.ready is None else b""
+        outbound = [*blobs, *missing]
+        preview = {"meta": meta, "binding": "0" * 64, "send": outbound}
+        self.inputs, wire_bound, self.reserved = _read_budget(
+            meta,
+            self.cache,
+            outbound,
+            len(encode(preview)) + 1,
+            len(config),
+            max((sizes[pin] for pin in missing), default=0),
+            self.spec["memory"],
+            float("inf") if available is None else available,
+        )
+        for placeholder, source in missing.items():
+            path, stamp, _ = source
+            raw = _copy(c, [(path, stamp)])[path]
+            pin = sha256(raw).hexdigest()
+            require(len(raw) == sizes.pop(placeholder), "changed packet size")
+            meta["files"][path] = pin
+            blobs[pin] = raw
+            sizes[pin] = len(raw)
+            index[source] = (pin, len(raw))
+        self.cache = sizes
         # Bind every claimed output to the content hash of the exact native
         # packet authenticated by this writer, including a reused prefix.
         hashes = {}
@@ -1350,9 +1426,10 @@ class Channel:
         )
         self.index = index
         self.pending = [memoryview(b) for b in [header, *blobs.values()][::-1]]
+        if config:
+            self.pending.append(memoryview(config))
         self.held = sum(map(len, self.pending))
-        if self.ready is None:
-            self.pending.append(memoryview(encode(self.config) + b"\n"))
+        require(self.held <= wire_bound, "unexpected verification frame growth")
         self.epoll.register(self.send, select.EPOLLOUT)
         self.submission = None
 

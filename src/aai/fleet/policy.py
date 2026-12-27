@@ -121,6 +121,7 @@ def _lanes(permit, proof, cap, *, folder=None):
     if folder is not None and "standing" in cap and authority._extended(folder):
         hosts, inventory = authority._extension(folder, permit, proof)
     check_slots(hosts, inventory, slots)
+    preparation.check_phase(hosts, cap)
     authority.storage_limits(hosts, inventory, cap["storage"])
     require(
         all(

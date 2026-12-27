@@ -54,8 +54,14 @@ def _enroll(root, lane, ns, name, dev):
         notice = root / "fleet/notices" / name
         notice.mkdir(mode=0o700, parents=True, exist_ok=True)
         transport.relay(Journal(root, ns), j, "clock")
+        config = budget.approved(root / "fleet", "lanes")
         for field in dict.fromkeys(
-            (*authority.chain(root / "fleet"), "activation.json", "activation.sig")
+            (
+                *authority.chain(root / "fleet"),
+                "activation.json",
+                "activation.sig",
+                *(("lanes.json", "lanes.sig") if "standing" in config else ()),
+            )
         ):
             transport.put(lane / "fleet" / field, (root / "fleet" / field).read_bytes())
     return {"enrolled": name}

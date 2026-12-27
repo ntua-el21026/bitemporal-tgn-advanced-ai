@@ -604,6 +604,13 @@ def verify_diagnostic(
     """The serial path streams each child. A detached reader has no publisher."""
     from ..progress import attempts, claims
 
+    if reader.journal.namespace == "production":
+        from ..sealed import Projection
+
+        require(
+            type(reader.case) is Projection,
+            "production readback requires a model-free projection",
+        )
     ids = task["groups"]
     unit = reader.units[task["unit"]]
     history = attempts(reader.journal, unit)

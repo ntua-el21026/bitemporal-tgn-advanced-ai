@@ -719,6 +719,7 @@ class _Review:
     imports: dict = field(default_factory=dict)
     admissions: dict = field(default_factory=dict)
     diagnosis: str | None = None
+    bindings: dict | None = None
 
     def reject(self, u, error, child=None):
         self.withheld.add(u.key if child is None else (u.key, child))
@@ -885,6 +886,8 @@ def _review_member(worker, owned, review, *, dispatch=False):
                 continue
             review.verified.add(u.key)
             review.observations[u.key] = series.pins
+            if review.bindings is not None:
+                review.bindings[u.key] = series.mapping
             if u.key in getattr(worker, "proofs", {}):
                 review.imports[u.key] = worker.proofs[u.key]
             if (
@@ -981,6 +984,27 @@ def _unadmitted(journal, owned, review, cause):
         review.evidence[u.key] = entry
 
 
+def _review_one(study, root, j, owned, transition, review, dispatch):
+    from .admission import decision_path
+    from .assessment import _projection
+
+    first = owned[0]
+    ident = first.dataset, first.model, first.training_seed
+    if j.namespace == "production" and not decision_path(root, ident).exists():
+        if not dispatch:
+            _unadmitted(j, owned, review, "missing admission")
+        return
+    try:
+        w = _projection(study, root, j, first, transition)
+    except _INVALID as exc:
+        review.errors[first.member] = str(exc)
+        if not dispatch:
+            _unadmitted(j, owned, review, "unavailable predictor evidence")
+        return
+    review.admitted.add(first.member)
+    _review_member(w, owned, review, dispatch=dispatch)
+
+
 def reduce_store(
     study,
     units,
@@ -992,10 +1016,9 @@ def reduce_store(
     *,
     observed_only=False,
     assessment=None,
+    readers=None,
 ):
     """Revalidate only available members. Missing parents propagate within their own graph."""
-    from .admission import decision_path
-    from .campaign import worker
     from .journal import Journal
     from .statistics import grids
 
@@ -1018,46 +1041,44 @@ def reduce_store(
     for u in units.values():
         if key is None or u.member == units[key].member:
             roster[u.member].append(u)
-    review = _Review()
-    for member, owned in roster.items():
-        if (
-            development
-            and observed_only
-            and not any(
+    if development and observed_only:
+        roster = {
+            m: owned
+            for m, owned in roster.items()
+            if any(
                 (j.folder(u) / "attempts.jsonl").exists()
                 or any(j.folder(u).glob("*.group"))
                 for u in owned
             )
-        ):
-            continue
-        first = owned[0]
-        ident = first.dataset, first.model, first.training_seed
-        if not development and not decision_path(root, ident).exists():
-            if not dispatch:
-                _unadmitted(j, owned, review, "missing admission")
-            continue
-        try:
-            if development:
-                w = worker(study, root, first, True)
-            else:
-                from .sealed import open_case
+        }
+    if readers is None:
+        review = _Review()
+        for owned in roster.values():
+            _review_one(study, root, j, owned, transition, review, dispatch)
+    else:
+        from . import assessment as parallel
 
-                w = continuation.reader(
-                    root,
-                    study,
-                    open_case(root, ident),
-                    j,
-                    readonly=True,
-                    doc=transition,
-                )
-        except _INVALID as exc:
-            review.errors[member] = str(exc)
-            if not dispatch:
-                _unadmitted(j, owned, review, "unavailable predictor evidence")
-            continue
-        review.admitted.add(member)
-        _review_member(w, owned, review, dispatch=dispatch)
-        del w
+        require(
+            not dispatch and key is None and assessment is not None,
+            "full independent assessment only",
+        )
+        if not development:
+            require(
+                readers == parallel.approved(root, transition["clock"]),
+                "unapproved assessment pool",
+            )
+        review, assessment["readback"] = parallel.reduce_members(
+            study,
+            root,
+            roster,
+            j,
+            transition,
+            readers
+            | {
+                "transition": digest(transition),
+                "clock": transition["clock"] if transition else None,
+            },
+        )
     if dispatch:
         return list(review.queue(study, development))
     if transition and assessment is not None:
@@ -1075,7 +1096,17 @@ def reduce_store(
             review.evidence,
             development,
         )
-        estimates = list(grids(study, review.post, sources, controls=controls))
+        if readers is None:
+            estimates = list(grids(study, review.post, sources, controls=controls))
+        else:
+            # Each independent reader validated local summary identities before
+            # transport. The owner checks them against the returned group rows
+            # and retains the private layout and tick checks for the full grid.
+            from .statistics import _grids
+
+            estimates = list(
+                _grids(study, review.post, sources, resample=True, controls=controls)
+            )
     _write(
         study,
         units,

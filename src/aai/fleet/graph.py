@@ -467,7 +467,9 @@ class DiagnosticIndex:
             targets = [
                 lane
                 for lane in self.edges[key]
-                if lane in free and not timing(task, free[lane])
+                if lane in free
+                and key not in free[lane].get("deferred", ())
+                and not timing(task, free[lane])
             ]
             if targets:
                 eligible[key] = targets

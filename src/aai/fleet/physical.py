@@ -2,7 +2,7 @@
 
 import hmac
 import json
-from time import time_ns
+from time import monotonic_ns, time_ns
 
 from ..design import require
 from ..journal import encode
@@ -12,6 +12,11 @@ from . import storage
 
 class CapacityHeld(OSError):
     """Retry this placement after a new observation, without draining its peers."""
+
+    def __init__(self, message, *, charge=None, lane_unavailable=False):
+        super().__init__(message)
+        self.charge = charge
+        self.lane_unavailable = lane_unavailable
 
 
 def _write(c, name, value):
@@ -115,6 +120,34 @@ def _settle(c, report, rows):
         )
 
 
+def _report(c):
+    """Always start a new controller with an authoritative inode inventory."""
+    start = monotonic_ns()
+    at = time_ns()
+    meter = getattr(c, "_volume", None)
+    if meter is False:
+        report = storage.sample(c.root)
+        mode, dirty = "walk", None
+    else:
+        # Never reuse a partially advanced index after timeout or exception.
+        c._volume = None
+        try:
+            if meter is None:
+                meter = storage.Volume(c.root)
+            report, initial, dirty = meter.snapshot(_ledger_files(c))
+            mode = "initial" if initial else "delta"
+            report.update(at=at, device=meter.device, free=storage.available(c.root))
+            c._volume = meter
+        except OSError:
+            if meter is not None:
+                meter.close()
+            else:
+                c._volume = False
+            mode, dirty = "reconcile", None
+            report = storage.sample(c.root)
+    return dict(report, inventory_ns=monotonic_ns() - start, method=mode, changed=dirty)
+
+
 def settle(c):
     # The single dispatcher owns the files. A restart repeats only the gap.
     require(not c.db.in_transaction, "inventory under writer lock")
@@ -127,21 +160,21 @@ def settle(c):
     ).fetchall()
     if not rows:
         return
-    report = storage.sample(c.root)
+    report = _report(c)
     with c.db:
         c.db.execute("begin immediate")
         _settle(c, report, rows)
 
 
-def _sidecars(c):
-    return sum(
-        p.stat().st_blocks * 512
-        for p in (
-            c.folder / ("control.sqlite" + suffix)
-            for suffix in ("", "-journal", "-wal", "-shm")
-        )
-        if p.is_file()
+def _ledger_files(c):
+    return (
+        c.folder / ("control.sqlite" + suffix)
+        for suffix in ("", "-journal", "-wal", "-shm")
     )
+
+
+def _sidecars(c):
+    return sum(p.stat().st_blocks * 512 for p in _ledger_files(c) if p.is_file())
 
 
 def prepare(c, grant):
@@ -150,7 +183,7 @@ def prepare(c, grant):
     prior = getattr(c, "_volume_cut", None)
     if prior is None:
         baseline = _sidecars(c)
-        local = storage.sample(c.root)
+        local = _report(c)
         c._volume_cut = local, baseline
     else:
         local, baseline = prior
@@ -184,7 +217,7 @@ def _worker(c, name, current):
                 "select 1 from attempts where lane=? and ended is null", (name,)
             ).fetchone()
         ):
-            raise CapacityHeld("no current volume report")
+            raise CapacityHeld("no current volume report", lane_unavailable=True)
     if (
         lane["boot"] != slot["boot"]
         or lane["runtime"] != slot["runtime"]
@@ -193,7 +226,9 @@ def _worker(c, name, current):
         or current
         and not 0 <= time_ns() - lane["at"] < slot["lease_ns"]
     ):
-        raise CapacityHeld("missing authenticated owner inventory")
+        raise CapacityHeld(
+            "missing authenticated owner inventory", lane_unavailable=True
+        )
     return lane
 
 
@@ -210,7 +245,7 @@ def _measure(c, grant, local, report):
         <= time_ns() - report[grant["lane"]]["at"]
         < c.slots[grant["lane"]]["lease_ns"]
     ):
-        raise CapacityHeld("worker report expired during claim")
+        raise CapacityHeld("worker report expired during claim", lane_unavailable=True)
     observed = {k: record["allocation"] for k, record in report.items()}
     tail = 0
     for name in names:
@@ -291,7 +326,7 @@ def reserve(c, grant, prepared):
             limits, volumes, [*live, charge], terms["capture"]["reserve"]
         )
     except ValueError as exc:
-        raise CapacityHeld("volume backpressure: " + str(exc)) from exc
+        raise CapacityHeld("volume backpressure: " + str(exc), charge=charge) from exc
     proof = {
         "at": time_ns(),
         "token": grant["token"],
@@ -300,6 +335,10 @@ def reserve(c, grant, prepared):
         "outside": terms["outside"],
         "inventory": observed,
         "observed": volumes,
+        "inventory_cost": {
+            name: prepared[0].get(name)
+            for name in ("at", "inventory_ns", "method", "changed")
+        },
         "overlap": live,
         "peak": peak,
     }

@@ -121,6 +121,7 @@ def _placement(slot):
                 "scratch",
                 "bandwidth",
                 "trial",
+                *(("launch", "members", "role") if "launch" in slot else ()),
             )
         }
     )
@@ -755,7 +756,7 @@ class Controller:
     def admit(self, at, offers):
         return review.admit(self, offers, self.clock(), at)
 
-    def _proposal(self):
+    def _proposal(self, deferred=None):
         from .policy import timing
 
         if self.standing and self.reviewed:
@@ -837,6 +838,9 @@ class Controller:
                 ):
                     free[lane]["siblings"] = t["unit"], t["profile"]
         if self.standing and self.reviewed:
+            for lane, blocked in (deferred or {}).items():
+                if lane in free:
+                    free[lane] = free[lane] | {"deferred": blocked}
             return standing.plan(self, at, free)
         measured = {}
         for key, payload, output in self.db.execute(
@@ -946,26 +950,46 @@ class Controller:
         return grants, budget_doc
 
     def schedule(self):
+        # A standing offer is conditional on the physical reservation. Recompute
+        # the matching after a rejected edge, retaining every committed owner.
+        self._volume_cut = None
+        issued = []
+        deferred = {}
+        while True:
+            count = sum(map(len, deferred.values()))
+            delayed = self._schedule_pass(issued, deferred)
+            if not self.standing or sum(map(len, deferred.values())) == count:
+                if delayed is not None and not issued:
+                    raise delayed
+                return issued
+
+    def _schedule_pass(self, issued, deferred):
         from .policy import Replan
 
         # A pending collection also protects against a slow placement probe,
         # proposal check or local approval read. Delivery has its own guard.
         boundary = self._next_collection()
         if boundary is not None and time_ns() >= boundary:
-            return []
+            return
         try:
             with _controller_window(boundary):
-                proposal = self._proposal()
+                proposal = self._proposal(deferred)
         except _Boundary:
-            return []
+            return
         if not proposal:
-            return []
+            return
         grants, budget_doc = proposal
-        self._volume_cut = None
-        issued = []
         delayed = None
         schedules = set()
         for lane, key in grants.items() if self.standing else sorted(grants.items()):
+            if self.standing and getattr(self, "readback", None):
+                from . import capture
+
+                if issued and self.readback.active:
+                    capture.supervise(self)
+                    capture.drain(self)
+                if capture.transferring(self):
+                    return
             t = self.ready[key]
             if t.get("reference"):
                 require(key[:3] not in schedules, "duplicate reference writer")
@@ -974,12 +998,32 @@ class Controller:
                 issued.append(self.claim(lane, t, budget_doc))
             except Replan as exc:
                 delayed = exc
+                if self.standing and self.reviewed:
+                    deferred.setdefault(lane, set()).add(key)
                 with self.db:
                     self.log("dispatch deferred", key=key, lane=lane, reason=str(exc))
+                if self.standing and self.reviewed:
+                    return delayed
                 continue
             except physical.CapacityHeld as exc:
+                if self.standing and self.reviewed:
+                    blocked = deferred.setdefault(lane, set())
+                    blocked.add(key)
+                    if exc.lane_unavailable:
+                        blocked.update(self.slots[lane]["allowed"])
+                    elif exc.charge is not None:
+                        # Only equivalent envelopes on this lane share the
+                        # same measured volume failure. Recheck all others.
+                        blocked.update(
+                            k
+                            for k in self.slots[lane]["allowed"]
+                            if storage.charge(self.slots[lane], self.graph[k])
+                            == exc.charge
+                        )
                 with self.db:
                     self.log("allocation deferred", key=key, lane=lane, reason=str(exc))
+                if self.standing and self.reviewed:
+                    return delayed
                 continue
             except (OSError, ValueError, KeyError) as exc:
                 with self.db:
@@ -993,10 +1037,8 @@ class Controller:
                             "update requests set state='withdrawn' where sequence=?",
                             (budget_doc["sequence"],),
                         )
-                break
-        if delayed is not None and not issued:
-            raise delayed
-        return issued
+                return
+        return delayed
 
     def present(self, name, at):
         slot = self.slots[name]
@@ -1012,6 +1054,12 @@ class Controller:
             if not file.exists() or (file.parent / "stop").exists():
                 return False
             record = transport.receive(file, self.link(name))
+            if "launch" in slot:
+                from . import numerics
+
+                fields(record, launch=numerics.identity(name, slot))
+            elif "launch" in record:
+                return False
             # Legacy wave reconciliation binds a fixed registration with only
             # the heartbeat time mutable. Volume telemetry belongs to standing grants.
             self.leases[name] = (
@@ -1424,6 +1472,8 @@ class Controller:
                 "invalid diagnostic fence",
             )
         else:
+            if "launch" in g:
+                fields(receipt, launch=g["launch"])
             fields(
                 receipt,
                 grant=digest(g),
@@ -1893,12 +1943,14 @@ class Controller:
         for row in self._pending():
             grant = json.loads(row["grant"])
             boundaries = [grant["stop"], transport.deadline(grant), row["next_ns"]]
-            if (
-                row["status"] == "captured"
-                and (row["next_ns"] or 0) <= since
-                and not getattr(self, "readback", None)
-            ):
-                next_at = min(next_at, since + 100_000_000)
+            if row["status"] == "captured" and (row["next_ns"] or 0) <= since:
+                readers = getattr(self, "readback", None)
+                channel = readers.active.get(row["token"]) if readers else None
+                if channel is None or channel.response is not None:
+                    # An idle reader cannot wake epoll for an unsubmitted row.
+                    next_at = min(next_at, since + 100_000_000)
+                else:
+                    boundaries.append(channel.until)
             if row["status"] == "issued":
                 boundaries.append(row["expires"])
             elif row["status"] == "transfer":
@@ -1916,14 +1968,15 @@ class Controller:
         self.reconcile()
         collected = monotonic_ns()
         try:
-            grants = self._issue()
             if getattr(self, "standing", None):
                 from . import capture
 
                 start_read = monotonic_ns()
                 capture.drain(self)
                 collected += monotonic_ns() - start_read
-            return grants
+                if capture.transferring(self):
+                    return []
+            return self._issue()
         finally:
             self.busy_ns = getattr(self, "busy_ns", 0) + monotonic_ns() - start
             self.collection_ns = getattr(self, "collection_ns", 0) + collected - start

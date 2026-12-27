@@ -1,14 +1,17 @@
 """Physical allocation and conservative admission charges in bytes."""
 
+import ctypes
 import os
 import stat
+import struct
+import weakref
 from collections import Counter
 from pathlib import Path
 
 from ..design import require
 
 
-def inventory(roots, *, exclude=()):
+def inventory(roots, *, exclude=(), observe=None):
     """One local snapshot. Include metadata files and count each allocated inode once."""
     seen = set()
     totals = Counter()
@@ -21,6 +24,8 @@ def inventory(roots, *, exclude=()):
             stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode), "unknown storage object"
         )
         inode = (s.st_dev, s.st_ino)
+        if observe is not None:
+            observe(path, s)
         if inode in seen:
             totals["aliases"] += 1
             return
@@ -39,6 +44,141 @@ def inventory(roots, *, exclude=()):
     for label, root in roots.items():
         visit(root, label)
     return dict(totals)
+
+
+class Volume:
+    """Track local directory changes while the controller owns the writer lock.
+
+    The durable journal uses publish-by-rename. Watch regular hard links as
+    well as directories so writes through other names also invalidate a cut.
+    On a lost event, subtree move or unsupported backend, discard the index.
+    """
+
+    _event = struct.Struct("iIII")
+    # MODIFY, ATTRIB, CLOSE_WRITE, MOVED_FROM/TO, CREATE, DELETE and SELF.
+    _watch = 0xFCE
+    _lost = 0xFC00  # DELETE_SELF, MOVE_SELF, UNMOUNT, OVERFLOW or IGNORED
+    _directory = 0x40000000
+
+    def __init__(self, root):
+        from ..recovery.host import _mount
+        from .events import Changes
+
+        if _mount(root)["filesystem"] not in ("ext4", "xfs", "tmpfs"):
+            raise OSError("fresh inventory required on this filesystem")
+        self.root = root
+        self.device = root.stat().st_dev
+        self.changes = Changes()
+        self.close = weakref.finalize(self, self.changes.close)
+        self.watches = {}
+        self.paths = {}
+        self.links = Counter()
+        self.sizes = {}
+        self.totals = Counter()
+
+    def _record(self, path, info):
+        directory = stat.S_ISDIR(info.st_mode)
+        require(directory or stat.S_ISREG(info.st_mode), "unknown storage object")
+        if info.st_dev != self.device:
+            raise OSError("secondary volume requires a fresh inventory")
+        inode = (info.st_dev, info.st_ino)
+        if directory or info.st_nlink > 1:
+            wd = self.changes.lib.inotify_add_watch(
+                self.changes.fd, os.fsencode(path), self._watch
+            )
+            if wd < 0:
+                raise OSError(ctypes.get_errno(), "volume watch")
+            if wd in self.watches and self.watches[wd] != path:
+                if directory:
+                    raise OSError("aliased directory")
+                if self.paths.get(self.watches[wd]) != inode:
+                    self.watches[wd] = path
+            else:
+                self.watches[wd] = path
+
+        if self.links[inode]:
+            self.totals["aliases"] += 1
+            self.totals.subtract(self.sizes[inode])
+        self.paths[path] = inode
+        self.links[inode] += 1
+        size = info.st_blocks * 512
+        row = {"local": size, "allocated": size}
+        if not directory:
+            row.update(files=1, logical=info.st_size)
+        self.sizes[inode] = row
+        self.totals.update(row)
+
+    def _events(self):
+        changed = set()
+        for _ in range(32):
+            try:
+                payload = os.read(self.changes.fd, 65536)
+            except BlockingIOError:
+                return changed
+            pos = 0
+            while pos < len(payload):
+                wd, mask, _, size = self._event.unpack_from(payload, pos)
+                pos += self._event.size
+                if (
+                    mask & self._lost
+                    or mask & self._directory
+                    and mask & 0x2C0
+                    or wd not in self.watches
+                ):
+                    raise OSError("ambiguous volume change")
+                path = self.watches[wd]
+                changed.add(path)
+                if size:
+                    name = os.fsdecode(payload[pos : pos + size].rstrip(b"\0"))
+                    changed.add(path / name)
+                pos += size
+        raise OSError("continuous volume activity")
+
+    def _refresh(self, path):
+        old = self.paths.pop(path, None)
+        if old is not None:
+            self.links[old] -= 1
+            if self.links[old]:
+                self.totals["aliases"] -= 1
+            else:
+                self.totals.subtract(self.sizes.pop(old))
+                del self.links[old]
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            info = None
+        if (
+            old
+            and self.links[old]
+            and (info is None or (info.st_dev, info.st_ino) != old)
+        ):
+            raise OSError("hard link changed names")
+        if info is not None:
+            if old is None and stat.S_ISDIR(info.st_mode):
+                inventory({"local": path}, observe=self._record)
+            else:
+                self._record(path, info)
+
+    def snapshot(self, mutable=()):
+        initial = not self.paths
+        if initial:
+            baseline = inventory({"local": self.root}, observe=self._record)
+            if self.totals != Counter(baseline):
+                raise OSError("unstable volume baseline")
+        updated = 0
+        # A concurrent publication during observation must be reflected in
+        # the same cut. A continuously changing root requires a fresh walk.
+        for attempt in range(3):
+            changes = self._events()
+            # Memory-mapped SQLite changes need not emit a directory event.
+            if not initial and not attempt:
+                changes.update(mutable)
+            if not changes:
+                return dict(self.totals), initial, updated
+            updated += len(changes)
+            for path in changes:
+                self._refresh(path)
+        raise OSError("unstable volume cut")
 
 
 def charge(slot, t):

@@ -1,11 +1,12 @@
 """Operator-attested isolation and append-only authority for a restored copy."""
 
+import json
 import os
 from hashlib import sha256
 from pathlib import Path
 
 from ..design import require
-from ..evidence import read
+from ..evidence import read, unique
 from ..fleet import authority, budget
 from ..lineage import digest, fields, pins
 from .store import Store
@@ -24,31 +25,69 @@ def originals(folder):
     ]
 
 
-def _history(folder, journal, clock, evidence):
+def _archived(folder, clock, name, pin, trust=None):
+    """Authenticate with the placement's own enrollment, even after rotation."""
+    pins(pin)
+    collection = "measurements" if name == "capacity" else "placements"
+    base = folder / collection / pin
+    pair = [base.with_suffix(suffix) for suffix in (".json", ".sig")]
+    require(
+        not base.parent.is_symlink()
+        and all(p.is_file() and not p.is_symlink() for p in pair),
+        "missing or redirected placement evidence",
+    )
+    raw, sig = (p.read_bytes() for p in pair)
+    if name == "lanes":
+        # Before authentication this flag can only demand the stricter path.
+        claim = json.loads(raw, object_pairs_hook=unique)
+        trust = authority.placement_trust(
+            folder, pin, standing="standing" in claim or "enrollment" in claim
+        )
+    record = authority.verify(trust, name, raw, sig)
+    fields(record, clock=clock)
+    require(digest(record) == pin, "substituted placement evidence")
+    return trust, record
+
+
+def _history(folder, journal, clock, evidence, *, standing=()):
     """Verify each distinct placement once, including its non-issuing measurement."""
     from ..fleet.transport import receive
 
-    def archived(collection, name, pin):
-        pins(pin)
-        base = folder / collection / pin
-        record = authority.verify(
-            folder,
-            name,
-            base.with_suffix(".json").read_bytes(),
-            base.with_suffix(".sig").read_bytes(),
-        )
-        fields(record, clock=clock)
-        require(digest(record) == pin, "substituted placement evidence")
-        return record
-
     history = {}
-    for pin in evidence:
-        cap = archived("measurements", "capacity", pin)
+
+    def add(pin, expected=None):
+        pins(pin)
         sample = receive(journal.base / "approval" / pin, journal.secret)
         fields(sample, phase="approval", evidence=pin)
-        lanes = archived("placements", "lanes", sample["placement"])
+        if expected is None:
+            trust, lanes = _archived(folder, clock, "lanes", sample["placement"])
+        else:
+            placement, trust, lanes = expected
+            fields(sample, placement=placement)
+        _, cap = _archived(folder, clock, "capacity", pin, trust)
         fields(lanes, evidence=pin, slots=cap["slots"])
+        fields(
+            cap,
+            binding=digest(budget.approved(trust, "binding")),
+            protected=True,
+            paid=False,
+        )
+        require(
+            ("standing" in lanes) == ("standing" in cap)
+            and lanes.get("enrollment") == cap.get("enrollment"),
+            "placement and capacity enrollments differ",
+        )
+        if "standing" in lanes:
+            fields(lanes, standing=digest(cap["standing"]))
+            fields(cap, pricing="diagnosis")
         history[pin] = digest(sample)
+
+    for placement in standing:
+        trust, lanes = _archived(folder, clock, "lanes", placement)
+        add(lanes["evidence"], (placement, trust, lanes))
+    for pin in evidence:
+        if pin not in history:
+            add(pin)
     return history
 
 
@@ -79,7 +118,6 @@ def _placements(primary, clock, evidence):
     from contextlib import closing
 
     from ..fleet import continuation
-    from ..fleet.transport import receive
 
     transition = continuation.load(primary.root)
     fields(transition, clock=clock)
@@ -94,26 +132,11 @@ def _placements(primary, clock, evidence):
             select distinct json_extract(cast(grant as text),'$.standing')
             from attempts where json_type(cast(grant as text),'$.standing') is not null
         """)
-        for (pin,) in lanes_used:
-            pins(pin)
-            base = folder / "placements" / pin
-            lanes = authority.verify(
-                folder,
-                "lanes",
-                base.with_suffix(".json").read_bytes(),
-                base.with_suffix(".sig").read_bytes(),
-            )
-            fields(lanes, clock=clock)
-            require(digest(lanes) == pin, "different standing placement")
-            journal = primary.journal
-            pins(lanes["evidence"])
-            sample = receive(
-                journal.base / "approval" / lanes["evidence"], journal.secret
-            )
-            fields(sample, placement=pin)
-            current.add(lanes["evidence"])
-    require(not prior.keys() & current, "mixed placement identity")
-    return prior | _history(folder, primary.journal, clock, current)
+        records = _history(
+            folder, primary.journal, clock, current, standing=(p for (p,) in lanes_used)
+        )
+    require(not prior.keys() & records.keys(), "mixed placement identity")
+    return prior | records
 
 
 def inventory(primary, publication, target):

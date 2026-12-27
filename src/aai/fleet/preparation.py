@@ -5,11 +5,13 @@ import fcntl
 import hmac
 import json
 import os
+import stat
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 
 from .. import admission, campaign, sealed
-from ..design import require
+from ..design import read_design, require
 from ..evidence import read, source
 from ..journal import Journal, encode, private_dir
 from ..lineage import digest, fields, pins
@@ -19,6 +21,93 @@ from ..recovery.store import Store
 from ..retrieval import member
 from ..sources import FREEZE
 from . import authority, budget, capsule, deadline, transport
+
+
+def check_phase(permit, cap):
+    """Bind the operator's suspension to the exact admitted cohort on each renewal."""
+    h = permit["hosts"][authority.role(permit, "preparer")]
+    if h.get("preparer_phase") == "inactive":
+        fields(h, admission_fence=digest(cap["admissions"]))
+        require(
+            cap["pricing"] == "diagnosis"
+            and "standing" in cap
+            and len(cap["admissions"]) == 50,
+            "inactive preparer is available only for standing diagnosis",
+        )
+        pins(*cap["admissions"].values())
+
+
+def _admission_fence(journal):
+    cohort = {}
+    for member_id in read_design().roster("diagnosis"):
+        result = sealed._signed(journal, sealed._name(journal, member_id))
+        fields(result, schema="n03-signed-admission-v1")
+        pins(result["decision"])
+        cohort["/".join(map(str, member_id))] = result["decision"]
+    return digest(cohort)
+
+
+def worker_phase(permit, lanes, grant):
+    """The signed lanes select the boot interlock before any numerical work."""
+    slot = lanes["slots"][grant["lane"]]
+    if slot["host_id"] == authority.role(permit, "preparer"):
+        return lanes.get("enrollment")
+
+
+@contextmanager
+def _phase_lock(expected, *, exclusive):
+    # The operator writes the new signed enrollment digest only under an exclusive
+    # flock on this same inode after all affected owners drain. No job can rotate it.
+    path = host._lock_path().with_suffix(".preparer")
+    if expected is None:
+        require(not path.exists() and not path.is_symlink(), "unbound preparer phase")
+        yield
+        return
+    pins(expected)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        node = os.fstat(fd)
+        require(
+            stat.S_ISREG(node.st_mode)
+            and node.st_uid == 0
+            and node.st_nlink == 1
+            and stat.S_IMODE(node.st_mode) == 0o444
+            and os.path.samestat(node, path.stat())
+            and os.read(fd, 65) == expected.encode("ascii"),
+            "stale or unprotected preparer phase",
+        )
+        yield
+    finally:
+        os.close(fd)
+
+
+def worker_guard(enrollment):
+    return _phase_lock(enrollment, exclusive=False)
+
+
+def _phase(root):
+    folder = root / "fleet"
+    if not (folder / "operator.pem").exists():
+        return {}, None
+    permit = authority.activation(folder)
+    enrollment = None
+    if authority._extended(folder):
+        permit, inventory = authority._extension(
+            folder, permit, budget.approved(folder, "binding")
+        )
+        enrollment = inventory["enrollment"]
+    partition = permit["hosts"][authority.role(permit, "preparer")]
+    if "worker_cpus" not in partition:
+        return {}, None
+    return partition, enrollment
+
+
+def _check_sizing(report, partition, clock):
+    fields(report, clock=clock)
+    fields(report["status"], admitted=50, verified=1342, withheld=0)
+    fields(partition, worker_fence=digest(report))
 
 
 def _separate(scope, slots, *, partition=None):
@@ -36,7 +125,10 @@ def _separate(scope, slots, *, partition=None):
             require(
                 partition
                 and partition.get("worker_cpus")
-                and partition.get("preparer_cpus"),
+                and (
+                    partition.get("preparer_cpus")
+                    or partition.get("preparer_phase") == "inactive"
+                ),
                 "dedicated preparation host",
             )
             fields(partition, role="preparer", sizing=False)
@@ -69,6 +161,8 @@ def check_lanes(root, slots):
         folder = root / "fleet"
         permit = authority.enrolled(folder, authority.activation(folder))
         partition = permit["hosts"][authority.role(permit, "preparer")]
+        if partition.get("preparer_phase") == "inactive":
+            fields(partition, admission_fence=_admission_fence(j))
     _separate(scope, slots, partition=partition)
     boot = host._boot()
     require(
@@ -95,6 +189,10 @@ def _permit(root, controller):
         paid=False,
     )
     _separate(scope, {})
+    partition, _ = _phase(root)
+    require(partition.get("preparer_phase") != "inactive", "preparer suspended")
+    if controller and partition.get("preparer_phase") == "sizing":
+        _check_sizing(Store(root, "production").get("assessment"), partition, clock)
     require(
         host._boot() == scope["controller" if controller else "boot"]
         and not (root / "link.key").exists()
@@ -157,8 +255,29 @@ def compute(root, operation, *, role, sizing=False):
 
     def perform():
         store = Store(root, "production")
-        with store.writer("handoff"):
+        partition, enrollment = _phase(root)
+        phase = partition.get("preparer_phase")
+        if partition:
+            require(
+                phase != "inactive"
+                and os.sched_getaffinity(0) <= set(partition["preparer_cpus"]),
+                "preparer outside active partition",
+            )
+            if role == "recovery" or sizing:
+                require(
+                    phase == "sizing" and not partition["worker_cpus"],
+                    "exclusive sizing placement required",
+                )
+                _check_sizing(store.get("assessment"), partition, scope["clock"])
+            else:
+                require(phase != "sizing", "exclusive recovery preparation")
+        with (
+            host.shared(root),
+            _phase_lock(enrollment, exclusive=phase == "sizing"),
+            store.writer("handoff"),
+        ):
             runtime = authorize(root, scope)
+            require(_phase(root)[1] == enrollment, "preparer changed during launch")
             journal = store.journal
             ticket = transport.receive(journal.base / "inputs", journal.secret)
             if role == "recovery":

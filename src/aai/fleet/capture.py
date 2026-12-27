@@ -12,7 +12,7 @@ from ..design import require
 from ..journal import Journal, encode, sync_directory
 from ..lineage import digest
 from . import storage, transport
-from .verification import Channel, _core, _dependencies, _stat, _units
+from .verification import Channel, ReadCapacity, _core, _dependencies, _stat, _units
 
 
 def _memory():
@@ -200,12 +200,10 @@ def _positions(c):
         used = {_core(cpu) for cpu in os.sched_getaffinity(0)}
         for cpu in cpus:
             core = _core(cpu)
-            if core in used or core in cores:
-                with c.db:
-                    c.log(
-                        "reader unavailable", core=cpu, reason="physical core overlap"
-                    )
-                continue
+            require(
+                core not in used and core not in cores,
+                "reader and writer physical core overlap",
+            )
             cores.add(core)
             name = f"local/{cpu}"
             positions[name] = {
@@ -214,6 +212,7 @@ def _positions(c):
                 "boot": _boot(),
                 "memory": terms.get("reader_memory", terms["memory"] // len(cpus)),
                 "profiles": terms.get("reader_profiles"),
+                "members": terms.get("reader_members"),
             }
     for spec in terms.get("readers", []):
         name = spec["name"]
@@ -256,9 +255,9 @@ class _Readers:
                 and spec["host_id"] == c.slots[grant["lane"]]["host_id"]
             ):
                 continue
-            if (
-                spec["profiles"] is not None
-                and grant["task"]["profile"] not in spec["profiles"]
+            if any(
+                spec.get(scope) is not None and grant["task"][field] not in spec[scope]
+                for scope, field in (("profiles", "profile"), ("members", "member"))
             ):
                 continue
             if (
@@ -312,6 +311,13 @@ class _Readers:
                     status=ch.child.returncode,
                 )
 
+    def available_bytes(self):
+        # A channel must retain its full reservation through the response,
+        # even after its pipe has drained. Idle channels still hold bytes.
+        active = sum(ch.reserved for ch in self.active.values())
+        cached = sum(sum(ch.cache.values()) for ch in self.idle.values())
+        return min(_memory(), self.binding["memory"] - active - cached)
+
     def start(self, c, spec, grant, scope, reader, rejected, parents, snapshot):
         name = spec["name"]
         ch = self.idle.pop(name, None)
@@ -332,6 +338,7 @@ class _Readers:
                 parents,
                 snapshot,
                 min(end, time_ns() + end - grant["stop"]),
+                available=self.available_bytes(),
             )
             ch.response = None
             self.active[ch.token] = ch
@@ -345,7 +352,9 @@ class _Readers:
                     scope=scope,
                     binding=ch.binding,
                     writer_ns=monotonic_ns() - start,
-                    input_bytes=ch.held,
+                    input_bytes=ch.inputs,
+                    reserved_bytes=ch.reserved,
+                    queued_bytes=ch.held,
                     reused_bytes=ch.reused,
                     concurrent=len(self.active),
                     remote="command" in spec,
@@ -455,6 +464,15 @@ def verify(c, row, g):
     ch = pool.active.get(token)
     if ch is not None and ch.response is None:
         return None
+    if ch is None:
+        rejected_names = pool.failures.get(token, ())
+        candidates = [
+            name for name in pool.available(c, g) if name not in rejected_names
+        ]
+        busy = {active.spec["name"] for active in pool.active.values()}
+        free = [name for name in candidates if name not in busy]
+        if not free and (candidates or pool.detached_only):
+            return None
     body, mac = c.db.execute(
         "select body,mac from captures where token=?", (token,)
     ).fetchone()
@@ -511,59 +529,47 @@ def verify(c, row, g):
         ch.response = None
         pool.idle[name] = ch
     else:
-        candidates = (
-            []
-            if getattr(c, "reader_refused", False)
-            else [
-                name
-                for name in pool.available(c, g)
-                if name not in pool.failures.get(token, ())
-            ]
-        )
-        busy = {active.spec["name"] for active in pool.active.values()}
-        free = [name for name in candidates if name not in busy]
-        if not free and (candidates or pool.detached_only):
-            return None
         reader = c._reader(g["task"])
         require(reader.case.key == g["admission"], "changed capture admission")
+        if not c.dev:
+            from ..recovery.host import _boot
+            from ..sealed import verify_sealed
+
+            # Both read paths decode a sealed physical projection. Neither
+            # may run a predictor or read back its own numerical production.
+            verify_sealed(reader.case)
+            require(_boot() != g["boot"], "producer cannot verify its own output")
         rejected = {int(k): v for k, v in prior["rejected"].items()}
-        if free:
-            name = min(
-                free,
-                key=lambda n: (
-                    n not in pool.idle
-                    or ("projection", reader.case.key) not in pool.idle[n].index,
-                    pool.service.get(n, 0),
-                ),
-            )
+        saturated = False
+        for name in sorted(
+            free,
+            key=lambda n: (
+                n not in pool.idle
+                or ("projection", reader.case.key) not in pool.idle[n].index,
+                pool.service.get(n, 0),
+            ),
+        ):
             spec = pool.positions[name]
-            terms = c.standing["capture"]
-            held = sum(
-                channel.held for channel in pool.active.values() if channel.pending
-            )
-            demand = sum(s[-1] for _, s in snapshot[0] if s)
-            if (
-                demand + held <= min(_memory(), terms["memory"])
-                and demand < spec["memory"]
-            ):
-                try:
-                    pool.start(c, spec, g, scope, reader, rejected, parents, snapshot)
-                    return None
-                except OSError as exc:
-                    pool.retry[name] = time_ns() + 1_000_000_000
-                    with c.db:
-                        c.log(
-                            "reader unavailable",
-                            token=token,
-                            reader=name,
-                            reason=str(exc),
-                        )
-            elif held:
+            try:
+                pool.start(c, spec, g, scope, reader, rejected, parents, snapshot)
                 return None
-        if pool.detached_only:
+            except ReadCapacity as exc:
+                reason = str(exc)
+                saturated = saturated or (
+                    reason == "concurrent read limit" and bool(pool.active)
+                )
+            except OSError as exc:
+                pool.retry[name] = time_ns() + 1_000_000_000
+                reason = str(exc)
+            with c.db:
+                c.log("reader unavailable", token=token, reader=name, reason=reason)
+        if pool.detached_only or saturated:
             return None
-        # The controller is independent of every producer. A transport outage
-        # never supplies evidence. Reopen the captured inputs from scratch.
+        # A disconnected transport or oversized snapshot cannot attest to
+        # anything. Stream a fresh model-free read on the independent owner.
+        metrics["fallback"] = (
+            "no eligible detached reader" if not free else "detached read unavailable"
+        )
         result = transport.verify_diagnostic(
             reader, g["task"], rejected, count=prior["installed"], expected=parents
         )
@@ -594,6 +600,12 @@ def verify(c, row, g):
     return (*result, guard)
 
 
+def transferring(c):
+    """Yield to epoll before opening another synchronous cold delivery."""
+    pool = getattr(c, "readback", None)
+    return pool is not None and any(ch.pending for ch in pool.active.values())
+
+
 def drain(c):
     """Flush ready answers first. Keep other readers busy across durable captures."""
     pending = c._pending()
@@ -601,31 +613,33 @@ def drain(c):
         return
     pool = _pool(c)
     now = time_ns()
-    # A captured lease has no further mailbox work. Its collection cutoff
-    # still fences the result. Uncaptured returns retain their earlier stop.
+    # Reconciliation has already tried the due mailboxes. A worker stop
+    # in the past cannot fence another owner's remaining collection time.
+    grants = {r["token"]: json.loads(r["grant"]) for r in pending}
     stop = min(
-        transport.deadline(json.loads(r["grant"]))
-        if r["status"] == "captured"
-        else json.loads(r["grant"])["stop"]
+        transport.deadline(g)
+        if r["status"] == "captured" or now >= g["stop"]
+        else g["stop"]
         for r in pending
+        for g in (grants[r["token"]],)
     )
-    pending.sort(key=lambda r: r["token"] not in pool.active)
+    pending.sort(
+        key=lambda r: (
+            r["token"] not in pool.active,
+            transport.deadline(grants[r["token"]]),
+        )
+    )
     for row in pending:
         if row["status"] != "captured" or (row["next_ns"] or 0) > now:
             continue
         ch = pool.active.get(row["token"])
         if ch is not None and ch.response is None:
             continue
-        g = json.loads(row["grant"])
+        g = grants[row["token"]]
         now = time_ns()
-        end = now + transport.deadline(g) - g["stop"]
-        if now >= stop or now >= g["stop"]:
-            continue
-        if ch is None and pool.active:
-            candidates = set(pool.available(c, g))
-            busy = {active.spec["name"] for active in pool.active.values()}
-            if candidates and candidates <= busy:
-                continue
+        end = min(transport.deadline(g), now + transport.deadline(g) - g["stop"])
+        if now >= stop:
+            break
         pool.detached_only = end > stop
         try:
             c._handoff(row, min(end, stop))

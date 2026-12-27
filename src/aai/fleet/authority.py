@@ -41,6 +41,37 @@ def chain(folder):
     return CHAIN + (("enrollment.json", "enrollment.sig") if _extended(folder) else ())
 
 
+def placement_trust(folder, pin, *, standing):
+    """Use the original enrollment and unchanged campaign anchors for this grant."""
+    pins(pin)
+    trust = folder / "placements" / (pin + ".trust")
+    require(not trust.parent.is_symlink(), "redirected placement archive")
+    if not standing and not trust.exists() and not trust.is_symlink():
+        # Legacy bounded approvals predate enrollment and use the run anchors.
+        return folder
+    require(
+        trust.is_dir()
+        and not trust.is_symlink()
+        and not (trust / "reviewer.pem").exists()
+        and all(
+            (trust / k).is_file()
+            and not (trust / k).is_symlink()
+            and (trust / k).read_bytes() == (folder / k).read_bytes()
+            for k in CHAIN
+        ),
+        "missing or different original placement trust",
+    )
+    if _extended(trust):
+        require(
+            all(
+                (trust / k).is_file() and not (trust / k).is_symlink()
+                for k in ("enrollment.json", "enrollment.sig")
+            ),
+            "redirected enrollment",
+        )
+    return trust
+
+
 def _extended(folder):
     files = [folder / ("enrollment." + suffix) for suffix in ("json", "sig")]
     require(
@@ -48,6 +79,49 @@ def _extended(folder):
         "partial enrollment",
     )
     return files[0].exists()
+
+
+def _preparer_partition(permit, host, block, issued):
+    """A signed N03 partition may suspend, but cannot delete, the preparer."""
+    phase = block.get("preparer_phase")
+    require(
+        "preparer_cpus" in block
+        and "worker_cpus" in block
+        and issued + permit["close_ns"] < permit["prepare_until_ns"],
+        "invalid preparer authority or horizon",
+    )
+    allowed = {"preparer_cpus", "sizing"}
+    if phase == "sizing":
+        fields(block, worker_cpus=[], sizing=True)
+        pins(block["worker_fence"])
+        require(
+            block["preparer_cpus"] and not block.get("reader_cpus"),
+            "exclusive sizing requires a drained host",
+        )
+        return allowed | {"preparer_phase", "worker_fence"}
+    fields(block, sizing=False)
+    require(
+        "worker_until_ns" in block
+        and _positive(block["worker_until_ns"])
+        and issued < block["worker_until_ns"] <= host["until_ns"],
+        "invalid preparer worker interval",
+    )
+    allowed.add("worker_until_ns")
+    if phase is None:
+        require(block["preparer_cpus"], "invalid preparer split")
+        return allowed
+    fields(block, preparer_phase="inactive", preparer_cpus=[])
+    pins(block["admission_fence"])
+    require(
+        block["worker_cpus"]
+        and not block.get("reader_cpus")
+        and _positive(block["sizing_resume_ns"])
+        and block["worker_until_ns"] + permit["close_ns"]
+        <= block["sizing_resume_ns"]
+        < min(host["until_ns"], permit["prepare_until_ns"]),
+        "missing post-diagnosis sizing interval",
+    )
+    return allowed | {"preparer_phase", "admission_fence", "sizing_resume_ns"}
 
 
 def _extension(folder, permit, proof):
@@ -88,13 +162,7 @@ def _extension(folder, permit, proof):
         prep = h["role"] == "preparer"
         allowed = {"worker_cpus", "cpu_cores", "reader_cpus"}
         if prep:
-            allowed |= {"preparer_cpus", "worker_until_ns", "sizing"}
-            fields(partition, sizing=False)
-            require(
-                doc["issued_ns"] < partition["worker_until_ns"] <= h["until_ns"]
-                and partition["preparer_cpus"],
-                "invalid preparer split",
-            )
+            allowed |= _preparer_partition(permit, h, partition, doc["issued_ns"])
         require(
             h["role"] in ("worker", "preparer") and set(partition) <= allowed,
             "unapproved partition",
@@ -107,7 +175,7 @@ def _extension(folder, permit, proof):
         cores = partition["cpu_cores"]
         require(
             "worker_cpus" in partition
-            and cpus
+            and 0 < len(cpus) <= h["width"]
             and all(type(i) is int and i >= 0 and cores[str(i)] for i in cpus)
             and len({cores[str(i)] for i in cpus}) == len(cpus),
             "overlapping physical processors",
@@ -438,6 +506,10 @@ def verify(folder, name, raw, signature):
     operator, delegate = ((folder / k).read_bytes() for k in CHAIN[:2])
     if name == "activation":
         budget.verify_bytes(operator, raw, signature)
+        require(
+            all("preparer_phase" not in h for h in doc["hosts"].values()),
+            "preparer phase requires separate enrollment",
+        )
         return _permit(doc, operator, delegate)
     require("google_controller" not in doc, "controller selected only at activation")
     permit = activation(folder)

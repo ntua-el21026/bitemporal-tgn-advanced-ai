@@ -288,7 +288,82 @@ def _carry_payload(source, destination, descriptor):
     sync_directory(destination.parent)
 
 
-def carry(previous, target, ident, expected):
+def _origin_receipt(origin, journal, ticket, previous, scope, decision, member):
+    """Authenticate a single intervening carry or a completed platform check."""
+    from .. import sealed
+    from ..evidence import read
+    from . import authority, budget, preparation, requalification, transport
+
+    ident = tuple(decision["member"])
+    directory = origin / "fleet"
+    parent = authority.activation(directory)
+    source = Journal(origin, "production")
+    require(
+        not (directory / "revoked").exists()
+        and not (directory / "control.sqlite").exists()
+        and not (directory / "continuation.json").exists()
+        and not (origin / "evidence/pending-import.json").exists()
+        and digest(parent) == previous["carry_from"]["activation"]
+        and parent["continuation"]["previous_clock"]
+        == previous["continuation"]["previous_clock"]
+        and preparation._edition(origin) == ticket["edition"],
+        "changed admission origin",
+    )
+    prior = read(admission.decision_path(origin, ident))
+    original = authority.recorded(origin)
+    authority.check_clock(original, parent)
+    fields(prior, clock=original, member=list(ident))
+    key = digest(prior)
+    fields(sealed._signed(source, sealed._name(source, ident)), decision=key)
+    old = budget.approved(directory, "preparer")
+    fields(old, clock=original)
+    basis = {"scope": digest(old), "edition": ticket["edition"]}
+    receipt = preparation._receipt(source, basis, prior)
+    raw = transport.receive(source.base / receipt, source.secret)
+    expected = digest(decision)
+    if member in previous["carry_from"]["members"]:
+        record = transport.receive(journal.base / "carry" / expected, journal.secret)
+        require(
+            previous["carry_from"]["members"][member] == key
+            and decision == prior | {"clock": scope["clock"]}
+            and digest(decision["runtime"]) in scope["runtimes"]
+            and record
+            == {
+                "schema": "aai-admission-carry-v1",
+                "member": member,
+                "activation": digest(parent),
+                "target": digest(previous),
+                "prior": key,
+                "decision": expected,
+                "ticket": basis,
+                "receipt": raw,
+            },
+            "different intervening admission",
+        )
+    else:
+        check = scope["platform_check"]
+        item = check["members"][member]
+        fields(item, decision=key, runtime=digest(decision["runtime"]))
+        record = transport.receive(journal.base / "probes" / key, journal.secret)
+        fields(
+            record,
+            source=key,
+            scope=digest(scope),
+            ticket=basis,
+            boot=check["boot"],
+            decision=expected,
+            runtime=decision["runtime"],
+        )
+        require(
+            previous["from_ns"] <= record["at"] < check["until_ns"]
+            and requalification._changed(prior, record["runtime"], scope["clock"])
+            == decision,
+            "different historical platform check",
+        )
+    return {"origin": raw, "intermediate": record}
+
+
+def carry(previous, target, ident, expected, *, origin=None):
     """Carry one approved sibling admission before the new controller starts.
 
     The external preparation receipt belongs to the original decision. Keep it
@@ -391,13 +466,29 @@ def carry(previous, target, ident, expected):
             code=admission._implementation(),
         )
         require(
-            decision == row["decision"]
-            and digest(decision) == expected
-            and digest(decision["runtime"])
-            in set(old_scope["runtimes"]) & set(scope["runtimes"]),
+            decision == row["decision"] and digest(decision) == expected,
             "unqualified sibling decision",
         )
-        receipt = preparation._receipt(before, ticket, decision)
+        runtime = digest(decision["runtime"])
+        if origin is None:
+            require(
+                runtime in set(old_scope["runtimes"]) & set(scope["runtimes"]),
+                "unqualified sibling runtime",
+            )
+            receipt = preparation._receipt(before, ticket, decision)
+            evidence = transport.receive(before.base / receipt, before.secret)
+        else:
+            require(
+                permit["carry_from"]["verified_runtimes"][member] == runtime
+                and not (previous / "fleet/revoked").exists(),
+                "unapproved historical runtime",
+            )
+            fields(old_scope, clock=prior)
+            with (origin / "evidence/import.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                evidence = _origin_receipt(
+                    origin, before, ticket, earlier, old_scope, decision, member
+                )
         case = sealed.open_case(previous, ident)
         require(case.key == expected, "changed physical projection")
         fields(
@@ -451,7 +542,7 @@ def carry(previous, target, ident, expected):
                 "prior": expected,
                 "decision": key,
                 "ticket": ticket,
-                "receipt": transport.receive(before.base / receipt, before.secret),
+                "receipt": evidence,
             },
         )
         inactive()
