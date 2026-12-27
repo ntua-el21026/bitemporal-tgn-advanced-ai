@@ -106,10 +106,17 @@ def _qualify(store, cpus, model):
     pairs = [(100, 100)] * 15 if generated else None
     with store.writer("qualification"), store.cost("qualification"):
         require(model in inputs.ROUTES, "qualification model")
+        trace = None
         if store.branch == "independent":
-            from .independent import authorize
+            from . import detached
+            from .independent import _restored_trace, authorize
 
-            require(model == "M2" and authorize(store), "restored qualification")
+            require(model == "M2", "restored qualification")
+            if detached.single(store.clock()):
+                trace = _restored_trace(store)
+                started = time_ns()
+            else:
+                authorize(store)
         q = host.qualify(
             store.root,
             store.namespace,
@@ -118,6 +125,11 @@ def _qualify(store, cpus, model):
             model=model,
             branch=store.branch,
         )
+        if trace is not None:
+            store.put(
+                "trace-qualification/" + q["stratum"],
+                {"trace": trace, "qualification": _identity(q), "started_ns": started},
+            )
         store.put("qualifications/" + q["stratum"], q)
     return q["stratum"]
 
@@ -190,6 +202,20 @@ def review_inputs(store, model, *, stratum=None):
         evidence = digest(assessment)
     q = qualification(store, model, stratum)
     require(q["clock"] == manifest["clock"], "qualification clock")
+    if isolation:
+        from . import detached
+
+        if detached.single(q["clock"]):
+            detached.runtime(store, digest(case.decision["runtime"]))
+            row = store.get("trace-qualification/" + q["stratum"])
+            fields(row, trace=trace, qualification=_identity(q))
+            require(
+                store.get("trace-completion")["durable_ns"]
+                <= row["started_ns"]
+                <= time_ns()
+                and q["context"]["boot"] == host._boot(),
+                "qualification predates trace or uses a different boot",
+            )
     _deployment(case.decision["runtime"], q["context"])
     return {
         "case": case.key,
@@ -356,6 +382,10 @@ def grant(store, key, seal, decision, at, *, live):
             "physical recovery unbudgeted",
         )
         fields(proof, purpose="independent")
+        from . import detached
+
+        if detached.single(scope["clock"]):
+            fields(proof, release=seal)
         require(
             proof["cut"]["assessment"] == scope["assessment"],
             "changed independent assessment",

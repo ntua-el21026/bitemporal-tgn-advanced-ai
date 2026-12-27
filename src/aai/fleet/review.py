@@ -1,6 +1,6 @@
-"""An external reviewer exchanges signed, immutable responses with one dispatcher.
+"""One dispatcher consumes external or delegated, signed responses.
 
-Only the reviewer's public key is present. Directory pointers are hints. The
+The dispatcher holds only public decision keys. Directory pointers are hints. The
 SQLite transaction determines which request and wave are current.
 """
 
@@ -8,12 +8,13 @@ import argparse
 import json
 import os
 from pathlib import Path
+from time import time_ns
 
 from ..design import require
 from ..evidence import read, unique
 from ..journal import atomic, encode
 from ..lineage import digest, fields, pins
-from . import budget, graph
+from . import authority, budget, graph
 from .transport import put
 
 
@@ -68,6 +69,11 @@ def request(c, offers, clock, now):
             "created_ns": now,
             "request_until": limit,
         }
+        if clock.get("profile") == authority.PROFILE:
+            from . import policy
+
+            row["supervise_until"] = c.supervise_until
+            row["operands"] = policy.inputs(c, row)
         with c.db:
             c.db.execute(
                 "update requests set state='superseded' where state in ('pending','approved')"
@@ -90,7 +96,7 @@ def request(c, offers, clock, now):
 
 
 def prepare(row, terms):
-    """Build the exact unsigned statement offline. Review and signing are external."""
+    """Build a statement from a subset of the original proposed pairs."""
     keys = ("namespace", "plan", "code", "sequence", "cut", "cut_id", "slots", "scope")
     doc = {k: row[k] for k in keys}
     require(not set(doc) & terms.keys(), "terms changed request")
@@ -117,12 +123,14 @@ def prepare(row, terms):
 
 def deliver(folder, file, signature):
     """Install detached input before publishing the response pointer. Safe to repeat."""
-    raw = file.read_bytes()
-    sig = signature.read_bytes()
+    return install(folder, file.read_bytes(), signature.read_bytes())
+
+
+def install(folder, raw, sig):
     doc = json.loads(raw, object_pairs_hook=unique)
-    budget.check_signature(folder, raw, sig)
     pins(doc["request"])
     pin = digest(doc)
+    authority.verify(folder, "decisions/" + pin, raw, sig)
     base = folder / "decisions" / pin
     put(base.with_suffix(".json"), raw)
     put(base.with_suffix(".sig"), sig)
@@ -135,6 +143,10 @@ def admit(c, offers, clock, now):
     ref = digest(row)
     path = c.folder / "responses" / (ref + ".json")
     if not path.exists():
+        if clock.get("profile") == authority.PROFILE:
+            from . import policy
+
+            policy.submit(c, row)
         return None
     pin = read(path)["identity"]
     pins(pin)
@@ -173,6 +185,8 @@ def admit(c, offers, clock, now):
             c.log("review expired", sequence=sequence, decision=pin)
         return None
     doc = budget._recompute(pin, budget.encode_json(doc), c.ns)
+    if clock.get("profile") == authority.PROFILE:
+        now = time_ns()
     budget.fresh(doc, now, digest(c.cut()))
     with c.db:
         previous = c.db.execute(
@@ -191,6 +205,10 @@ def admit(c, offers, clock, now):
                 sequence=sequence,
                 decision=pin,
                 wait_ns=now - row["created_ns"],
+                profile=clock.get("profile", "external"),
+                reason=doc.get("reason"),
+                remaining_ns=doc.get("remaining_ns"),
+                fit=doc.get("fit"),
             )
         else:
             require(previous[0] == pin, "conflicting decision")
@@ -218,6 +236,24 @@ def valid_issue(c, g, now):
         and c.row()["mode"] == "running",
         "assignment identity",
     )
+    if doc.get("profile") == authority.PROFILE:
+        from . import policy
+
+        permit, cap = policy.current(c.folder, doc["scope"]["clock"], now)
+        fields(doc, evidence=digest(cap), **authority.binding(permit))
+        fields(c.config, slots=cap["slots"], evidence=digest(cap))
+        require(
+            doc["admissions"].items() <= cap["admissions"].items(),
+            "changed admission authority",
+        )
+        require(c.present(g["lane"], now), "lost live placement")
+        now = time_ns()
+        require(now < cap["expires_ns"], "lost placement protection")
+        if not g["task"]["exclusive"]:
+            require(
+                g["admission"] == cap["admissions"][g["task"]["member"]],
+                "changed admission",
+            )
     offer = doc["wave"][g["lane"]]
     require(
         offer["key"] == g["task"]["key"]

@@ -436,7 +436,8 @@ def _progress(store, w, slot, budget, prefix, ticket, row, source):
     """Recover authenticated progress separately from the launch verdict."""
     from .chunks import interrupted_rows
 
-    if not row.get("audit") and store.has(prefix + "/answers"):
+    comparable = not slot.audit or source is not None
+    if comparable and not row.get("audit") and store.has(prefix + "/answers"):
         try:
             # Even a complete answer and matching audit cannot replace a receipt.
             result = {}
@@ -450,8 +451,14 @@ def _progress(store, w, slot, budget, prefix, ticket, row, source):
             )
             row.update(started=True, served_exact=True, verified_exact=True)
             return
-        except READ_ERROR:
-            pass
+        except READ_ERROR as exc:
+            # The signed reference may itself have lost a nested group.
+            if (
+                isinstance(exc, FileNotFoundError)
+                and exc.filename
+                and Path(exc.filename).is_relative_to(store.base / "references")
+            ):
+                comparable = False
     if row["audit"] or slot.role == "native":
         return
     for name, field in [("answers", "served"), ("audit", "audit_served")]:
@@ -480,7 +487,7 @@ def _progress(store, w, slot, budget, prefix, ticket, row, source):
                 row["started"] = True
                 n += len(g.queries)
                 row[field] = max(row[field] or 0, n)
-            if closed and n == row["offered"] and name == "answers":
+            if comparable and closed and n == row["offered"] and name == "answers":
                 row["served_exact"] = True
         except READ_ERROR:
             # Only the already authenticated prefix establishes progress.
@@ -578,13 +585,10 @@ def _records(store, key, slots, cache, proposal, committed):
         calendars, budget, case, manifest = cache[model]
         w = calendars[slots[0].schedule]
         schedule = workload.metadata(w)
-        if slots[0].audit:
-            source = store.get("references/" + w.schedule)
-        else:
-            source = None
     except READ_ERROR as exc:
         scope_error = "input_or_release_" + type(exc).__name__
 
+    source = None
     prior = None
     for number, path in enumerate(paths):
         record = committed.get(number)
@@ -596,7 +600,9 @@ def _records(store, key, slots, cache, proposal, committed):
         if not block_error:
             try:
                 begin = store.get(path + "/begin")
-                q, seal = gates.check(store, case, manifest, release=begin["release"])
+                qualification, seal = gates.check(
+                    store, case, manifest, release=begin["release"]
+                )
                 grant = begin["grant"]
                 require(
                     grant
@@ -605,6 +611,13 @@ def _records(store, key, slots, cache, proposal, committed):
                     ),
                     "grant lineage",
                 )
+                q = qualification
+                # A lost cold reference prevents verification, but the grant,
+                # ticket and physical query layout still identify child work.
+                if slots[0].audit and source is None:
+                    reference = store.get("references/" + w.schedule)
+                    require(isinstance(reference, dict), "invalid reference")
+                    source = reference
                 fields(
                     begin["preflight"],
                     stratum=q["stratum"],
@@ -644,7 +657,12 @@ def _records(store, key, slots, cache, proposal, committed):
                         prior = seal
                     block_error = "external_" + "_".join(decision["reasons"])
             except READ_ERROR as exc:
-                block_error = "unclosed_or_invalid_block_" + type(exc).__name__
+                reason = (
+                    "unavailable_reference_"
+                    if slots[0].audit and source is None and q is not None
+                    else "unclosed_or_invalid_block_"
+                )
+                block_error = reason + type(exc).__name__
         rows = []
         last = 0
         for pos, slot in enumerate(slots, 1):
@@ -726,6 +744,12 @@ def _records(store, key, slots, cache, proposal, committed):
                         release=seal,
                         grant=digest(begin["grant"]),
                     )
+                    if slot.audit and source is None:
+                        fields(
+                            ticket,
+                            block_id=begin["block_id"],
+                            reservation=begin["pre"]["reservation"],
+                        )
                     _check_time(w, ticket["at"])
                 authenticated = True
                 marker = store.has(prefix + "/started")
@@ -739,7 +763,7 @@ def _records(store, key, slots, cache, proposal, committed):
                         audit_attempted=True,
                         audit_id=obligation["attempt"],
                     )
-                if not context:
+                if not context or (slot.audit and source is None):
                     continue
                 receipt = store.get(prefix + "/receipt")
                 fields(receipt, ticket=digest(ticket))

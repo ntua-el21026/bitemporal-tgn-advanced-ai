@@ -267,7 +267,27 @@ def capacity(slots):
             )
 
 
-def place(ready, free, busy, at):
+def _priority(task):
+    """Prefer the prespecified controls and their first isolated cuts when ready."""
+    if task["member"] in ("collegemsg/M1/27611", "mooc/M1/27611", "mooc/M2/27611"):
+        if task["family"] == "controls":
+            return 0 if ":no_delay:" in task["key"] else 1
+        if task["member"] == "collegemsg/M1/27611":
+            if task["family"] == "isolated" and task["groups"][0] in (
+                2,
+                919,
+                1730,
+                2654,
+                3517,
+                4399,
+            ):
+                return 2 if task["key"].endswith((":7611:-#4399", ":-:-#4399")) else 3
+            if task["family"] == "original" and task["key"].endswith(":7611:-"):
+                return 4
+    return 5
+
+
+def place(ready, free, busy, at, *, opening=False):
     """Maximize distinct bounded choices, then fill remaining compatible capacity.
 
     N03 uses disjoint slots. N04 occupies whole boots. Neither matching grants
@@ -282,7 +302,14 @@ def place(ready, free, busy, at):
     tasks = {}
     causes = {k: Counter() for k in free}
     by_host = {k: s["boot"] if exclusive else k for k, s in free.items()}
-    for t in sorted(ready, key=lambda t: t.get("since", at) - t["critical"] * 10**6):
+
+    def priority_key(t):
+        return (
+            _priority(t) if opening else 0,
+            t.get("since", at) - t["critical"] * 10**6,
+        )
+
+    for t in sorted(ready, key=priority_key):
         edges = {}
         for name, s in free.items():
             why = reason(t, s, at)
@@ -308,6 +335,7 @@ def place(ready, free, busy, at):
     order = sorted(
         options,
         key=lambda k: (
+            _priority(tasks[k]) if opening else 0,
             len(options[k]),
             tasks[k].get("since", at) - tasks[k]["critical"] * 10**6,
             k,

@@ -1,6 +1,6 @@
 """Restoration of the two preselected workloads on separate physical media.
 
-An external custodian supplies the signed isolation statement. It must bind the
+The selected authority supplies the signed isolation statement. It binds the
 primary device identities, restored device identities, the detached host boot,
 the copy manifest and the disconnection evidence. Local disk checks supplement
 that attestation. They cannot establish the independence of a storage backend.
@@ -16,12 +16,12 @@ from time import time_ns
 from .. import admission
 from ..design import read_design, require
 from ..evidence import current_summary, read
-from ..fleet import budget, capsule
+from ..fleet import authority, budget, capsule
 from ..journal import Journal
 from ..lineage import digest, fields, pins
 from ..sealed import open_case
 from ..worker import Worker
-from . import acceptance, commands, gates, host, inputs, workload
+from . import acceptance, commands, detached, gates, host, inputs, workload
 from .store import Store
 
 _DIAGNOSTIC = ("mooc", "M1", 27611)
@@ -55,7 +55,7 @@ def _media(proof, paths):
         primary and restored and primary.isdisjoint(restored),
         "independent physical volumes",
     )
-    visible = {_disk(p) for p in Path("/sys/class/block").iterdir()}
+    visible = {_disk(p) for p in Path("/sys/class/block").iterdir()} - {None}
     require(
         primary.isdisjoint(visible) and restored <= visible,
         "primary present or restored device missing",
@@ -66,18 +66,20 @@ def _media(proof, paths):
             _disk(Path("/sys/dev/block") / device) in restored,
             "dependency outside restored media",
         )
+    return visible
 
 
-def _attestation(store):
-    """Require the custodian's live, branch-specific attestation without issuing one."""
+def _attestation(store, proof=None):
+    """Require live, branch-specific isolation before copying or issuing."""
     require(
         store.namespace == "production" and store.branch == "independent",
         "production physical restoration only",
     )
-    proof = store.get("isolation")
+    if proof is None:
+        proof = store.get("isolation")
     require(
         proof == budget.approved(store.root / "fleet", "isolation"),
-        "missing external isolation authority",
+        "missing isolation authority",
     )
     clock = store.clock()
     fields(
@@ -99,7 +101,17 @@ def _attestation(store):
         <= clock["deadline_ns"],
         "expired physical isolation",
     )
-    _media(proof, [store.root, store.base])
+    outputs = [store.root, store.base]
+    if detached.single(clock):
+        outputs.extend(
+            [store.root / "n03-independent", store.root / "fleet/detached-decisions"]
+        )
+        originals = _paths(store.root)
+        visible = _media(proof, outputs + originals)
+        detached.permissions(originals, outputs)
+        detached.evidence(store.root / "fleet", proof, visible, time_ns())
+    else:
+        _media(proof, outputs)
     return digest(proof)
 
 
@@ -117,7 +129,8 @@ def authorize(store):
         and inventory["code"] == sha256(Path(__file__).read_bytes()).hexdigest(),
         "unknown restore point or changed exercise implementation",
     )
-    _media(proof, _paths(store.root))
+    if not detached.single(proof["clock"]):
+        _media(proof, _paths(store.root))
     return isolation
 
 
@@ -127,6 +140,20 @@ def _paths(root):
     folder = root / "n03/production/members" / case
     source = root / "sources/mooc.json"
     db = Path(current_summary(root / "sources", "mooc")["identity"]["database"][0])
+    chain = authority.chain(root / "fleet")
+    extra = []
+    if authority.single(root / "fleet"):
+        from ..sources import _sealed
+
+        _sealed(db)
+        _sealed(root / "fleet/control.sqlite")
+        extra = [
+            root / "n03/production/authority.key",
+            root / "n03/production/clock",
+            root / "fleet/measurements",
+            root / "fleet/placements",
+            *detached.originals(root / "fleet"),
+        ]
     return [
         root / "n03/production",
         root / "n04/production/primary",
@@ -134,7 +161,8 @@ def _paths(root):
         root / "fleet/control.sqlite",
         root / "sources/index.json",
         root / "fleet/decisions",
-        root / "fleet/reviewer.pem",
+        *(root / "fleet" / name for name in chain),
+        *extra,
         source,
         db,
         folder / "manifest",
@@ -204,7 +232,11 @@ def _inventory(primary, disks, target=None):
     cut = acceptance.cut(primary)
     comparison = _comparison(primary)
     require(cut == acceptance.cut(primary), "concurrent primary publication")
+    extra = {}
+    if authority.single(primary.root / "fleet"):
+        extra = detached.inventory(primary, cut, target)
     return {
+        **extra,
         "publication": cut,
         "primary_disks": sorted(disks),
         "paths": _logical_paths(primary.root),
@@ -231,11 +263,13 @@ def manifest(primary):
 def prepare(root):
     """Rebind verified input copies. Neither release nor host qualification transfers."""
     store = Store(root, "production", exercise=True)
+    proof = budget.approved(root / "fleet", "isolation")
+    isolation = _attestation(store, proof) if authority.single(root / "fleet") else None
     with host.shared(root), store.writer("restore"), store.cost("restore"):
-        proof = budget.approved(root / "fleet", "isolation")
         require(store.once("isolation", lambda: proof) == proof, "isolation conflict")
-        isolation = _attestation(store)
-        _media(proof, _paths(root))
+        if isolation is None:
+            isolation = _attestation(store)
+            _media(proof, _paths(root))
         original = Store(root, "production")
         inventory = _inventory(original, proof["primary_disks"], store)
         require(digest(inventory) == proof["manifest"], "restored manifest differs")
@@ -263,6 +297,9 @@ def trace_scope(store):
     key = inventory["decision"]
     source = capsule.manifest(store.journal, key)
     require(digest(source) == inventory["capsule"], "changed restored capsule")
+    clock = store.clock()
+    if detached.single(clock):
+        detached.runtime(store, digest(source["decision"]["runtime"]))
     return {
         "branch": store.branch,
         "namespace": store.namespace,
@@ -274,7 +311,7 @@ def trace_scope(store):
         "case": key,
         "host": host._boot(),
         "runtime": source["decision"]["runtime"],
-        "clock": store.clock(),
+        "clock": clock,
         "unit": workload.exercise()[0],
         "stratum": digest([isolation, key, "trace"]),
     }
@@ -287,7 +324,8 @@ def trace(root, *, decision):
 
     # Establish the outer deadline before opening restored inputs.
     pins(decision)
-    scope = budget.approved(root / "fleet", "decisions/" + decision)["scope"]
+    prefix = "detached-decisions/" if detached.single(store.clock()) else "decisions/"
+    scope = budget.approved(root / "fleet", prefix + decision)["scope"]
     proof = budget.verify(root, scope, decision, time_ns(), live=True)
     fields(proof, purpose="independent")
     clock = store.clock()
@@ -329,17 +367,20 @@ def _trace(store, decision, stop):
             diagnosis == expected["diagnosis"] and isolation == authorize(store),
             "diagnostic recovery differs",
         )
-        return store.put(
-            "trace",
-            {
-                "scope": scope,
-                "decision": decision,
-                "issued": issued,
-                "diagnosis": diagnosis,
-                "completed_ns": time_ns(),
-                "cutoff_ns": stop,
-            },
-        )
+        row = {
+            "scope": scope,
+            "decision": decision,
+            "issued": issued,
+            "diagnosis": diagnosis,
+            "completed_ns": time_ns(),
+            "cutoff_ns": stop,
+        }
+        pin = store.put("trace", row)
+        if detached.single(scope["clock"]):
+            store.put(
+                "trace-completion", {"trace": digest(row), "durable_ns": time_ns()}
+            )
+        return pin
 
 
 def _restored_trace(store):
@@ -358,6 +399,17 @@ def _restored_trace(store):
         - proof["reserve_ns"],
         "late restored trace",
     )
+    if detached.single(scope["clock"]):
+        receipt = store.get("trace-completion")
+        fields(receipt, trace=digest(row))
+        require(
+            row["completed_ns"] <= receipt["durable_ns"] < row["cutoff_ns"]
+            and all(
+                (store.base / key).stat().st_ctime_ns < row["cutoff_ns"]
+                for key in ("trace", "trace-completion")
+            ),
+            "late or incomplete detached trace",
+        )
     case = open_case(store.root, _DIAGNOSTIC)
     reader = Worker(
         read_design(), case, _journal(store, scope["isolation"]), readonly=True

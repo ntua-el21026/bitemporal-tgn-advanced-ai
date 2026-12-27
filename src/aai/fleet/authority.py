@@ -1,0 +1,318 @@
+"""Run-bound verification. A protected trust anchor selects exactly one profile."""
+
+import json
+import subprocess
+from functools import lru_cache
+from hashlib import sha256
+from pathlib import Path
+
+from ..design import require
+from ..evidence import unique
+from ..journal import Journal
+from ..lineage import digest, fields, pins
+
+PROFILE = "single-operator-v1"
+POLICY = "bounded-v1"
+CHAIN = (
+    "operator.pem",
+    "policy.pem",
+    "activation.json",
+    "activation.sig",
+    "binding.json",
+    "binding.sig",
+)
+
+
+def single(folder):
+    # The trust directory is provisioned out of band. Never try another key.
+    selected = (folder / "operator.pem").exists()
+    require(
+        selected == (folder / "policy.pem").exists()
+        and selected != (folder / "reviewer.pem").exists(),
+        "missing or mixed trust anchors",
+    )
+    return selected
+
+
+def chain(folder):
+    return CHAIN if single(folder) else ("reviewer.pem",)
+
+
+@lru_cache(maxsize=8)
+def _public(key):
+    # Require canonical encodings, including for the distinct-key comparison.
+    result = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-pubout"],
+        input=key,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    require(key == result.stdout, "noncanonical public key")
+    return sha256(key).hexdigest()
+
+
+def role(permit, name):
+    (match,) = [k for k, v in permit["hosts"].items() if v["role"] == name]
+    return match
+
+
+def _positive(*values):
+    return all(type(n) is int and n > 0 for n in values)
+
+
+def _permit(doc, operator, delegate):
+    from .budget import COURSE_END
+
+    fields(
+        doc,
+        purpose="activation",
+        stage="preparation",
+        profile=PROFILE,
+        policy=POLICY,
+        approved=True,
+        paid=False,
+        stops_verified=True,
+        operator_sha256=_public(operator),
+        policy_sha256=_public(delegate),
+    )
+    pins(doc["run"], doc["plan"], doc["code"])
+    require(
+        operator != delegate
+        and doc["namespace"] in ("production", "development")
+        and _positive(
+            *(
+                doc[k]
+                for k in (
+                    "from_ns",
+                    "until_ns",
+                    "prepare_until_ns",
+                    "hard_ns",
+                    "close_ns",
+                    "max_work_ns",
+                    "max_collection_ns",
+                    "max_lease_ns",
+                    "dispatcher_uid",
+                    "policy_uid",
+                    "rpc_ns",
+                )
+            )
+        )
+        and doc["dispatcher_uid"] != doc["policy_uid"]
+        and doc["from_ns"]
+        < doc["until_ns"]
+        <= doc["prepare_until_ns"]
+        <= doc["hard_ns"]
+        <= COURSE_END
+        and doc["until_ns"] + doc["close_ns"] < doc["prepare_until_ns"]
+        and doc["max_work_ns"] > doc["close_ns"]
+        and doc["rpc_ns"] < doc["max_work_ns"],
+        "invalid delegation limits",
+    )
+    hosts = doc["hosts"]
+    require(
+        {h["role"] for h in hosts.values()}
+        == {"controller", "worker", "preparer", "restore", "custody"},
+        "incomplete topology",
+    )
+    for name in ("controller", "preparer", "restore", "custody"):
+        role(doc, name)
+    for identity, h in hosts.items():
+        fields(
+            h,
+            provider="oracle" if h["role"] == "controller" else "google",
+            paid=False,
+            held=False,
+            protected=True,
+        )
+        pins(identity, h["funding"], h["protection"])
+        require(
+            _positive(h["until_ns"], h["storage"])
+            and doc["from_ns"] < h["until_ns"] <= doc["hard_ns"],
+            "host limit",
+        )
+        if h["role"] in ("worker", "preparer", "restore"):
+            require(
+                h["runtimes"]
+                and _positive(
+                    *(h[k] for k in ("width", "memory", "scratch", "bandwidth"))
+                ),
+                "unbounded compute host",
+            )
+            pins(*h["runtimes"])
+        if h["role"] in ("controller", "restore"):
+            require(h["until_ns"] == doc["hard_ns"], "incomplete closure window")
+        if h["role"] == "preparer":
+            root = Path(h["root"])
+            require(
+                root.is_absolute()
+                and ".." not in root.parts
+                and h["until_ns"] >= doc["prepare_until_ns"],
+                "early preparer cutoff",
+            )
+    return doc
+
+
+def activation(folder):
+    return verify(
+        folder,
+        "activation",
+        (folder / "activation.json").read_bytes(),
+        (folder / "activation.sig").read_bytes(),
+    )
+
+
+def binding(permit):
+    return {
+        k: permit[k] for k in ("profile", "policy", "run", "code", "plan", "namespace")
+    } | {"activation": digest(permit)}
+
+
+def check_clock(clock, permit):
+    fields(
+        clock,
+        design="AAI-A-1.0",
+        activation=digest(permit),
+        **{k: permit[k] for k in ("profile", "policy", "run", "hard_ns", "close_ns")},
+    )
+    require(
+        permit["from_ns"] <= clock["start_ns"] < permit["until_ns"]
+        and clock["deadline_ns"] == clock["start_ns"] + 120 * 3600 * 10**9,
+        "run clock",
+    )
+
+
+def recorded(root):
+    """Authenticate the original clock even after closure, without reopening it."""
+    j = Journal(root, "production")
+    raw = (j.base / "clock").read_bytes()
+    require(j.sign(raw[32:]) == raw[:32], "clock authentication")
+    return json.loads(raw[32:], object_pairs_hook=unique)
+
+
+def provenance(root):
+    clock = recorded(root)
+    if "profile" not in clock:
+        require(
+            not (root / "fleet/operator.pem").exists(), "missing operator provenance"
+        )
+        return {}
+    permit = activation(root / "fleet")
+    fields(permit, namespace="production")
+    check_clock(clock, permit)
+    return {k: clock[k] for k in ("profile", "policy", "run", "activation")} | {
+        "attestation": "operator"
+    }
+
+
+def verify(folder, name, raw, signature):
+    from . import budget
+
+    doc = json.loads(raw, object_pairs_hook=unique)
+    if not single(folder):
+        require(
+            "profile" not in doc
+            and "profile"
+            not in (doc.get("scope", {}).get("clock") or doc.get("clock") or {}),
+            "foreign authorization profile",
+        )
+        budget.check_signature(folder, raw, signature)
+        return doc
+    operator, delegate = ((folder / k).read_bytes() for k in CHAIN[:2])
+    if name == "activation":
+        budget.verify_bytes(operator, raw, signature)
+        return _permit(doc, operator, delegate)
+    permit = activation(folder)
+    fields(doc, **binding(permit))
+    # Filenames and branches determine which principal may act. No key selector
+    # or self-declared role inside a response can broaden that policy.
+    if name.startswith(("decisions/", "detached-decisions/")):
+        detached = name.startswith("detached-decisions/")
+        allowed = ("independent", "release") if detached else ("wave", "release")
+        require(
+            doc["purpose"] in allowed and name.split("/")[1] == digest(doc),
+            "wrong decision domain",
+        )
+        scope = doc["scope"]
+        if doc["purpose"] != "wave":
+            fields(scope, branch="independent" if detached else "primary")
+        check_clock(scope["clock"], permit)
+        require(
+            scope["clock"]["start_ns"]
+            <= doc["issued_ns"]
+            < doc["expires_ns"]
+            <= min(scope["clock"]["deadline_ns"], permit["hard_ns"]),
+            "outside operator window",
+        )
+        if doc["purpose"] == "wave":
+            require(
+                "bounded" in doc or scope["stage"] == "diagnosis", "unbounded recovery"
+            )
+        delegated = not detached
+    else:
+        purposes = {
+            "preparer": "preparation",
+            "lanes": "lanes",
+            "binding": "binding",
+            "capacity": "capacity",
+            "isolation": "isolation",
+            "current": "current",
+        }
+        require(name in purposes, "unknown authority purpose")
+        fields(doc, purpose=purposes[name])
+        if name != "current":
+            check_clock(doc["clock"], permit)
+        delegated = name in ("preparer", "lanes")
+    budget.verify_bytes(delegate if delegated else operator, raw, signature)
+    if delegated:
+        proof = budget.approved(folder, "binding")
+        check_clock(proof["clock"], permit)
+        scope = doc.get("scope", doc)
+        fields(scope, clock=proof["clock"])
+        _delegated(doc, permit, proof)
+    return doc
+
+
+def _delegated(doc, permit, proof):
+    """Enforce the root ceilings even at consumers without a live policy process."""
+    from . import policy
+
+    if doc["purpose"] == "preparation":
+        require(doc == policy.preparer(permit, proof), "preparer outside delegation")
+        return
+    workers = {
+        proof["boots"][k]: h
+        for k, h in permit["hosts"].items()
+        if h["role"] == "worker"
+    }
+    pins(doc["evidence"])
+    if doc["purpose"] == "release":
+        scope = doc["scope"]
+        h = workers[scope["host"]]
+        require(
+            scope["runtime"] in h["runtimes"]
+            and scope["model"] in ("M1", "M2")
+            and doc["issued_ns"] < h["until_ns"],
+            "primary release placement",
+        )
+        return
+    policy.check_slots(permit, proof, doc["slots"])
+    if doc["purpose"] == "wave":
+        for offer in doc["wave"].values():
+            require(
+                offer["work_ns"] <= permit["max_work_ns"]
+                and offer["collection_ns"] <= permit["max_collection_ns"]
+                and offer["stop"] + offer["collection_ns"] + doc["reserve_ns"]
+                < permit["hard_ns"],
+                "wave exceeds delegated limits",
+            )
+        storage_limits(permit, proof, doc["storage"])
+
+
+def storage_limits(permit, proof, limits):
+    caps = {"controller": permit["hosts"][role(permit, "controller")]["storage"]}
+    for identity, boot in proof["boots"].items():
+        h = permit["hosts"][identity]
+        if h["role"] == "worker":
+            caps[boot] = h["storage"]
+    require(all(v["limit"] <= caps[k] for k, v in limits.items()), "storage ceiling")

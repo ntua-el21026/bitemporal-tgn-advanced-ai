@@ -726,7 +726,7 @@ def verify_size(workloads, result):
             and sample["workload"] == item.key
             and sample["stride"] == s
             and len(sample["sizes"]) == _creation_count(item, s)
-            and all(type(n) is int and n > 0 for n in sample["sizes"])
+            and all(type(n) is int and 0 < n <= pool for n in sample["sizes"])
             and sample["oversize"] == 0
             and 0 <= sample["retained_peak"] <= pool
             and sample["retained_peak"]

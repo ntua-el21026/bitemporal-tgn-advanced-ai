@@ -16,7 +16,7 @@ from pathlib import Path
 from . import analysis
 from .design import require
 from .journal import atomic
-from .lineage import digest
+from .lineage import digest, fields, pins
 from .plan import plan, positions, ready
 from .progress import attempts, claims
 
@@ -243,6 +243,37 @@ def _controls(study, units, status, tables, fragments, evidence, development):
     return result
 
 
+def execution(root):
+    """Report the oversight model without exposing operational identities."""
+    from .fleet.authority import provenance
+
+    record = provenance(root)
+    if not record:
+        return {}
+    return {
+        "profile": record["profile"],
+        "policy": record["policy"],
+        "attestation": record["attestation"],
+        "binding": digest(record),
+    }
+
+
+def _oversight(manifest):
+    if "execution" not in manifest:
+        return {}
+    from .fleet.authority import POLICY, PROFILE
+
+    label = manifest["execution"]
+    require(
+        manifest["namespace"] == "production"
+        and set(label) == {"profile", "policy", "attestation", "binding"},
+        "execution provenance",
+    )
+    fields(label, profile=PROFILE, policy=POLICY, attestation="operator")
+    pins(label["binding"])
+    return label
+
+
 def _write(
     study,
     units,
@@ -319,6 +350,8 @@ def _write(
         "namespace": namespace,
         "inputs": {name: sha256(data).hexdigest() for name, data in files.items()},
     }
+    if namespace == "production" and (label := execution(root)):
+        manifest["execution"] = label
     for name, data in files.items():
         atomic(folder / name, data)
     atomic(folder / "edition.json", packed(manifest))
@@ -355,6 +388,7 @@ class Edition:
                 digest(
                     [
                         self.namespace,
+                        self.execution,
                         self.members,
                         self.plan,
                         self.tables,
@@ -377,6 +411,7 @@ def open_edition(
     manifest = json.loads((folder / "edition.json").read_text())
     e = object.__new__(Edition)
     e.namespace = manifest["namespace"]
+    e.execution = _oversight(manifest)
     require(
         e.namespace in (("development",) if development else ("design", "production"))
         and digest(asdict(study)) == manifest["design"],
@@ -591,6 +626,7 @@ def open_edition(
         digest(
             [
                 e.namespace,
+                e.execution,
                 e.members,
                 e.plan,
                 e.tables,

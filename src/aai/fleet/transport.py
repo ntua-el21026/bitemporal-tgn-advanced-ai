@@ -282,7 +282,20 @@ def transfer(root, job, grant, namespace):
     target = Journal(job, namespace, True)
     size = 0
     if namespace == "production":
+        from . import authority
+
         size += relay(source, target, "clock")
+        if authority.single(root / "fleet"):
+            decision = grant["decision"]
+            pins(decision)
+            for name in (
+                *authority.chain(root / "fleet"),
+                f"decisions/{decision}.json",
+                f"decisions/{decision}.sig",
+            ):
+                size += put(
+                    secure(job / "fleet" / name, job), _read(root / "fleet" / name)
+                )
     if t["exclusive"]:
         src, dst = Store(root, namespace), Store(job, namespace)
         schedule = t["key"].split("/")[0]
@@ -302,8 +315,12 @@ def transfer(root, job, grant, namespace):
             names.append("assessment")
             path = decision_path(root, inputs.ROUTES[model], "recovery")
             size += put(job / path.relative_to(root), _read(path))
-            files = ["reviewer.pem"]
-            for pin in {record["decision"], grant["decision"]}:
+            files = [] if authority.single(root / "fleet") else ["reviewer.pem"]
+            for pin in (
+                {record["decision"]}
+                if not files
+                else {record["decision"], grant["decision"]}
+            ):
                 pins(pin)
                 files.extend(
                     "decisions/" + pin + suffix for suffix in (".json", ".sig")

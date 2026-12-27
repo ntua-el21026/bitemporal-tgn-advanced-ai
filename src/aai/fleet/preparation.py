@@ -18,7 +18,7 @@ from ..recovery import host, inputs
 from ..recovery.store import Store
 from ..retrieval import member
 from ..sources import FREEZE
-from . import budget, capsule, deadline, transport
+from . import authority, budget, capsule, deadline, transport
 
 
 def _separate(scope, slots):
@@ -47,7 +47,9 @@ def check_lanes(root, slots):
     _separate(scope, slots)
     boot = host._boot()
     require(
-        boot != scope["boot"] and all(s["boot"] != boot for s in slots.values()),
+        boot != scope["boot"]
+        and all(s["boot"] != boot for s in slots.values())
+        and ("profile" not in scope or boot == scope["controller"]),
         "controller cannot be a worker",
     )
 
@@ -296,7 +298,11 @@ def exchange(root, scope, role, members):
                 for name in (
                     "activation.json",
                     "activation.sig",
-                    "reviewer.pem",
+                    *[
+                        n
+                        for n in authority.chain(root / "fleet")
+                        if not n.startswith("activation.")
+                    ],
                     "preparer.json",
                     "preparer.sig",
                 ):

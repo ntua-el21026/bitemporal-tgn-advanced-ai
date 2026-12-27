@@ -13,8 +13,43 @@ from ..journal import Journal, atomic, private_dir
 from ..lineage import digest, fields
 from ..recovery import acceptance, commands, host
 from ..recovery.store import Store
-from . import budget, capsule, graph, transport
+from . import authority, budget, capsule, graph, transport
 from .deadline import writes_before
+
+
+def _approval(job, g, clock):
+    """Check the exact assignment before opening any member on a single-operator lane."""
+    from ..lineage import pins
+
+    pin = g["decision"]
+    pins(pin)
+    doc = budget.approved(job / "fleet", "decisions/" + pin)
+    fields(
+        doc,
+        namespace="production",
+        purpose="wave",
+        code=g["code"],
+        sequence=g["sequence"],
+        expires_ns=g["decision_until"],
+        cut_id=g["cut_id"],
+        profile=authority.PROFILE,
+    )
+    fields(doc["scope"], clock=clock)
+    fields(doc["wave"][g["lane"]], key=g["task"]["key"], stop=g["stop"])
+    slot = doc["slots"][g["lane"]]
+    fields(
+        slot, boot=g["boot"], cpu=g["cpu"], runtime=g["runtime"], lease_ns=g["lease_ns"]
+    )
+    member = g["task"]["member"]
+    if g["task"]["exclusive"]:
+        require(slot["releases"][member] == g["release"], "different timing release")
+    else:
+        require(
+            doc["admissions"][member] == g["admission"],
+            "different diagnostic admission",
+        )
+    budget._recompute(pin, budget.encode_json(doc), "production")
+    budget.fresh(doc, time.time_ns(), g["cut_id"])
 
 
 class Agent:
@@ -152,6 +187,9 @@ class Agent:
         if self.ns == "production":
             require(time.time_ns() < g["decision_until"], "expired dispatch")
             private_dir(self.root / "notice")
+            clock = authority.recorded(self.root)
+            if "profile" in clock:
+                _approval(job, g, clock)
         fields(
             g,
             namespace=self.ns,

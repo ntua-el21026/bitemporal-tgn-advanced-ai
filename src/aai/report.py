@@ -42,6 +42,14 @@ def note(text):
     display(Markdown(text))
 
 
+def execution_note():
+    note(
+        "**Single-operator study.** One investigator oversees execution and custody. "
+        "A rule-based service checks primary assignments. The computational checks "
+        "provide no external attestation of storage isolation."
+    )
+
+
 def table(headers, rows, caption=None):
     """Compact, escaped HTML with explicit headings and no implicit truncation."""
     from IPython.display import HTML, display

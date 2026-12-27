@@ -13,6 +13,7 @@ from ..journal import atomic
 from ..lineage import digest
 from ..plan import plan
 from ..publication import (
+    execution,
     fingerprints,
     history_files,
     history_rows,
@@ -325,6 +326,8 @@ def _write(folder, rows, edition, producer, assessment=None, publication=None):
         "context": data["context"],
         "inputs": fingerprints(files),
     }
+    if edition.execution:
+        manifest["execution"] = edition.execution
     if publication is not None:
         manifest["publication"] = publication
     for name, value in files.items():
@@ -369,7 +372,8 @@ def issue(store, folder):
             )
             edition = open_edition(study, source, expected=expected)
             require(
-                len(edition.plan) == len(edition.tables)
+                edition.execution == execution(store.root)
+                and len(edition.plan) == len(edition.tables)
                 and assessment["controls"]
                 == {
                     k: t["seal"]
@@ -448,6 +452,7 @@ def open_report(folder=FOLDER, *, development=False, store=None):
     require(
         manifest["schema"] == "aai-edition-v1"
         and manifest["predecessor"] == edition.identity
+        and manifest.get("execution") == (edition.execution or None)
         and namespace == edition.namespace
         and (namespace == "production") == bool(manifest["assessment"]),
         "stale or unrelated diagnostic predecessor",
@@ -456,6 +461,8 @@ def open_report(folder=FOLDER, *, development=False, store=None):
     rows = json.loads(raw)
     if namespace == "production":
         require(manifest.get("publication"), "missing publication ledger commitment")
+        if not public:
+            require(edition.execution == execution(store.root), "execution provenance")
     require(
         manifest["design"] == digest(asdict(study))
         and (namespace != "design" or not rows and manifest["producer"] is None),
@@ -469,6 +476,8 @@ def open_report(folder=FOLDER, *, development=False, store=None):
         and all((folder / k).read_bytes() == v for k, v in files.items()),
         "stale recovery edition",
     )
+    if edition.execution:
+        data["execution"] = edition.execution
     data.update(namespace=namespace, folder=str(folder))
     data["seal"] = digest(data)
     return data
@@ -476,13 +485,15 @@ def open_report(folder=FOLDER, *, development=False, store=None):
 
 def render(view, number=None):
     """Render only panels with eligible evidence and their exact source operands."""
-    from ..report import exhibit, withdraw
+    from ..report import execution_note, exhibit, withdraw
     from .figures import panels
 
     require(
         view["seal"] == digest({k: v for k, v in view.items() if k != "seal"}),
         "changed result table",
     )
+    if number in (None, "F22") and view.get("execution"):
+        execution_note()
     folder = Path(view["folder"])
     for identifier in [number] if number else ("F22", "F23", "F24"):
         current = set()

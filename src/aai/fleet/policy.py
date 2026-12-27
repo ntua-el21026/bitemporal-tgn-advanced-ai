@@ -1,0 +1,770 @@
+"""Restricted decisions for one operator-approved run on the controller host."""
+
+import argparse
+import json
+import os
+import socket
+import sqlite3
+import struct
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import time_ns
+
+from .. import admission, campaign, sealed
+from ..design import require
+from ..evidence import read, unique
+from ..journal import Journal, atomic, encode, private_dir
+from ..lineage import digest, fields, pins
+from ..recovery import gates, host
+from ..recovery.store import Store
+from . import authority, budget, deadline, graph, preparation, review, transport
+from .controller import readonly
+
+
+def _binding(folder, permit, clock):
+    proof = budget.approved(folder, "binding")
+    fields(proof, clock=clock)
+    boots = proof["boots"]
+    pins(proof["inventory"], *boots.values())
+    require(
+        set(boots)
+        == {
+            i
+            for i, h in permit["hosts"].items()
+            if h["role"] in ("preparer", "worker", "controller")
+        }
+        and len(set(boots.values())) == len(boots)
+        and boots[authority.role(permit, "controller")] == host._boot(),
+        "host inventory or controller boot changed",
+    )
+    return proof
+
+
+def preparer(permit, proof):
+    name = authority.role(permit, "preparer")
+    h = permit["hosts"][name]
+    return authority.binding(permit) | {
+        "purpose": "preparation",
+        "provider": "google",
+        "role": "cpu",
+        "approved": True,
+        "protected": True,
+        "held": False,
+        "paid": False,
+        "clock": proof["clock"],
+        "controller": proof["boots"][authority.role(permit, "controller")],
+        "boot": proof["boots"][name],
+        "root": h["root"],
+        "runtimes": h["runtimes"],
+        "until_ns": h["until_ns"],
+        "evidence": digest(proof),
+    }
+
+
+def _capacity(folder, permit, proof, now):
+    cap = budget.approved(folder, "capacity")
+    fields(cap, clock=proof["clock"], binding=digest(proof), protected=True, paid=False)
+    pins(cap["measurements"], cap["protection"])
+    require(
+        proof["clock"]["start_ns"]
+        <= cap["issued_ns"]
+        <= now
+        < cap["expires_ns"]
+        <= min(permit["hard_ns"], proof["clock"]["deadline_ns"])
+        and cap["pricing"] in ("bounded", "diagnosis"),
+        "protection or capacity expired",
+    )
+    return cap
+
+
+def check_slots(permit, proof, slots):
+    prep = preparer(permit, proof)
+    preparation._separate(prep, slots)
+    for lane, s in slots.items():
+        name = s["host_id"]
+        h = permit["hosts"][name]
+        fields(h, role="worker")
+        fields(s, boot=proof["boots"][name], held=False)
+        require(
+            lane.isidentifier()
+            and s["runtime"] in h["runtimes"]
+            and s["members"]
+            and all(r == s["runtime"] for r in s["members"].values())
+            and budget.natural(s["lease_ns"])
+            and s["lease_ns"] <= permit["max_lease_ns"]
+            and budget.natural(s["until_ns"])
+            and s["until_ns"] <= h["until_ns"]
+            and all(
+                budget.natural(s["trial"][k]) and s["trial"][k] <= h[k]
+                for k in ("width", "memory", "scratch", "bandwidth")
+            ),
+            "unapproved lane or excessive resource reservation",
+        )
+
+
+def _lanes(permit, proof, cap):
+    slots = cap["slots"]
+    check_slots(permit, proof, slots)
+    authority.storage_limits(permit, proof, cap["storage"])
+    require(
+        all(
+            cap["issued_ns"] < s["until_ns"]
+            and s["members"].keys() <= cap["admissions"].keys()
+            for s in slots.values()
+        )
+        and {"controller", *(s["boot"] for s in slots.values())}
+        <= cap["storage"].keys(),
+        "storage ceiling",
+    )
+    pins(*cap["admissions"].values())
+    budget.evidence(
+        {
+            "scope": {"clock": proof["clock"]},
+            "slots": slots,
+            "overheads": cap["overheads"],
+            "issued_ns": cap["issued_ns"],
+            "reserve_ns": cap["overheads"]["close"]["observed_ns"],
+        },
+        permit["namespace"],
+    )
+    return authority.binding(permit) | {
+        "purpose": "lanes",
+        "clock": proof["clock"],
+        "slots": slots,
+        "evidence": digest(cap),
+    }
+
+
+def _measurements(row, frame, cap):
+    obs = frame["approval"]
+    fields(
+        obs,
+        evidence=digest(cap),
+        phase="approval",
+        pending=1,
+        namespace=row["namespace"],
+    )
+    require(
+        obs["start_ns"] >= cap["issued_ns"]
+        and obs["end_ns"] <= row["created_ns"]
+        and not obs.get("bound"),
+        "unmeasured approval path",
+    )
+    # A refreshed signed configuration can carry a slower observed wave.
+    actual = cap["overheads"].get("approval")
+    if actual and actual["observed_ns"] > obs["observed_ns"]:
+        return cap["overheads"]
+    return cap["overheads"] | {"approval": obs}
+
+
+def _reservation(row, frame, cap, permit, jobs, now):
+    """Select a finite subset of this proposal. Never silently relax a bound."""
+    cut = row["cut"]
+    require(
+        not cut["failed"] and not cut["intrinsic"],
+        "failed or unresolved scientific position",
+    )
+    overheads = _measurements(row, frame, cap)
+    close = overheads["close"]["observed_ns"]
+    horizon = min(row["request_until"], cap["expires_ns"], row["supervise_until"])
+    windows = sorted(
+        (r["stop"], r["collect_until"]) for r in cut["reservations"].values()
+    )
+    wave = {}
+    seen = set()
+    for lane, key in row["proposed"].items():
+        task = jobs[key]
+        slot = row["slots"][lane]
+        profile = task["profile"]
+        if profile in seen and (cap["pricing"] == "bounded" or cut["assessment"]):
+            continue
+        lease = frame["leases"][lane]
+        fields(lease, boot=slot["boot"], runtime=slot["runtime"], code=row["code"])
+        require(0 <= now - lease["at"] < slot["lease_ns"], "stale worker lease")
+        member = task["member"]
+        require(
+            frame["admissions"][member] == cap["admissions"][member],
+            "missing or changed member admission",
+        )
+        if task["exclusive"]:
+            scope = row["scopes"][lane]
+            require(
+                digest(scope) in cap["scopes"]
+                and frame["releases"][lane] == slot["releases"][member],
+                "unapproved primary release",
+            )
+        limits = cap["windows"][profile]
+        work = limits["work_ns"]
+        collection = limits["collection_ns"]
+        require(
+            budget.natural(work)
+            and work > close
+            and budget.natural(collection)
+            and collection <= permit["max_collection_ns"],
+            "missing finite service or collection bound",
+        )
+        stop = now + work
+        for start, end in windows:
+            if stop < end and start < stop + collection:
+                stop = end
+        if stop - now > permit["max_work_ns"] or stop + collection + close >= min(
+            horizon, slot["until_ns"]
+        ):
+            continue
+        windows.append((stop, stop + collection))
+        windows.sort()
+        seen.add(profile)
+        wave[lane] = {
+            "key": key,
+            "work_ns": stop - now,
+            "stop": stop,
+            "collection_ns": collection,
+        }
+    require(wave, "no compatible collection before protected close")
+    end = max(v["stop"] for v in wave.values())
+    terms = dict(
+        approved=True,
+        purpose="wave",
+        units="ns",
+        issued_ns=now,
+        expires_ns=end,
+        reserve_ns=close,
+        overheads=overheads,
+        storage=cap["storage"],
+        wave=wave,
+        evidence=digest(cap),
+        observations=digest(frame),
+        admissions=frame["admissions"],
+        reason="qualified bounded positions",
+        **{k: permit[k] for k in ("profile", "policy", "run")},
+        activation=digest(permit),
+    )
+    if cap["pricing"] == "diagnosis" and not cut["assessment"]:
+        terms.update(horizon="diagnosis", reason="measured diagnosis horizon")
+    else:
+        terms.update(
+            bounded={"keys": [v["key"] for v in wave.values()], "stop_ns": end},
+            remaining_ns=None,
+            fit=None,
+        )
+    doc = review.prepare(row, terms)
+    budget.validate(doc, jobs, row["namespace"], draft=True, emit=False)
+    budget.fresh(doc, now, digest(cut))
+    return doc
+
+
+class StaleProposal(ValueError):
+    """Progress changed while a wave was under review."""
+
+
+def _wave(database, row, lanes, jobs, now):
+    """The request pointer alone never proves a current cut or assignment."""
+    with readonly(database, lanes, jobs) as c:
+        last = c.db.execute(
+            "select * from requests order by sequence desc limit 1"
+        ).fetchone()
+        if not (
+            last
+            and last["state"] in ("pending", "approved")
+            and last["sequence"] == row["sequence"]
+            and last["identity"] == digest(row)
+            and json.loads(last["body"]) == row
+            and c.row()["mode"] == "running"
+            and last["until_ns"] > now
+            and c.cut() == row["cut"]
+        ):
+            raise StaleProposal("stale proposal or progress")
+        require(
+            not c.db.execute(
+                "select 1 from attempts where ended is null and expires<=?", (now,)
+            ).fetchone(),
+            "expired reservation",
+        )
+        for key in row["proposed"].values():
+            state = c.db.execute(
+                "select state,release from tasks where id=?", (key,)
+            ).fetchone()
+            require(
+                state
+                and state["state"] == "ready"
+                and state["release"] == row["cut"]["replacements"].get(key),
+                "unavailable task",
+            )
+    fields(
+        row,
+        namespace=lanes["namespace"],
+        code=lanes["code"],
+        plan=lanes["plan"],
+        slots=lanes["slots"],
+    )
+    fields(row["scope"], clock=lanes["clock"])
+
+
+def decide(folder, database, permit, jobs, frame, now):
+    """Only these four constructions can reach the policy signing key."""
+    purpose = frame["purpose"]
+    require(
+        purpose in ("preparation", "lanes", "release", "wave"), "operator-only purpose"
+    )
+    clock = frame["clock"]
+    authority.check_clock(clock, permit)
+    require(
+        clock["start_ns"]
+        <= now
+        < min(clock["deadline_ns"], permit["hard_ns"]) - clock["close_ns"],
+        "operator window closed",
+    )
+    proof = _binding(folder, permit, clock)
+    if purpose == "preparation":
+        require(
+            now + clock["close_ns"] < permit["prepare_until_ns"], "preparation expired"
+        )
+        return preparer(permit, proof)
+    cap = _capacity(folder, permit, proof, now)
+    lanes = _lanes(permit, proof, cap)
+    if purpose == "lanes":
+        return lanes
+    if purpose == "release":
+        scope = frame["scope"]
+        fields(
+            scope,
+            branch="primary",
+            clock=clock,
+            namespace=permit["namespace"],
+            isolation=None,
+        )
+        require(
+            scope["model"] in ("M1", "M2")
+            and digest(scope) in cap["scopes"]
+            and any(
+                s["boot"] == scope["host"]
+                and s["runtime"] == scope["runtime"]
+                and s["stratum"] == scope["stratum"]
+                and now < s["until_ns"]
+                for s in lanes["slots"].values()
+            ),
+            "unverified qualification or release scope",
+        )
+        with readonly(database, lanes, jobs) as c:
+            cut = c.cut()
+            require(
+                c.row()["mode"] == "paused"
+                and not cut["running"]
+                and cut["assessment"]
+                and scope["assessment"] == cut["assessment"]
+                and all(t["exclusive"] or k in cut["done"] for k, t in jobs.items()),
+                "incomplete diagnostic assessment or active timing",
+            )
+        return authority.binding(permit) | {
+            "purpose": "release",
+            "approved": True,
+            "units": "ns",
+            "scope": scope,
+            "issued_ns": now,
+            "expires_ns": cap["expires_ns"],
+            "evidence": digest(cap),
+        }
+    row = frame["request"]
+    _wave(database, row, lanes, jobs, now)
+    fields(row["operands"]["approval"], placement=digest(lanes))
+    return _reservation(row, row["operands"], cap, permit, jobs, now)
+
+
+def _name(doc):
+    return {"preparation": "preparer", "lanes": "lanes"}.get(
+        doc["purpose"], "decisions/" + digest(doc)
+    )
+
+
+def answer(directory, database, permit, jobs, frame):
+    """Persist one exact result before answering, including across process restarts."""
+    folder = directory / "fleet"
+    now = time_ns()
+    doc = decide(folder, database, permit, jobs, frame, now)
+    ref = (
+        digest(frame["request"])
+        if doc["purpose"] == "wave"
+        else digest([frame, doc["evidence"]])
+    )
+    path = directory / "issued" / ref
+    if path.exists():
+        saved = read(path)
+        prior = saved["document"]
+        require(
+            prior["purpose"] == doc["purpose"] and prior["evidence"] == doc["evidence"],
+            "changed evidence for an issued statement",
+        )
+        if "expires_ns" in prior:
+            require(now < prior["expires_ns"], "previous answer expired")
+        authority.verify(
+            folder, _name(prior), encode(prior), bytes.fromhex(saved["signature"])
+        )
+        return saved
+    if doc["purpose"] == "wave":
+        budget.fresh(doc, time_ns(), doc["cut_id"])
+    # The key path and statement bytes are never selected by the caller.
+    key = directory / "policy.key"
+    with NamedTemporaryFile() as message:
+        message.write(encode(doc))
+        message.flush()
+        signature = subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                str(key),
+                "-in",
+                message.name,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        ).stdout
+    authority.verify(folder, _name(doc), encode(doc), signature)
+    answer = {"document": doc, "signature": signature.hex()}
+    atomic(path, encode(answer), new=True)
+    return answer
+
+
+def _peer(channel, uid):
+    _, actual, _ = struct.unpack(
+        "3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    )
+    require(uid == actual, "untrusted local peer")
+
+
+def _receive(channel):
+    with channel.makefile("rb") as stream:
+        return json.load(stream, object_pairs_hook=unique)
+
+
+def _send(channel, value):
+    channel.sendall(encode(value))
+    channel.shutdown(socket.SHUT_WR)
+
+
+def _address(permit):
+    return b"\0aai-policy-" + permit["run"].encode("ascii")
+
+
+def _supervision(folder, end):
+    permit = authority.activation(folder)
+    clock = budget.approved(folder, "binding")["clock"]
+    require(end <= min(permit["hard_ns"], clock["deadline_ns"]), "service exceeds run")
+    stop = end - permit["close_ns"]
+    # Leave one full RPC before the watchdog for orderly completion.
+    until = stop - permit["rpc_ns"]
+    require(time_ns() < until, "insufficient policy supervision")
+    return until, stop
+
+
+def serve(directory, database, until):
+    permit = authority.activation(directory / "fleet")
+    jobs = graph.compile_plan()
+    fields(permit, namespace="production", plan=digest(jobs), code=budget.code())
+    require(
+        os.getuid() == permit["policy_uid"] and time_ns() < until <= permit["hard_ns"],
+        "policy identity or supervision",
+    )
+    key = directory / "policy.key"
+    require(
+        key.is_file()
+        and not key.is_symlink()
+        and key.stat().st_uid == os.getuid()
+        and key.stat().st_mode & 0o077 == 0,
+        "private delegation key",
+    )
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(_address(permit))
+        server.listen()
+        while (remaining := until - time_ns()) > 0:
+            server.settimeout(remaining / 1e9)
+            try:
+                channel, _ = server.accept()
+            except TimeoutError:
+                break
+            with channel:
+                channel.settimeout(min(remaining, permit["rpc_ns"]) / 1e9)
+                try:
+                    _peer(channel, permit["dispatcher_uid"])
+                    result = answer(
+                        directory, database, permit, jobs, _receive(channel)
+                    )
+                except (
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    OSError,
+                    RuntimeError,
+                    sqlite3.Error,
+                    subprocess.SubprocessError,
+                ) as exc:
+                    result = {"hold": str(exc), "stale": isinstance(exc, StaleProposal)}
+                try:
+                    _send(channel, result)
+                except OSError:
+                    pass  # A durable answer can be collected after dispatcher restart.
+
+
+def _call(permit, frame):
+    require(os.getuid() == permit["dispatcher_uid"], "dispatcher identity")
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.settimeout(permit["rpc_ns"] / 1e9)
+        channel.connect(_address(permit))
+        _peer(channel, permit["policy_uid"])
+        _send(channel, frame)
+        response = _receive(channel)
+    if "hold" in response:
+        error = StaleProposal if response.get("stale") else ValueError
+        raise error(response["hold"])
+    return response
+
+
+def _admissions(root, slots, clock, journal, selected=None):
+    result = {}
+    seen = {}
+    for s in slots.values():
+        for member, runtime in s["members"].items():
+            if selected is not None and member not in selected:
+                continue
+            if member in result:
+                require(seen[member] == runtime, "different member runtimes")
+                continue
+            seen[member] = runtime
+            ds, model, seed = member.split("/")
+            ident = (ds, model, int(seed))
+            decision = read(admission.decision_path(root, ident))
+            fields(
+                decision,
+                member=list(ident),
+                clock=clock,
+                namespace="production",
+                role="diagnosis",
+                schema="aai-admission-v1",
+            )
+            key = digest(decision)
+            fields(
+                sealed._signed(journal, sealed._name(journal, ident)),
+                schema="n03-signed-admission-v1",
+                decision=key,
+            )
+            require(
+                digest(decision["runtime"]) == runtime == s["runtime"],
+                "unqualified runtime",
+            )
+            result[member] = key
+    return result
+
+
+def current(folder, clock, now):
+    permit = authority.activation(folder)
+    fields(permit, namespace="production")
+    proof = _binding(folder, permit, clock)
+    require(
+        budget.approved(folder, "preparer") == preparer(permit, proof),
+        "changed preparer",
+    )
+    return permit, _capacity(folder, permit, proof, now)
+
+
+def inputs(c, row):
+    """Export only checked identities. Journal keys stay in the controlling process."""
+    lanes = {l: c.slots[l] for l in row["proposed"]}
+    clock = row["scope"]["clock"]
+    _, cap = current(c.folder, clock, time_ns())
+    fields(c.config, clock=clock, evidence=digest(cap))
+    approved = transport.receive(
+        c.journal.base / "approval" / digest(cap), c.journal.secret
+    )
+    selected = {c.graph[key]["member"] for key in row["proposed"].values()}
+    admission_ids = _admissions(c.root, lanes, clock, c.journal, selected)
+    releases = {}
+    if row["scopes"]:
+        store = Store(c.root, c.ns)
+        for lane, scope in row["scopes"].items():
+            member = c.graph[row["proposed"][lane]]["member"]
+            seal = lanes[lane]["releases"][member]
+            record = gates._release(store, seal)
+            fields(record, scope=scope)
+            fields(
+                budget.verify(
+                    c.root, scope, record["decision"], record["at"], live=False
+                ),
+                purpose="release",
+            )
+            releases[lane] = seal
+    return {
+        "approval": approved,
+        "leases": {l: c.leases[l] for l in lanes},
+        "admissions": admission_ids,
+        "releases": releases,
+    }
+
+
+def submit(c, row):
+    """Keep local collection responsive while the other account checks the request."""
+    permit = authority.activation(c.folder)
+    if not hasattr(c, "rpc"):
+        c.rpc = ThreadPoolExecutor(max_workers=1)
+    frame = {"purpose": "wave", "clock": row["scope"]["clock"], "request": row}
+
+    def receive():
+        result = _call(permit, frame)
+        doc = result["document"]
+        fields(doc, request=digest(row), purpose="wave")
+        # A completed file wakes the local dispatcher. Only its SQL transaction
+        # can accept the answer, even if progress changed during this exchange.
+        return review.install(c.folder, encode(doc), bytes.fromhex(result["signature"]))
+
+    c.pending_call = (row, c.rpc.submit(receive))
+
+
+def poll(c):
+    if not getattr(c, "pending_call", None):
+        return True
+    row, future = c.pending_call
+    if not future.done():
+        return False
+    c.pending_call = None
+    try:
+        future.result()
+    except StaleProposal:
+        # Ordinary progress may invalidate an in-flight proposal. All other
+        # failures must stop issue, even if a collection just completed.
+        if row["cut"] == c.cut():
+            raise
+        c.awaiting = None
+    return True
+
+
+def authorize(root, purpose, model=None, stratum=None):
+    """One explicit controller request, without access to the policy private key."""
+    folder = root / "fleet"
+    before = time_ns()
+    clock = campaign.require_clock(root)
+    permit = authority.activation(folder)
+    fields(
+        permit,
+        namespace="production",
+        code=budget.code(),
+        plan=digest(graph.compile_plan()),
+    )
+    proof = _binding(folder, permit, clock)
+    frame = {"purpose": purpose, "clock": clock}
+    if purpose == "preparation":
+        expected = preparer(permit, proof)
+    else:
+        _, cap = current(folder, clock, before)
+        expected = _lanes(permit, proof, cap)
+        if purpose == "lanes":
+            margin = cap["approval_slower_ppm"]
+            require(budget.natural(margin) and margin > 10**6, "approval margin")
+            journal = Journal(root, "production")
+            pins_by_member = _admissions(root, expected["slots"], clock, journal)
+            require(
+                all(cap["admissions"][m] == pin for m, pin in pins_by_member.items()),
+                "lane admission evidence",
+            )
+        else:
+            require(
+                purpose == "release" and model and stratum,
+                "exact primary release required",
+            )
+            frame["scope"] = gates.review_inputs(
+                Store(root, "production"), model, stratum=stratum
+            )
+    response = _call(permit, frame)
+    doc = response["document"]
+    raw = encode(doc)
+    sig = bytes.fromhex(response["signature"])
+    name = _name(doc)
+    authority.verify(folder, name, raw, sig)
+    fields(doc, purpose=purpose)
+    if purpose == "release":
+        fields(doc, scope=frame["scope"], evidence=digest(cap))
+        require(time_ns() < doc["expires_ns"], "expired release")
+    else:
+        require(doc == expected, "changed deployment")
+    if purpose != "preparation":
+        # Retain exact signed measurements for every superseded placement.
+        for suffix in (".json", ".sig"):
+            transport.put(
+                folder / "measurements" / (digest(cap) + suffix),
+                (folder / ("capacity" + suffix)).read_bytes(),
+            )
+        require(
+            budget.approved(folder, "capacity") == cap, "capacity changed during review"
+        )
+    if purpose == "lanes":
+        # Refresh only while drained. Preserve each prior signed placement.
+        db = folder / "control.sqlite"
+        if db.exists():
+            with readonly(db, expected, graph.compile_plan()) as c:
+                require(
+                    c.row()["mode"] == "paused" and not c.cut()["running"],
+                    "drain before replacement",
+                )
+        for suffix, payload in ((".json", raw), (".sig", sig)):
+            transport.put(folder / "placements" / (digest(doc) + suffix), payload)
+            atomic(folder / (name + suffix), payload)
+        end = time_ns()
+        record = {
+            "start_ns": before,
+            "end_ns": end,
+            "observed_ns": end - before,
+            "phase": "approval",
+            "namespace": "production",
+            "pending": 1,
+            "slower_ppm": cap["approval_slower_ppm"],
+            "evidence": digest(cap),
+            "placement": digest(doc),
+        }
+        path = journal.base / "approval" / digest(cap)
+        if not path.exists():
+            data = encode(record)
+            atomic(path, journal.sign(data) + data, new=True)
+    else:
+        transport.put(folder / (name + ".json"), raw)
+        transport.put(folder / (name + ".sig"), sig)
+    return digest(doc)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("serve", "preparation", "lanes", "release"))
+    parser.add_argument("--private", type=Path, required=True)
+    parser.add_argument("--database", type=Path)
+    parser.add_argument("--until-ns", type=int)
+    parser.add_argument("--model")
+    parser.add_argument("--stratum")
+    args = parser.parse_args()
+    os.umask(0o077)
+    root = private_dir(args.private)
+    if args.action == "serve":
+        require(
+            args.database and args.database.is_absolute() and args.until_ns,
+            "supervised service",
+        )
+        until, stop = _supervision(root / "fleet", args.until_ns)
+        deadline.guarded(lambda: serve(root, args.database, until), stop, args.until_ns)
+    else:
+        clock = campaign.require_clock(root)
+        end = min(clock["deadline_ns"], clock["hard_ns"])
+        stop, limit = (end - clock["close_ns"], end)
+        if args.action == "preparation":
+            stop, limit = deadline.preparation(root)
+        print(
+            deadline.guarded(
+                lambda: authorize(root, args.action, args.model, args.stratum),
+                stop,
+                limit,
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -162,6 +162,11 @@ def report_cut(store):
         _inventory(state, store.base / name, optional=True)
     for name in ("admissions/recovery", "fleet/decisions", "fleet/reviewer.pem"):
         _inventory(state, store.root / name, optional=True)
+    if (store.root / "fleet/operator.pem").exists():
+        from ..fleet.authority import chain
+
+        for name in chain(store.root / "fleet"):
+            _inventory(state, store.root / "fleet" / name)
     return digest([cut(store, registry=batches()), state.hexdigest()])
 
 

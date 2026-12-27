@@ -12,7 +12,6 @@ from tempfile import NamedTemporaryFile
 from zoneinfo import ZoneInfo
 
 from ..design import require
-from ..evidence import unique
 from ..lineage import digest, fields, pins
 from ..recovery.store import producer
 from .graph import capacity, compile_plan, reason
@@ -50,14 +49,27 @@ def code():
 def approved(folder, name):
     """The protected public key is provisioned out of band. No signing method here."""
     path = folder / (name + ".json")
-    raw = path.read_bytes()
-    check_signature(folder, raw, path.with_suffix(".sig").read_bytes())
-    return json.loads(raw, object_pairs_hook=unique)
+    from .authority import verify
+
+    return verify(
+        folder, name, path.read_bytes(), path.with_suffix(".sig").read_bytes()
+    )
 
 
 def check_signature(folder, raw, signature):
-    # Verify exactly the bytes to be consumed even across atomic updates.
-    with NamedTemporaryFile() as message, NamedTemporaryFile() as sig:
+    verify_bytes((folder / "reviewer.pem").read_bytes(), raw, signature)
+
+
+@lru_cache(maxsize=12)
+def verify_bytes(public, raw, signature):
+    """Reuse only an identical public key, byte string and signature."""
+    with (
+        NamedTemporaryFile() as message,
+        NamedTemporaryFile() as sig,
+        NamedTemporaryFile() as key,
+    ):
+        key.write(public)
+        key.flush()
         sig.write(signature)
         sig.flush()
         message.write(raw)
@@ -69,7 +81,7 @@ def check_signature(folder, raw, signature):
                 "-verify",
                 "-pubin",
                 "-inkey",
-                str(folder / "reviewer.pem"),
+                key.name,
                 "-rawin",
                 "-in",
                 message.name,
@@ -80,7 +92,7 @@ def check_signature(folder, raw, signature):
             capture_output=True,
             timeout=10,
         )
-    require(result.returncode == 0, "independent review signature")
+    require(result.returncode == 0, "invalid authorization signature")
 
 
 def natural(x):
@@ -579,7 +591,11 @@ def assessment(doc, graph):
         storage_limits=doc.get("storage"),
     )
     remaining = {k: r["ns"] for k, r in result.items()}
-    headroom = min(COURSE_END, doc["scope"]["clock"]["deadline_ns"]) - doc["issued_ns"]
+    clock = doc["scope"]["clock"]
+    headroom = (
+        min(COURSE_END, clock["deadline_ns"], clock.get("hard_ns", COURSE_END))
+        - doc["issued_ns"]
+    )
     return {
         "scenarios": result,
         "remaining_ns": remaining,
@@ -621,7 +637,11 @@ def fresh(doc, at, current):
         require(
             all(natural(n) for n in doc["remaining_ns"].values())
             and at + max(doc["remaining_ns"].values())
-            < min(COURSE_END, doc["scope"]["clock"]["deadline_ns"]),
+            < min(
+                COURSE_END,
+                doc["scope"]["clock"]["deadline_ns"],
+                doc["scope"]["clock"].get("hard_ns", COURSE_END),
+            ),
             "insufficient residual time",
         )
 
@@ -717,7 +737,7 @@ def evidence(doc, namespace):
     )
 
 
-def validate(doc, graph, namespace, *, draft=False, planning=False):
+def validate(doc, graph, namespace, *, draft=False, planning=False, emit=True):
     from . import storage
 
     fields(
@@ -885,7 +905,7 @@ def validate(doc, graph, namespace, *, draft=False, planning=False):
         result = assessment(doc, graph)
         if planning and not result["fit"]:
             return result
-        if draft:
+        if draft and emit:
             print(
                 json.dumps(
                     {
@@ -895,6 +915,7 @@ def validate(doc, graph, namespace, *, draft=False, planning=False):
                     }
                 )
             )
+        if draft:
             doc.setdefault("remaining_ns", result["remaining_ns"])
         require(
             planning
@@ -937,7 +958,13 @@ def verify(root, scope, decision_id, at, *, live):
     """Reopen an immutable release, an assigned wave or a detached authority."""
     folder = root / "fleet"
     pins(decision_id)
-    doc = approved(folder, "decisions/" + decision_id)
+    from . import authority
+
+    single = scope["clock"].get("profile") == authority.PROFILE
+    require(single == authority.single(folder), "clock and trust profile disagree")
+    detached = single and scope.get("branch") == "independent"
+    directory = "detached-decisions/" if detached else "decisions/"
+    doc = approved(folder, directory + decision_id)
     require(digest(doc) == decision_id, "decision content")
     fields(doc, namespace="production", code=code(), approved=True, units="ns")
     require(doc["issued_ns"] <= at < doc["expires_ns"], "expired decision")
@@ -998,7 +1025,11 @@ def verify(root, scope, decision_id, at, *, live):
                 >= doc["overheads"]["independent"]["limit_ns"] + doc["reserve_ns"],
                 "detached deadline and costs",
             )
-            if live:
+            if single:
+                from ..recovery import detached as restored
+
+                restored.current(folder, doc, decision_id, live=live, at=at)
+            elif live:
                 current = approved(folder, "current")
                 require(
                     current["decisions"].get(scope["stratum"]) == decision_id

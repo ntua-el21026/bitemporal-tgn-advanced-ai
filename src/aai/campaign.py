@@ -19,13 +19,20 @@ def start(private, permit):
         and not (root / "admissions").exists(),
         "clock or prior experimental material already exists",
     )
-    store = Journal(root, "production", True)
     now = time.time_ns()
     from .lineage import digest
 
     require(permit["from_ns"] <= now < permit["until_ns"], "expired activation")
+    from .fleet import authority
+
+    extra = {}
+    if "profile" in permit:
+        require(permit == authority.activation(root / "fleet"), "changed activation")
+        extra = {k: permit[k] for k in ("profile", "policy", "run", "hard_ns")}
+    store = Journal(root, "production", True)
     body = encode(
         {
+            **extra,
             "design": "AAI-A-1.0",
             "start_ns": now,
             "activation": digest(permit),
@@ -44,9 +51,13 @@ def require_clock(private):
     data = (store.base / "clock").read_bytes()
     require(store.sign(data[32:]) == data[:32], "clock identity")
     clock = json.loads(data[32:])
+    if "profile" in clock:
+        from .fleet import authority
+
+        authority.check_clock(clock, authority.activation(private / "fleet"))
     require(
         clock["design"] == "AAI-A-1.0"
-        and time.time_ns() < COURSE_END
+        and time.time_ns() < min(COURSE_END, clock.get("hard_ns", COURSE_END))
         and not (store.base / "closed").exists()
         and clock["start_ns"]
         <= time.time_ns()
@@ -101,7 +112,7 @@ def main(argv=None):
     root = private_dir(args.private)
     if args.action == "start":
         require(args.production, "clock is only for authorized preparation")
-        parser.error("Use aai.fleet start with an independent activation decision")
+        parser.error("Use aai.fleet start with the signed activation decision")
     else:
         from .recovery.host import shared
 

@@ -7,6 +7,7 @@ to the course DAG. Agent processes never connect to the controller database.
 import json
 import secrets
 import sqlite3
+from contextlib import closing, contextmanager
 from pathlib import Path
 from time import monotonic_ns, time_ns
 
@@ -18,7 +19,7 @@ from ..lineage import digest, fields
 from ..plan import plan
 from ..recovery import acceptance, gates
 from ..recovery.store import Store
-from . import budget, graph, review, storage, transport
+from . import authority, budget, graph, review, storage, transport
 
 SCHEMA = """
 CREATE TABLE handoff(token PRIMARY KEY,failures,next_ns,detail);
@@ -73,8 +74,6 @@ def status(root):
             else "unstarted",
             "controller": "absent",
         }
-    from contextlib import closing
-
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         mode, ns, version, assessment, _start = db.execute(
             "select * from control"
@@ -129,6 +128,10 @@ def control(root, action):
             if action == "pause":
                 require(mode != "closed", "closed campaign")
                 action = "drain"
+                if (root / "fleet/operator.pem").exists():
+                    db.execute(
+                        "update requests set state='withdrawn' where state in ('pending','approved')"
+                    )
             elif action == "resume":
                 require(mode == "paused", "owners must drain first")
                 action = "running"
@@ -151,6 +154,39 @@ def control(root, action):
         db.close()
 
 
+@contextmanager
+def readonly(database, config, jobs):
+    """Use the same cut reducer on a consistent, read-only view of the local ledger."""
+    c = Controller.__new__(Controller)
+    c.config, c.graph = config, jobs
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        c.db = db
+        db.row_factory = sqlite3.Row
+        db.execute("begin")
+        fields(c.row(), code=config["code"], namespace=config["namespace"])
+        yield c
+
+
+def snapshot(root):
+    """Check a drained physical snapshot without starting a controller."""
+    config = budget.approved(root / "fleet", "lanes")
+    fields(config, namespace="production", code=budget.code())
+    with readonly(root / "fleet/control.sqlite", config, graph.compile_plan()) as c:
+        cut = c.cut()
+        require(
+            c.row()["mode"] == "paused" and not cut["running"], "undrained snapshot"
+        )
+        # A placement can change without altering a task identity. Preserve
+        # the evidence for every approved wave, including superseded placements.
+        evidence = {
+            row[0]
+            for row in c.db.execute(
+                "select distinct json_extract(cast(manifest as text),'$.evidence') from approvals"
+            )
+        }
+        return cut, evidence | {config["evidence"]}
+
+
 class Controller:
     def __init__(self, root, development=False, *, create=False):
         self.root = private_dir(root)
@@ -167,6 +203,7 @@ class Controller:
         self.units = plan(self.study)
         self.reader = None
         self.config = {}
+        self.leases = {}
         self.journal = Journal(root, self.ns)
         path = self.folder / "control.sqlite"
         require(path.is_file() != create, "controller initialization")
@@ -216,7 +253,10 @@ class Controller:
             + (
                 []
                 if self.dev
-                else [self.folder / "lanes.sig", self.folder / "reviewer.pem"]
+                else [
+                    self.folder / name
+                    for name in ("lanes.sig", *authority.chain(self.folder))
+                ]
             )
         )
         if stamp == getattr(self, "stamp", None):
@@ -233,6 +273,14 @@ class Controller:
         slots = config["slots"]
         if not self.dev:
             from .preparation import check_lanes
+
+            clock = authority.recorded(self.root)
+            require(
+                config.get("profile") == clock.get("profile"),
+                "changed authorization profile",
+            )
+            if "profile" in clock:
+                fields(config, clock=clock)
 
             check_lanes(self.root, slots)
         graph.capacity(slots)
@@ -393,7 +441,9 @@ class Controller:
             "observations": self.db.execute(
                 "select count(*) from attempts where ended is not null"
             ).fetchone()[0],
-            "capacity": digest(self.config),
+            "capacity": digest(
+                {k: self.config[k] for k in ("namespace", "slots", "code")}
+            ),
             "partial": {
                 k: json.loads(v)
                 for k, v in self.db.execute(
@@ -631,7 +681,14 @@ class Controller:
                 ).exists()
             ]
         self.ready = {t["key"]: t for t in ready}
-        grants, idle = graph.place(ready, free, busy, at)
+        grants, idle = graph.place(
+            ready,
+            free,
+            busy,
+            at,
+            opening=self.config.get("profile") == authority.PROFILE
+            and not self.row()["assessment"],
+        )
         with self.db:
             if idle or not grants:
                 reason = idle or {"all": "busy, absent or reserved"}
@@ -690,6 +747,10 @@ class Controller:
             except (OSError, ValueError, KeyError) as exc:
                 with self.db:
                     self.log("blocked", key=key, lane=lane, reason=str(exc))
+                    if self.config.get("profile") == authority.PROFILE:
+                        self.db.execute(
+                            "update control set mode='drain' where mode='running'"
+                        )
                     if self.reviewed and not isinstance(exc, OSError):
                         self.db.execute(
                             "update requests set state='withdrawn' where sequence=?",
@@ -712,6 +773,7 @@ class Controller:
             if not file.exists() or (file.parent / "stop").exists():
                 return False
             record = transport.receive(file, self.link(name))
+            self.leases[name] = record
             return (
                 record["boot"] == slot["boot"]
                 and record["code"] == self.version
@@ -1284,5 +1346,35 @@ class Controller:
         self.reconcile()
         if self.row()["mode"] != "running":
             return []
-        self.configure()
-        return self.schedule()
+        if self.config.get("profile") != authority.PROFILE:
+            self.configure()
+            return self.schedule()
+        import subprocess
+
+        from . import policy
+
+        try:
+            self.configure()
+            if not policy.poll(self):
+                return []
+            return self.schedule()
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+            RuntimeError,
+            sqlite3.Error,
+            subprocess.SubprocessError,
+        ) as exc:
+            with self.db:
+                self.db.execute("update control set mode='drain' where mode='running'")
+                self.db.execute(
+                    "update requests set state='withdrawn' where state in ('pending','approved')"
+                )
+                self.log(
+                    "invalid authority",
+                    reason=str(exc),
+                    requires="reconcile before resume",
+                )
+            return []

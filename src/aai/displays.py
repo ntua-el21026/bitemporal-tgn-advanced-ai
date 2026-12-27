@@ -10,7 +10,7 @@ from .design import NAMES, require
 from .exposure import controls
 from .figures import BLUE, GOLD, INK, PALE, RULE, TEAL, _legend, _sheet
 from .publication import Edition, open_edition
-from .report import exhibit, note, table, withdraw
+from .report import execution_note, exhibit, note, table, withdraw
 from .statistics import control_issue
 
 
@@ -1044,6 +1044,8 @@ def render(edition, study, folder):
         type(edition) is Edition and edition.validate().namespace != "development",
         "academic release only",
     )
+    if edition.execution:
+        execution_note()
     _export(figures(edition, study), folder)
     if unverified := [v for v in edition.progress.values() if "ledger" in v]:
         table(

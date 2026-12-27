@@ -14,7 +14,7 @@ from ..evidence import read
 from ..journal import Journal, atomic, private_dir
 from ..lineage import digest, fields
 from ..recovery.store import Store
-from . import budget, deadline, graph, material, storage, transport
+from . import authority, budget, deadline, graph, material, storage, transport
 from .controller import Controller, control, status
 
 
@@ -54,13 +54,16 @@ def _enroll(root, lane, ns, name, dev):
         notice = root / "fleet/notices" / name
         notice.mkdir(mode=0o700, parents=True, exist_ok=True)
         transport.relay(Journal(root, ns), j, "clock")
-        for field in ("activation.json", "activation.sig", "reviewer.pem"):
+        for field in dict.fromkeys(
+            (*authority.chain(root / "fleet"), "activation.json", "activation.sig")
+        ):
             transport.put(lane / "fleet" / field, (root / "fleet" / field).read_bytes())
     return {"enrolled": name}
 
 
-def start(root):
+def start(root, profile=None):
     permit = budget.approved(root / "fleet", "activation")
+    require(permit.get("profile") == profile, "explicit activation profile required")
     fields(
         permit,
         namespace="production",
@@ -125,6 +128,9 @@ def dispatch(c, until):
             active = c.db.execute(
                 "select min(expires) from attempts where ended is null"
             ).fetchone()[0]
+            if active is None and c.row()["mode"] == "drain":
+                c.reconcile()
+                break
             if (
                 active is None
                 and not c.db.execute(
@@ -192,7 +198,7 @@ def operate(args, *, guarded=False):
         return rehearse(root)
     if verb == "start":
         require(not dev and args.activate, "explicit activation required")
-        return start(root)
+        return start(root, args.profile)
     if (
         not dev
         and not guarded
@@ -212,7 +218,11 @@ def operate(args, *, guarded=False):
             stop, end = deadline.preparation(root)
         else:
             clock = campaign.require_clock(root)
-            end = min(budget.COURSE_END, clock["deadline_ns"])
+            end = min(
+                budget.COURSE_END,
+                clock["deadline_ns"],
+                clock.get("hard_ns", budget.COURSE_END),
+            )
             stop = end - clock["close_ns"]
         require(
             verb != "dispatch" or args.until_ns, "explicit dispatch deadline required"
@@ -331,6 +341,7 @@ def main():
     parser.add_argument("--lane")
     parser.add_argument("--stratum")
     parser.add_argument("--priority", type=int, choices=range(3))
+    parser.add_argument("--profile", choices=[authority.PROFILE])
     parser.add_argument("--activate", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--development", action="store_true")
