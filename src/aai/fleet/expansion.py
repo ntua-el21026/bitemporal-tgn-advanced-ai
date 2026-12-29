@@ -389,6 +389,10 @@ def reconcile(db, old, candidate, parent, proposal, *, journal=None):
                     bindings.add(obj["binding"])
                     g, answer, row = _source(db, obj, runtime, journal)
                     task = g["task"]
+                    # standing.plan adds two scheduling fields to the frozen task.
+                    # Only a full registered diagnostic layout qualifies this route.
+                    registered = graph.compile_plan().get(task["key"])
+                    since = task.get("since")
                     source = old["slots"][g["lane"]]
                     fields(g, boot=source["boot"], runtime=source["runtime"])
                     key = task["key"], g["generation"]
@@ -400,7 +404,11 @@ def reconcile(db, old, candidate, parent, proposal, *, journal=None):
                         g["boot"] != entry["boot"]
                         and source["host_id"] != host
                         and task["key"] in source["allowed"]
-                        and graph.compile_plan().get(task["key"]) == task
+                        and registered is not None
+                        and not registered["exclusive"]
+                        and type(since) is int
+                        and 0 <= since <= row["started"]
+                        and task == registered | {"since": since, "prior": None}
                         and list(map(int, answer)) == task["groups"][: len(answer)]
                         and task["member"] in spec["members"]
                         and task["profile"] in spec["profiles"]

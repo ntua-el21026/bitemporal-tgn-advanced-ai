@@ -1,5 +1,6 @@
 """Small model-free tests for prospective diagnostic enrollment."""
 
+import json
 import sqlite3
 import unittest
 from contextlib import closing
@@ -153,7 +154,7 @@ class ExpansionTest(unittest.TestCase):
                 "runtime": r,
                 "namespace": "production",
                 "accepted_prefix": i - 1,
-                "task": task,
+                "task": task | {"since": 1, "prior": None},
                 "admission": digest("admitted"),
             }
             output = {str(k): digest(k) for k in task["groups"][:i]}
@@ -249,6 +250,30 @@ class ExpansionTest(unittest.TestCase):
         self.db.execute("update attempts set status='issued' where generation=1")
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_grant_scheduling_fields_are_bound(self):
+        raw, proof = self.db.execute(
+            "select grant,receipt from attempts where generation=2"
+        ).fetchone()
+        grant, receipt = json.loads(raw), json.loads(proof)
+        for changes in [
+            {"since": -1},
+            {"since": 3},
+            {"since": True},
+            {"prior": digest("recovery")},
+            {"groups": grant["task"]["groups"][:2]},
+            {"unexpected": True},
+        ]:
+            with self.subTest(changes=changes):
+                adjusted = grant | {"task": grant["task"] | changes}
+                pin = digest(adjusted)
+                self.db.execute(
+                    "update attempts set grant=?,receipt=? where generation=2",
+                    (encode(adjusted), encode(receipt | {"grant": pin})),
+                )
+                self.samples[-1]["grant"] = pin
+                with self.assertRaises(ValueError):
+                    self.check()
 
     def test_closed_but_ineligible_source(self):
         for command in [
