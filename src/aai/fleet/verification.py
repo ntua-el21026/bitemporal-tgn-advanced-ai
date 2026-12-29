@@ -1105,6 +1105,45 @@ def _decoder_type():
                 self.journal = _Journal(self.journal, old, self.original)
                 self.transition = {"bridge": {"records": meta["records"]}}
 
+        prefix = target = hydrated = None
+
+        def read(self, u, cache=None, partial=False):
+            if partial and self.prefix is not None:
+                from .readback_cache import extend
+
+                self.target = extend(self, u, cache, self.prefix)
+                return self.target
+            result = super().read(u, cache, partial)
+            if partial:
+                from ..worker import Series
+
+                self.target = Series(
+                    result.key,
+                    result.namespace,
+                    result.mapping,
+                    result.pins,
+                    result.attempts,
+                )
+            return result
+
+        def _prior(self, u, group, parent):
+            # A compact parent has no state. Decode each required predecessor
+            # from the current authenticated packets before reading its child.
+            k = max((i for i in parent.pins if i < group), default=None)
+            if k is not None and k not in parent.boundaries:
+                self.journal.seed(self.case)
+                row = super()._parent_record(self.units[parent.key], parent, k)
+                parent.boundaries[k] = row["boundary"]
+                self.hydrated = (parent.key, k, row)
+            return k, parent.boundaries[k] if k is not None else None
+
+        def _parent_record(self, u, series, i):
+            if self.hydrated and self.hydrated[:2] == (u.key, i):
+                _, _, row = self.hydrated
+                self.hydrated = None
+                return row
+            return super()._parent_record(u, series, i)
+
         def execute(self, *args, **kwargs):
             raise PermissionError("verification only")
 
@@ -1150,6 +1189,9 @@ def _serve(source, out):
         )
         return
     _send(out, {"ready": digest(config), "pid": os.getpid()})
+    from .readback_cache import Replay
+
+    replay = Replay(config["code"], memory)
     blocks = {}
     while True:
         signal.setitimer(signal.ITIMER_REAL, 300)
@@ -1164,7 +1206,7 @@ def _serve(source, out):
         start = monotonic_ns()
         sizes = meta["sizes"]
         require(
-            sum(sizes.values()) + len(encode(frame)) + 1 <= memory
+            sum(sizes.values()) + len(encode(frame)) + 1 + replay.limit <= memory
             and all(size > 0 for size in sizes.values()),
             "oversized read",
         )
@@ -1181,20 +1223,13 @@ def _serve(source, out):
         del frame["send"]
         received = monotonic_ns()
         began = time_ns()
-        reader = _decoder(meta, blocks)
-        parents = {name: blocks[pin] for name, pin in meta["parents"].items()}
-        _, output, failed = transport.verify_diagnostic(
-            reader,
-            meta["task"],
-            {int(k): v for k, v in meta["rejected"].items()},
-            expected=parents,
-        )
-        del reader, parents
+        output, failed, reconstruction = replay.verify(meta, blocks)
         _send(
             out,
             {
                 "binding": frame["binding"],
                 "reader_started_ns": began,
+                "reconstruction": reconstruction,
                 "reader_ended_ns": time_ns(),
                 "output": output,
                 "failed": failed,
@@ -1217,11 +1252,13 @@ def _read_budget(meta, cache, outbound, header, config, largest, memory, availab
     endpoint's total input. A previous response may have retained blocks
     until it sees the new frame. The writer copies one packet at a time.
     """
+    from .readback_cache import allowance
+
     sizes = meta["sizes"]
     total = sum(sizes.values())
     wire = header + config + sum(sizes[pin] for pin in outbound)
     retained = sum(cache.values())
-    endpoint = max(total, retained) + header
+    endpoint = max(total, retained) + header + allowance(memory)
     if header > 32 << 20 or endpoint > memory:
         raise ReadCapacity("reader input limit")
     # Include the writer's temporary authentication copy or encoded frame,
@@ -1241,7 +1278,10 @@ class Channel:
     """
 
     def __init__(self, epoll, spec, code):
+        from .readback_cache import allowance
+
         self.spec = spec
+        self.proof_bytes = allowance(spec["memory"])
         self.epoll = epoll
         self.config = {k: spec[k] for k in ("boot", "cpu", "memory")} | {"code": code}
         env = _ENV | {
@@ -1314,7 +1354,7 @@ class Channel:
         *,
         available=None,
     ):
-        stamps, histories, key = snapshot
+        stamps, histories, key, parent_scope, prior = snapshot
         self.submitted = monotonic_ns()
         self.sent = self.reused = self.received = 0
         self.until = until
@@ -1364,6 +1404,12 @@ class Channel:
         meta = {
             "scope": scope,
             "nonce": secrets.token_hex(16),
+            "standing": grant.get("standing"),
+            "width": grant.get("resident_width", 1),
+            "parent_scope": parent_scope,
+            "prior": prior,
+            "accepted_prefix": grant.get("accepted_prefix"),
+            "generation": grant["generation"],
             "token": self.token,
             "until": until,
             "task": task,

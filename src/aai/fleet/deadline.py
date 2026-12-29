@@ -152,12 +152,13 @@ def preparation(root, *, staging=False):
     """Read the independent, nonrenewable preparation authority bound to the clock."""
     from ..campaign import require_clock
     from ..lineage import digest
-    from . import budget
+    from . import budget, extension
 
     clock = require_clock(root)
     permit = budget.approved(root / "fleet", "activation")
     require(
-        digest(permit) == clock["activation"] and permit["code"] == budget.code(),
+        digest(permit) == clock["activation"]
+        and extension.binding(root / "fleet", permit)["code"] == budget.code(),
         "preparation binding",
     )
     return preparation_window(clock, permit, staging=staging)

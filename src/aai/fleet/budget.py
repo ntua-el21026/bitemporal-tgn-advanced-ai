@@ -34,17 +34,16 @@ OVERHEAD = (
 PHASES = ("startup", "transfer", "live", "cold", "audit", "journal", "verification")
 
 
-def code():
+def sources():
     here = Path(__file__).parent.parent
-    return digest(
-        [
-            producer(),
-            {
-                str(p.relative_to(here)): sha256(p.read_bytes()).hexdigest()
-                for p in here.rglob("*.py")
-            },
-        ]
-    )
+    return {
+        str(p.relative_to(here)): sha256(p.read_bytes()).hexdigest()
+        for p in here.rglob("*.py")
+    }
+
+
+def code():
+    return digest([producer(), sources()])
 
 
 def approved(folder, name):

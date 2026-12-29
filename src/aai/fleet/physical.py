@@ -7,7 +7,7 @@ from time import monotonic_ns, time_ns
 from ..design import require
 from ..journal import encode
 from ..lineage import digest
-from . import storage
+from . import numerics, storage
 
 
 class CapacityHeld(OSError):
@@ -327,6 +327,31 @@ def reserve(c, grant, prepared):
         )
     except ValueError as exc:
         raise CapacityHeld("volume backpressure: " + str(exc), charge=charge) from exc
+    # Only a genuinely matched, unfunded split lane can request priority
+    # during this pass. If this volume is not the constraint (or even
+    # releasing all claims cannot help), continue the ordinary rematch.
+    wait = getattr(c, "compatible_wait", None)
+    if wait and live and grant["task"]["member"] != numerics.COMPATIBLE:
+        key = "controller"
+        term = limits[key]
+        x = volumes[key]
+        reserve = terms["capture"]["reserve"]
+        settled = (
+            min(term["limit"] - max(term["initial"], x["allocated"]), x["free"])
+            - term["protected"]
+            - reserve
+            - x["ambiguous"]
+        )
+        required = sum(wait.values())
+        available = settled - sum(sum(item[key].values()) for item in live)
+        next_room = available + max(sum(item[key].values()) for item in live)
+        if (
+            available < required <= settled
+            and max(next_room, required) - sum(charge[key].values()) < required
+        ):
+            raise CapacityHeld(
+                "would displace the pending compatible offer", charge=charge
+            )
     proof = {
         "at": time_ns(),
         "token": grant["token"],

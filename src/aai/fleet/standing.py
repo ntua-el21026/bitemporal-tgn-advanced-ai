@@ -413,6 +413,14 @@ def plan(c, at, free):
         if task["family"] == "isolated":
             task["groups"] = json.loads(remaining)
         c.ready[key] = task
+    # The compatible-only owner cannot borrow another slot. Give the
+    # actual eligible offer first access to newly released space, once.
+    offers = dict(
+        sorted(
+            offers.items(),
+            key=lambda pair: c.graph[pair[1]]["member"] != numerics.COMPATIBLE,
+        )
+    )
     doc = proposal(c, offers, time_ns())
     return {k: v["key"] for k, v in doc["wave"].items()}, doc
 

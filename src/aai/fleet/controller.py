@@ -194,11 +194,29 @@ def control(root, action):
                     db.execute(
                         "update requests set state='withdrawn' where state in ('pending','approved')"
                     )
-            elif action == "resume":
+            elif action in ("resume", "close"):
                 require(mode == "paused", "owners must drain first")
+                from . import extension
+
+                if (
+                    extension.present(root / "fleet")
+                    or db.execute(
+                        "select 1 from sqlite_master where type='table' and name='operating'"
+                    ).fetchone()
+                ):
+                    change = extension.epoch(db, root / "fleet")
+                    config = budget.approved(root / "fleet", "lanes")
+                    fields(
+                        config,
+                        allocation=digest(change),
+                        code=budget.code(),
+                        evidence=digest(budget.approved(root / "fleet", "capacity")),
+                    )
+            else:
+                raise ValueError("control verb")
+            if action == "resume":
                 action = "running"
             elif action == "close":
-                require(mode == "paused", "drain first")
                 if (
                     db.execute("select namespace from control").fetchone()[0]
                     == "production"
@@ -211,8 +229,6 @@ def control(root, action):
                     observe(db, clock, now, final=True)
                     atomic(root / "n03/production/closed", encode({"at": now}))
                 action = "closed"
-            else:
-                raise ValueError("control verb")
             db.execute("update control set mode=?", (action,))
             db.execute(
                 "insert into events(at,event,detail) values(?,?,?)",
@@ -240,6 +256,11 @@ def snapshot(root):
     config = budget.approved(root / "fleet", "lanes")
     fields(config, namespace="production", code=budget.code())
     with readonly(root / "fleet/control.sqlite", config, graph.compile_plan()) as c:
+        from . import extension
+
+        change = extension.epoch(c.db, root / "fleet")
+        if change:
+            fields(config, allocation=digest(change))
         cut = c.cut()
         require(
             c.row()["mode"] == "paused" and not cut["running"], "undrained snapshot"
@@ -403,6 +424,10 @@ class Controller:
         if "standing" in config:
             require(not self.dev, "standing placement requires operator and policy")
             delegation = standing.load(self.folder, config)
+            if "allocation" in config:
+                from . import extension
+
+                fields(config, allocation=digest(extension.epoch(self.db, self.folder)))
         else:
             delegation = None
         if config == self.config:
@@ -962,6 +987,7 @@ class Controller:
         self._volume_cut = None
         issued = []
         deferred = {}
+        self.compatible_wait = None
         while True:
             count = sum(map(len, deferred.values()))
             delayed = self._schedule_pass(issued, deferred)
@@ -1014,6 +1040,12 @@ class Controller:
                 continue
             except physical.CapacityHeld as exc:
                 if self.standing and self.reviewed:
+                    if (
+                        not exc.lane_unavailable
+                        and exc.charge
+                        and t["member"] == standing.numerics.COMPATIBLE
+                    ):
+                        self.compatible_wait = exc.charge["controller"]
                     blocked = deferred.setdefault(lane, set())
                     blocked.add(key)
                     if exc.lane_unavailable:

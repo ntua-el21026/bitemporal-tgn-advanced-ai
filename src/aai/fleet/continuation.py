@@ -13,7 +13,17 @@ from ..journal import Journal, encode, private_dir, sync_directory
 from ..lineage import digest, fields, pins
 from ..plan import plan
 from ..worker import Worker
-from . import authority, bridge, budget, graph, legacy, policy, successor, transport
+from . import (
+    authority,
+    bridge,
+    budget,
+    extension,
+    graph,
+    legacy,
+    policy,
+    successor,
+    transport,
+)
 
 FILE = "continuation.json"
 
@@ -86,10 +96,19 @@ def validate(folder, doc, *, live):
         clock=permit["continuation"]["previous_clock"],
         records=digest(prior["comparison"]),
     )
-    require(
-        doc["code"] == budget.code() and prior["code"] != doc["code"],
-        "unauthorized version",
-    )
+    if extension.present(folder):
+        change = extension.read(folder, permit)
+        fields(change["epoch"], transition=digest(doc))
+        fields(
+            change,
+            predecessor=doc["code"],
+            code=budget.code(),
+            producer=budget.producer(),
+        )
+        require(not live, "cannot replay initial transition")
+    else:
+        require(doc["code"] == budget.code(), "unauthorized version")
+    require(prior["code"] != doc["code"], "unchanged producer")
     fields(
         doc["bridge"],
         schema="aai-bridged-n03-v2",
@@ -177,7 +196,7 @@ def transfer(root, job, grant, source, target):
     if source.namespace != "production" or not (root / "fleet" / FILE).exists():
         return 0
     doc = load(root)
-    fields(grant, namespace="production", code=doc["code"])
+    fields(grant, namespace="production", code=budget.code())
     key = grant["admission"]
     pins(key)
     lane = job.parent.parent
@@ -219,6 +238,10 @@ def check(controller):
             previous=doc["prior"]["code"],
         )
         controller.continuation = doc
+    change = extension.epoch(db, controller.folder)
+    if change:
+        require(doc is not None, "missing original transition")
+        fields(change, code=controller.version, predecessor=doc["code"])
 
 
 def _prepared(journal, context):
@@ -594,7 +617,7 @@ def install(archive, previous, target, source, timeout, authorization, anchor):
         return identity
 
 
-def _positions(db, doc, jobs):
+def _positions(db, doc, jobs, change=None):
     """Match the original cumulative trajectories and disjoint successor siblings."""
     prior = doc["prior"]
     generations = dict(prior["generations"])
@@ -613,7 +636,9 @@ def _positions(db, doc, jobs):
     }
     targets = {k: t for k, t in jobs.items() if not t["exclusive"]}
     history = []
-    for row in db.execute("select * from attempts order by id,generation"):
+    for row in db.execute(
+        "select rowid as ordinal,* from attempts order by id,generation"
+    ):
         k = row["id"]
         if k not in targets:
             require(k in jobs, "foreign task")
@@ -635,7 +660,11 @@ def _positions(db, doc, jobs):
             g,
             token=row["token"],
             generation=row["generation"],
-            code=doc["code"],
+            code=(
+                change["code"]
+                if change and row["ordinal"] >= change["epoch"]["release_row"]
+                else doc["code"]
+            ),
             namespace=doc["namespace"],
             lane=row["lane"],
         )
@@ -722,7 +751,8 @@ def assessment(root, doc, review):
             anchor=doc["anchor"],
             previous=doc["prior"]["code"],
         )
-        expected, history = _positions(db, doc, jobs)
+        change = extension.epoch(db, root / "fleet")
+        expected, history = _positions(db, doc, jobs, change)
     require(
         expected == review.observations
         and review.imports == doc["bridge"]["records"]
@@ -734,6 +764,7 @@ def assessment(root, doc, review):
         "unreconciled mixed evidence",
     )
     return {
+        **({"operating": digest(change), "release": change["code"]} if change else {}),
         "transition": digest(doc),
         "anchor": doc["anchor"],
         "successor_history": history,
@@ -765,6 +796,15 @@ def verification(root, report, *, original):
     )
     if original:
         doc = load(root)
+        folder = root / "fleet"
+        if extension.present(folder):
+            change = extension.read(folder, authority.activation(folder))
+            fields(record, operating=digest(change), release=change["code"])
+        else:
+            require(
+                not {"operating", "release"} & record.keys(),
+                "foreign operating extension",
+            )
         fields(report, clock=doc["clock"])
         fields(
             record,

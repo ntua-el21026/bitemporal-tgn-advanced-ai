@@ -275,7 +275,9 @@ def valid_issue(c, g, now):
         from . import policy
 
         permit, cap = policy.current(c.folder, doc["scope"]["clock"], now)
-        fields(doc, evidence=digest(cap), **authority.binding(permit))
+        from . import extension
+
+        fields(doc, evidence=digest(cap), **extension.binding(c.folder, permit))
         fields(c.config, slots=cap["slots"], evidence=digest(cap))
         require(
             doc["admissions"].items() <= cap["admissions"].items(),

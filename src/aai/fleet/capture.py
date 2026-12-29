@@ -78,7 +78,16 @@ def _identity(c, row, g, *, snapshot=None, authenticated=None):
     stamps, history = _dependencies(c, g, authenticated=authenticated)
     key = _stat(c.journal, c.journal.base / "authority.key")
     if snapshot is not None:
-        snapshot.extend((stamps, history, key))
+        previous = None
+        if g.get("accepted_prefix"):
+            previous = c.db.execute(
+                """select token from attempts where id=? and generation=?
+                   and status='continued' and ended is not null""",
+                (row["id"], g["generation"] - 1),
+            ).fetchone()
+        snapshot.extend(
+            (stamps, history, key, digest(keys), previous[0] if previous else None)
+        )
     scope = digest(
         [
             digest(g),
@@ -323,7 +332,10 @@ class _Readers:
         # A channel must retain its full reservation through the response,
         # even after its pipe has drained. Idle channels still hold bytes.
         active = sum(ch.reserved for ch in self.active.values())
-        cached = sum(sum(ch.cache.values()) for ch in self.idle.values())
+        cached = sum(
+            sum(ch.cache.values()) + getattr(ch, "proof_bytes", 0)
+            for ch in self.idle.values()
+        )
         return min(_memory(), self.binding["memory"] - active - cached)
 
     def start(self, c, spec, grant, scope, reader, rejected, parents, snapshot):
@@ -460,8 +472,15 @@ def _claims(answer, expected, groups, rejected):
     return output, failed
 
 
+def _affinity(g):
+    t = g.get("task", {})
+    return (g.get("standing"), g["admission"], t.get("unit"), t.get("profile"))
+
+
 def _matching(pool, c, grants):
     """Match free processes only. Earlier deadlines retain priority on contention."""
+    from collections import Counter
+
     busy = {ch.spec["name"] for ch in pool.active.values()}
     edges = {}
     for token, g in grants.items():
@@ -472,8 +491,12 @@ def _matching(pool, c, grants):
             and name not in pool.failures.get(token, ())
             and (token, name) not in pool.blocked
         ]
+    constrained = Counter(v[0] for v in edges.values() if len(v) == 1)
+    for token, g in grants.items():
         edges[token].sort(
             key=lambda name: (
+                constrained[name],
+                getattr(pool.idle.get(name), "affinity", None) != _affinity(g),
                 name not in pool.idle
                 or ("projection", g["admission"]) not in pool.idle[name].index,
                 pool.service.get(name, 0),
@@ -573,6 +596,7 @@ def verify(c, row, g):
             "core": ch.spec["cpu"],
             "boot": ch.spec["boot"],
             "reader_ns": answer["elapsed_ns"],
+            "reconstruction": answer.get("reconstruction"),
             "reader_started_ns": answer["reader_started_ns"],
             "reader_ended_ns": answer["reader_ended_ns"],
             "receive_ns": answer["receive_ns"],
@@ -585,6 +609,9 @@ def verify(c, row, g):
         del pool.active[token]
         ch.token = None
         ch.response = None
+        # A scheduling hint only. The reader still proves each dependency,
+        # generation, and packet before permitting any reuse.
+        ch.affinity = _affinity(g) if not failed else None
         pool.idle[name] = ch
     else:
         reader = c._reader(g["task"])

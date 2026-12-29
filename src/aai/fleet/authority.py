@@ -38,7 +38,10 @@ def single(folder):
 def chain(folder):
     if not single(folder):
         return ("reviewer.pem",)
-    return CHAIN + (("enrollment.json", "enrollment.sig") if _extended(folder) else ())
+    from . import extension
+
+    enrollment = ("enrollment.json", "enrollment.sig") if _extended(folder) else ()
+    return CHAIN + enrollment + ((extension.FILE,) if extension.present(folder) else ())
 
 
 def placement_trust(folder, pin, *, standing):
@@ -513,7 +516,19 @@ def verify(folder, name, raw, signature):
         return _permit(doc, operator, delegate)
     require("google_controller" not in doc, "controller selected only at activation")
     permit = activation(folder)
-    fields(doc, **binding(permit))
+    from . import extension
+
+    operating = name not in ("binding", "preparer") and extension.present(folder)
+    if operating:
+        fields(doc, **extension.binding(folder, permit))
+        p = extension.read(folder, permit)
+        if "issued_ns" in doc:
+            require(doc["issued_ns"] >= p["issued_ns"], "pre-epoch authorization")
+        if "expires_ns" in doc:
+            require(doc["expires_ns"] <= p["expires_ns"], "extended operating window")
+    else:
+        require("allocation" not in doc, "unbound controller allocation")
+        fields(doc, **binding(permit))
     # Filenames and branches determine which principal may act. No key selector
     # or self-declared role inside a response can broaden that policy.
     if name.startswith(("decisions/", "detached-decisions/")):
@@ -554,6 +569,8 @@ def verify(folder, name, raw, signature):
             check_clock(doc["clock"], permit)
         delegated = name in ("preparer", "lanes")
     budget.verify_bytes(delegate if delegated else operator, raw, signature)
+    if operating and name == "capacity":
+        extension.capacity(p, doc)
     if name == "binding" and "google_controller" in permit:
         inventory(permit, doc)
     if delegated:
@@ -566,11 +583,11 @@ def verify(folder, name, raw, signature):
             fields(doc, enrollment=proof["enrollment"])
         else:
             require("enrollment" not in doc, "missing or inapplicable enrollment")
-        _delegated(doc, permit, proof)
+        _delegated(doc, permit, proof, folder=folder if operating else None)
     return doc
 
 
-def _delegated(doc, permit, proof):
+def _delegated(doc, permit, proof, *, folder=None):
     """Enforce the root ceilings even at consumers without a live policy process."""
     from . import policy
 
@@ -603,11 +620,27 @@ def _delegated(doc, permit, proof):
                 < permit["hard_ns"],
                 "wave exceeds delegated limits",
             )
-        storage_limits(permit, proof, doc["storage"])
+        storage_limits(permit, proof, doc["storage"], folder=folder, document=doc)
 
 
-def storage_limits(permit, proof, limits):
+def storage_limits(permit, proof, limits, *, folder=None, document=None):
     caps = {"controller": permit["hosts"][role(permit, "controller")]["storage"]}
+    if folder is not None:
+        from . import extension
+
+        if extension.present(folder):
+            require(
+                document is not None and document["storage"] == limits, "unbound limits"
+            )
+            original = activation(folder)
+            identity = role(original, "controller")
+            require(
+                permit["hosts"][identity] == original["hosts"][identity],
+                "controller substitution",
+            )
+            caps["controller"] = extension.scoped(folder, original, document)
+        elif document is not None:
+            require("allocation" not in document, "missing operating proof")
     for identity, boot in proof["boots"].items():
         h = permit["hosts"][identity]
         if h["role"] == "worker" or h.get("worker_cpus"):

@@ -19,7 +19,16 @@ from ..journal import Journal, atomic, encode, private_dir
 from ..lineage import digest, fields, pins
 from ..recovery import gates, host
 from ..recovery.store import Store
-from . import authority, budget, deadline, graph, preparation, review, transport
+from . import (
+    authority,
+    budget,
+    deadline,
+    extension,
+    graph,
+    preparation,
+    review,
+    transport,
+)
 from .controller import readonly
 
 
@@ -122,7 +131,9 @@ def _lanes(permit, proof, cap, *, folder=None):
         hosts, inventory = authority._extension(folder, permit, proof)
     check_slots(hosts, inventory, slots)
     preparation.check_phase(hosts, cap)
-    authority.storage_limits(hosts, inventory, cap["storage"])
+    authority.storage_limits(
+        hosts, inventory, cap["storage"], folder=folder, document=cap
+    )
     require(
         all(
             cap["issued_ns"] < s["until_ns"]
@@ -162,7 +173,7 @@ def _lanes(permit, proof, cap, *, folder=None):
             extra["enrollment"] = inventory["enrollment"]
         else:
             require("enrollment" not in cap, "missing signed enrollment")
-    return authority.binding(permit) | {
+    return extension.binding(folder, permit) | {
         **extra,
         "purpose": "lanes",
         "clock": proof["clock"],
@@ -480,6 +491,8 @@ def _reservation(row, frame, cap, permit, jobs, now):
             remaining_ns=None,
             fit=None,
         )
+    if "allocation" in cap:
+        terms["allocation"] = cap["allocation"]
     doc = review.prepare(row, terms)
     budget.validate(doc, jobs, row["namespace"], draft=True, emit=False)
     budget.fresh(doc, now, digest(cut))
@@ -643,7 +656,7 @@ def decide(folder, database, permit, jobs, frame, now, *, prior=None):
                 and all(t["exclusive"] or k in cut["done"] for k, t in jobs.items()),
                 "incomplete diagnostic assessment or active timing",
             )
-        return authority.binding(permit) | {
+        return extension.binding(folder, permit) | {
             "purpose": "release",
             "approved": True,
             "units": "ns",
@@ -733,6 +746,14 @@ def answer(directory, database, permit, jobs, frame):
             return saved
     if doc["purpose"] == "wave":
         budget.fresh(doc, time_ns(), doc["cut_id"])
+    signature = _sign(directory, doc)
+    authority.verify(folder, _name(doc), encode(doc), signature)
+    answer = {"document": doc, "signature": signature.hex()}
+    atomic(path, encode(answer), new=True)
+    return answer
+
+
+def _sign(directory, doc):
     # The key path and statement bytes are never selected by the caller.
     key = directory / "policy.key"
     with NamedTemporaryFile() as message:
@@ -753,10 +774,57 @@ def answer(directory, database, permit, jobs, frame):
             capture_output=True,
             timeout=10,
         ).stdout
-    authority.verify(folder, _name(doc), encode(doc), signature)
-    answer = {"document": doc, "signature": signature.hex()}
-    atomic(path, encode(answer), new=True)
-    return answer
+    return signature
+
+
+def approve_extension(directory, database, packet, inventory, candidate, trial):
+    """Policy account only, during the exclusive upgrade of the paused controller."""
+    import fcntl
+
+    folder = directory / "fleet"
+    permit = authority.activation(folder)
+    require(os.getuid() == permit["policy_uid"], "wrong release approver")
+    key = directory / "policy.key"
+    require(
+        key.is_file()
+        and not key.is_symlink()
+        and key.stat().st_uid == os.getuid()
+        and key.stat().st_mode & 0o077 == 0,
+        "private delegation key",
+    )
+    path = (
+        directory
+        / "issued"
+        / digest(
+            [
+                "operating",
+                permit["run"],
+                packet["proposal"]["epoch"]["ledger"],
+                packet["proposal"]["prior"],
+            ]
+        )
+    )
+    with (directory / "issued" / "operating.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if path.exists():
+            result = read(path)
+            require(
+                result == packet | {"policy": result["policy"]},
+                "different release at spent boundary",
+            )
+        else:
+            answer = extension.inspect(
+                folder, database, permit, packet, time_ns(), inventory, candidate, trial
+            )
+            result = packet | {"policy": _sign(directory, answer).hex()}
+        extension._verified(
+            encode(result),
+            (folder / "operator.pem").read_bytes(),
+            (folder / "policy.pem").read_bytes(),
+            encode(permit),
+        )
+        transport.put(path, encode(result))
+        return result
 
 
 def _peer(channel, uid):
@@ -794,7 +862,12 @@ def _supervision(folder, end):
 def serve(directory, database, until):
     permit = authority.activation(directory / "fleet")
     jobs = graph.compile_plan()
-    fields(permit, namespace="production", plan=digest(jobs), code=budget.code())
+    fields(
+        extension.binding(directory / "fleet", permit),
+        namespace="production",
+        plan=digest(jobs),
+        code=budget.code(),
+    )
     require(
         os.getuid() == permit["policy_uid"] and time_ns() < until <= permit["hard_ns"],
         "policy identity or supervision",
@@ -984,14 +1057,38 @@ def poll(c):
     return True
 
 
-def authorize(root, purpose, model=None, stratum=None):
+def authorize(root, purpose, model=None, stratum=None, *, stage=None):
     """One explicit controller request, without access to the policy private key."""
     folder = root / "fleet"
+    if stage is not None:
+        require(
+            purpose == "lanes"
+            and stage.resolve() == stage
+            and stage != folder
+            and extension.present(stage),
+            "invalid release stage",
+        )
+        permit = authority.activation(folder)
+        previous = extension.read(folder, permit) if extension.present(folder) else None
+        proposed = extension.read(stage, permit)
+        require(
+            proposed["epoch"]["parent"] == (digest(previous) if previous else None)
+            and proposed["prior"] == digest(budget.approved(folder, "lanes")),
+            "stale placement stage",
+        )
+        for item in authority.chain(folder):
+            if item == extension.FILE:
+                continue
+            require(
+                (folder / item).read_bytes() == (stage / item).read_bytes(),
+                "different operating anchors",
+            )
+        folder = stage
     before = time_ns()
     clock = campaign.require_clock(root)
     permit = authority.activation(folder)
     fields(
-        permit,
+        extension.binding(folder, permit),
         namespace="production",
         code=budget.code(),
         plan=digest(graph.compile_plan()),
@@ -1045,7 +1142,9 @@ def authorize(root, purpose, model=None, stratum=None):
     if purpose == "lanes":
         # Keep each granted generation bound to its original signed placement.
         db = folder / "control.sqlite"
-        if db.exists():
+        if stage is not None:
+            require(not db.exists() and "standing" in cap, "live or bounded staging")
+        elif db.exists():
             with readonly(db, expected, graph.compile_plan()) as c:
                 if "standing" in cap:
                     from . import standing
