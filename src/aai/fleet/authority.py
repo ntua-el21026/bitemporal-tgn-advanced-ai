@@ -127,7 +127,7 @@ def _preparer_partition(permit, host, block, issued):
     return allowed | {"preparer_phase", "admission_fence", "sizing_resume_ns"}
 
 
-def _extension(folder, permit, proof):
+def _extension(folder, permit, proof, *, prospective=None):
     """Expand only N03 execution roles, retaining the original clock and proof."""
     from . import budget
 
@@ -189,6 +189,20 @@ def _extension(folder, permit, proof):
         "boots": proof["boots"] | doc["boots"],
         "enrollment": digest(doc),
     }
+    # Additional boots are attested in the operating certificate, never
+    # spliced into the original enrollment or its preparer phase lock.
+    from . import expansion, extension
+
+    if prospective is None and extension.present(folder):
+        prospective = extension.read(folder, permit)
+    # The separately signed sizing partition relinquishes diagnostic rights.
+    preparer = hosts[role(permit, "preparer")]
+    if (
+        prospective
+        and "expansion" in prospective
+        and preparer.get("preparer_phase") != "sizing"
+    ):
+        effective, updated = expansion.enroll(effective, updated, prospective)
     inventory(effective, updated)
     return effective, updated
 
@@ -411,7 +425,7 @@ def inventory(permit, proof):
         == {
             i
             for i, h in permit["hosts"].items()
-            if h["role"] in ("preparer", "worker", "controller")
+            if h["role"] in ("preparer", "worker", "controller", "reader")
         }
         and len(set(boots.values())) == len(boots),
         "overlapping or incomplete boot inventory",

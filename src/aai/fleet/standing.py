@@ -12,6 +12,22 @@ from ..lineage import digest, fields, pins
 from . import authority, budget, graph, numerics, storage
 
 
+def reader_classes(slots):
+    """Index allowed jobs once per distinct numerical class in this placement."""
+    jobs = graph.compile_plan()
+    classes = {}
+    seen = set()
+    for slot in slots.values():
+        runtime = slot["runtime"]
+        for key in slot["allowed"]:
+            if (runtime, key) in seen:
+                continue
+            seen.add((runtime, key))
+            task = jobs[key]
+            classes.setdefault((task["member"], task["profile"]), set()).add(runtime)
+    return classes
+
+
 def readers(cap, permit, inventory):
     """Validate processor and memory isolation against the enrolled physical topology."""
     terms = cap["standing"]["capture"]
@@ -47,27 +63,29 @@ def readers(cap, permit, inventory):
         used.add((slot["boot"], slot["core"]))
         for profile in slot["envelopes"]:
             qualified.setdefault(profile, set()).add(slot["runtime"])
+    classes = (
+        reader_classes(cap["slots"]) if any("members" in r for r in remote) else {}
+    )
     for spec in remote:
         eligible = qualified
         if "members" in spec:
             members = set(spec["members"])
             require(members and len(members) == len(spec["members"]), "reader members")
             eligible = {}
-            jobs = graph.compile_plan()
+            profiles = set(spec["profiles"])
             matched = set()
-            for s in cap["slots"].values():
-                for key in s["allowed"]:
-                    task = jobs[key]
-                    if (
-                        task["member"] in members
-                        and task["profile"] in spec["profiles"]
-                    ):
-                        matched.add(task["member"])
-                        eligible.setdefault(task["profile"], set()).add(s["runtime"])
+            for (member, profile), variants in classes.items():
+                if member in members and profile in profiles:
+                    matched.add(member)
+                    eligible.setdefault(profile, set()).update(variants)
             require(matched == members, "unplaced reader member")
         name, cpu, identity = spec["name"], spec["cpu"], spec["host_id"]
         h = permit["hosts"][identity]
-        fields(h, role="worker", protected=True, paid=False, held=False)
+        fields(h, protected=True, paid=False, held=False)
+        require(
+            h["role"] == "worker" or (h["role"] == "reader" and not h["worker_cpus"]),
+            "reader outside diagnostic partition",
+        )
         fields(spec, boot=inventory["boots"][identity])
         require(
             isinstance(name, str)

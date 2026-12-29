@@ -660,11 +660,7 @@ def _positions(db, doc, jobs, change=None):
             g,
             token=row["token"],
             generation=row["generation"],
-            code=(
-                change["code"]
-                if change and row["ordinal"] >= change["epoch"]["release_row"]
-                else doc["code"]
-            ),
+            code=extension.attempt_code(change, row["ordinal"], doc["code"]),
             namespace=doc["namespace"],
             lane=row["lane"],
         )

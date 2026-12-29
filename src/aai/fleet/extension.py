@@ -1,4 +1,4 @@
-"""One executable release and ordered, independently signed diagnostic placements.
+"""Ordered executable releases and independently signed diagnostic placements.
 
 The activation and scientific clock remain byte-identical. An operator proposal
 and a distinct policy receipt bind an additional, forward-only ledger epoch.
@@ -19,7 +19,7 @@ from ..design import require
 from ..evidence import unique
 from ..journal import Journal, encode, sync_directory
 from ..lineage import digest, fields, pins
-from . import authority, budget, legacy, storage
+from . import authority, budget, expansion, legacy, storage
 
 FILE = "operating.json"
 GIB = 1 << 30
@@ -35,6 +35,7 @@ OPERATIONS = frozenset(
         "controller",
         "deadline",
         "extension",
+        "expansion",
         "policy",
         "physical",
         "review",
@@ -112,12 +113,15 @@ def boundary(db, keys, previous, *, phase="au", parent=None):
         "open claims or unresolved control",
     )
     accepted = {k for (k,) in db.execute("select id from tasks where state='accepted'")}
-    require(phase in ("ax", "au", "ordinary", "growth"), "unknown placement phase")
+    require(
+        phase in ("ax", "au", "ordinary", "growth", "expand"), "unknown placement phase"
+    )
     completed = len(set(keys) & accepted)
     if phase == "ax":
         require(completed < len(keys) and parent is None, "expired AX split")
-    elif phase != "growth":
+    elif phase not in ("growth", "expand"):
         require(completed == len(keys), "incomplete partition")
+    require(phase != "expand" or parent is not None, "missing operating parent")
     names = {
         r[0] for r in db.execute("select name from sqlite_master where type='table'")
     }
@@ -136,7 +140,7 @@ def boundary(db, keys, previous, *, phase="au", parent=None):
             == 1,
             "unpublished parent",
         )
-        require(phase in ("au", "growth"), "repeated executable release")
+        require(phase in ("au", "growth", "expand"), "repeated executable release")
     initial = db.execute(
         "select body from allocation where id='installation'"
     ).fetchone()
@@ -161,7 +165,17 @@ def boundary(db, keys, previous, *, phase="au", parent=None):
     pins(transition)
     count, maximum = db.execute("select count(*),max(rowid) from attempts").fetchone()
     require(count and count == maximum, "noncontiguous attempt archive")
+    # The first expansion admits one new operational executable. Later
+    # additions and the AX rotation share it, including on an empty epoch.
+    upgrade = parent["epoch"].get("upgrade") if parent else None
+    if phase == "expand" and upgrade is None:
+        upgrade = {
+            "previous": previous,
+            "row": count + 1,
+            "generation": parent["epoch"]["generation"] + 1,
+        }
     return {
+        **({"upgrade": upgrade} if upgrade else {}),
         "ledger": digest(cut),
         "attempts": cut["attempts"],
         "transition": transition,
@@ -289,7 +303,7 @@ def validate(permit, proposal):
     """Validate the fixed scope independently of today’s wall clock."""
     p = proposal
     require(
-        set(p)
+        set(p) - {"expansion"}
         == {
             "purpose",
             "activation",
@@ -331,7 +345,7 @@ def validate(permit, proposal):
     authority.check_clock(p["clock"], permit)
     e, x = p["epoch"], p["volume"]
     require(
-        e["phase"] in ("ax", "au", "ordinary", "growth")
+        e["phase"] in ("ax", "au", "ordinary", "growth", "expand")
         and type(e["generation"]) is int
         and e["generation"] >= 1
         and type(e["completed"]) is int
@@ -349,14 +363,37 @@ def validate(permit, proposal):
         )
     else:
         pins(e["parent"])
-        require(e["phase"] in ("au", "growth"), "invalid placement successor")
-    if e["phase"] != "growth":
+        require(e["phase"] in ("au", "growth", "expand"), "invalid placement successor")
+    require(
+        ("upgrade" in e) == ("expansion" in p)
+        and (e["phase"] != "expand" or "upgrade" in e),
+        "unbound expansion",
+    )
+    if "upgrade" in e:
+        u = e["upgrade"]
+        pins(u["previous"])
+        require(
+            set(u) == {"previous", "row", "generation"}
+            and type(u["generation"]) is int
+            and type(u["row"]) is int
+            and 1 < u["generation"] <= e["generation"]
+            and e["release_row"] <= u["row"] <= e["first_row"]
+            and (
+                u["generation"] != e["generation"]
+                or (e["phase"] == "expand" and u["row"] == e["first_row"])
+            )
+            and u["previous"] not in (p["code"], p["predecessor"])
+            and isinstance(p["expansion"], dict)
+            and p["expansion"],
+            "invalid release lineage",
+        )
+    if e["phase"] not in ("growth", "expand"):
         require(
             (e["completed"] == 22) == (e["phase"] != "ax"),
             "changed partition completion",
         )
     require(
-        set(e)
+        set(e) - {"upgrade"}
         == {
             "generation",
             "parent",
@@ -463,7 +500,7 @@ def binding(folder, permit):
 
 
 def capacity(p, doc):
-    """Grant no worker or preparation uplift. Keep all later settlement charges."""
+    """Bind the exact N03 envelope and retain all later settlement charges."""
     fields(doc, code=p["code"], allocation=digest(p))
     fields(doc.get("scope", doc), clock=p["clock"])
     x = p["volume"]
@@ -598,6 +635,14 @@ def _partition(db, old, candidate, trial):
     if trial == {"phase": "ax"}:
         require(split and _split(candidate), "missing numerical role")
         return "ax"
+    if trial.get("phase") == "expand":
+        require(
+            set(trial) == {"phase", "expansion"}
+            and "allocation" in old
+            and split == _split(candidate),
+            "invalid enrollment boundary",
+        )
+        return "expand"
     if trial == {"phase": "growth"}:
         require(
             "allocation" in old and split == _split(candidate),
@@ -782,20 +827,34 @@ def inspect(folder, database, permit, packet, now, inventory, candidate, trial):
         signed=old_cap["standing"]["outside"]["controller"],
     )
     check_successor(old_cap, candidate, p)
-    from . import graph, standing
+    from . import graph, policy, standing
 
-    hosts, proof = authority._extension(folder, permit, proof)
+    hosts, proof = authority._extension(folder, permit, proof, prospective=p)
+    policy.check_slots(hosts, proof, candidate["slots"])
+    budget.evidence(
+        {
+            "scope": {"clock": proof["clock"]},
+            "slots": candidate["slots"],
+            "overheads": candidate["overheads"],
+            "issued_ns": candidate["issued_ns"],
+            "reserve_ns": candidate["overheads"]["close"]["observed_ns"],
+        },
+        permit["namespace"],
+    )
     standing.configuration(candidate, permit)
     standing.readers(candidate, hosts, proof)
     fields(p, plan=digest(graph.compile_plan()))
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("begin")
         fields(p["epoch"], phase=_partition(db, old_cap, candidate, trial))
+        if p["epoch"]["phase"] == "expand":
+            fields(p, expansion=trial["expansion"])
+        expansion.reconcile(db, old_cap, candidate, parent, p)
         _live(db, database, permit, p, _keys(), now, parent)
     return approval(p)
 
 
-def propose(permit, old, cap, volume, epoch, release, issued_ns):
+def propose(permit, old, cap, volume, epoch, release, issued_ns, *, additions=None):
     """Produce unsigned operands. The previous enrollment and split are mandatory."""
     p = {
         **release,
@@ -818,8 +877,10 @@ def propose(permit, old, cap, volume, epoch, release, issued_ns):
         "expires_ns": old["expires_ns"],
         "limit": ceiling(volume),
     }
+    if additions is not None:
+        p["expansion"] = additions
     candidate = json.loads(encode(cap))
-    if epoch["parent"] and epoch["phase"] == "au":
+    if epoch["parent"] and epoch["phase"] in ("au", "expand"):
         p["limit"] = min(p["limit"], p["previous_limit"])
     candidate["storage"]["controller"]["limit"] = p["limit"]
     candidate.update(code=p["code"], issued_ns=issued_ns)
@@ -832,13 +893,28 @@ def propose(permit, old, cap, volume, epoch, release, issued_ns):
     return p, candidate
 
 
+def _prior_code(proposal):
+    e = proposal["epoch"]
+    if not e["parent"]:
+        return proposal["predecessor"]
+    if (u := e.get("upgrade")) and e["generation"] == u["generation"]:
+        return u["previous"]
+    return proposal["code"]
+
+
+def attempt_code(change, ordinal, original):
+    """Select the immutable producer release from the signed attempt ordinal."""
+    if not change or ordinal < change["epoch"]["release_row"]:
+        return original
+    u = change["epoch"].get("upgrade")
+    return u["previous"] if u and ordinal < u["row"] else change["code"]
+
+
 def check_successor(old, candidate, proposal):
-    """The release changes neither producer assignments nor numerical admission."""
+    """Existing assignments and numerical admission survive operational changes."""
     fields(
         old,
-        code=proposal["code"]
-        if proposal["epoch"]["parent"]
-        else proposal["predecessor"],
+        code=_prior_code(proposal),
         binding=proposal["binding"],
         clock=proposal["clock"],
         enrollment=proposal["enrollment"],
@@ -872,11 +948,15 @@ def check_successor(old, candidate, proposal):
                 if t["member"] in endpoint["members"]
             }
             endpoint["profiles"] = [p for p in endpoint["profiles"] if p in profiles]
+    added = set()
+    if e["phase"] == "expand":
+        added, _ = expansion.routes(old, candidate, proposal)
+        expected["capture"]["readers"] = candidate["standing"]["capture"]["readers"]
     expected["outside"] = candidate["standing"]["outside"]
     require(
         candidate["standing"] == expected
-        and expected["outside"].keys() == old["standing"]["outside"].keys()
-        and candidate["storage"].keys() == old["storage"].keys()
+        and expected["outside"].keys() == old["standing"]["outside"].keys() | added
+        and candidate["storage"].keys() == old["storage"].keys() | added
         and candidate["storage"]["controller"]["initial"]
         == old["storage"]["controller"]["initial"]
         and candidate["storage"]["controller"]["protected"]
@@ -895,10 +975,15 @@ def check_successor(old, candidate, proposal):
         fields(candidate, **{key: old[key]})
     special, sibling = _pair(old) if retiring else (None, None)
     slots = candidate["slots"]
-    require(slots.keys() == old["slots"].keys(), "changed roster")
+    require(
+        old["slots"].keys() <= slots.keys()
+        and (e["phase"] == "expand" or slots.keys() == old["slots"].keys()),
+        "changed roster",
+    )
     retired = set(_keys())
     require(
-        _split(old) == (e["phase"] in ("ax", "au")) or e["phase"] == "growth",
+        _split(old) == (e["phase"] in ("ax", "au"))
+        or e["phase"] in ("growth", "expand"),
         "unexpected predecessor split",
     )
     if retiring:
@@ -908,8 +993,8 @@ def check_successor(old, candidate, proposal):
         and digest(sorted(retired)) == proposal["epoch"]["partition"],
         "different closed partition",
     )
-    for name, lane in slots.items():
-        prior = old["slots"][name]
+    for name, prior in old["slots"].items():
+        lane = slots[name]
         template = old["slots"][sibling] if name == special else prior
         for key in ("boot", "host_id", "cpu", "core", "root", "until_ns", "lease_ns"):
             require(prior[key] == lane[key], "changed worker placement")
@@ -975,6 +1060,7 @@ def check_epoch(db, p):
         and tuple(record) == (digest(p), e["first_row"], p["prior"], p["code"]),
         "different committed extension",
     )
+    upgrade = e.get("upgrade")
     epochs = list(
         db.execute(
             "select id,identity,parent,first_row,code from operating order by id"
@@ -986,7 +1072,13 @@ def check_epoch(db, p):
         and all(
             i == j + 1
             and parent == (epochs[j - 1][1] if j else None)
-            and code == p["code"]
+            and code
+            == (
+                upgrade["previous"]
+                if upgrade and i < upgrade["generation"]
+                else p["code"]
+            )
+            and (not upgrade or i != upgrade["generation"] or first == upgrade["row"])
             and (not j or first >= epochs[j - 1][3])
             for j, (i, _, parent, first, code) in enumerate(epochs)
         )
@@ -1003,6 +1095,15 @@ def check_epoch(db, p):
         == e["transition"],
         "different original continuation",
     )
+    if upgrade:
+        require(
+            not db.execute(
+                """select 1 from attempts where rowid>=? and rowid<? and
+             json_extract(cast(grant as text),'$.code') is not ? limit 1""",
+                (e["release_row"], upgrade["row"], upgrade["previous"]),
+            ).fetchone(),
+            "wrong earlier release",
+        )
     history = db.execute(
         "select * from attempts where rowid < ? order by rowid", (e["first_row"],)
     )
@@ -1060,7 +1161,7 @@ def _commit(db, p):
     require(
         db.execute(
             "update control set code=? where code=? and mode='paused'",
-            (p["code"], p["code"] if e["parent"] else p["predecessor"]),
+            (p["code"], _prior_code(p)),
         ).rowcount
         == 1,
         "changed writer",
@@ -1194,6 +1295,7 @@ def install(root, stage):
                 physical._read(evidence, "installation") is not None,
                 "lost allocation origin",
             )
+            expansion.reconcile(db, ancestor, cap, parent, p, journal=journal)
             _live(db, database, a, p, _keys(), time_ns(), parent)
             _commit(db, p)
             db.commit()
@@ -1304,7 +1406,11 @@ def draft(root, previous, inventory, candidate, trial):
             cut | {"placement": digest(lanes)},
             release,
             time_ns(),
+            additions=trial.get("expansion")
+            if phase == "expand"
+            else (parent or {}).get("expansion"),
         )
+        expansion.reconcile(db, old, cap, parent, p)
         _live(db, database, permit, p, keys, time_ns(), parent)
         return p, cap
 

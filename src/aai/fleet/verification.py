@@ -1193,12 +1193,16 @@ def _serve(source, out):
 
     replay = Replay(config["code"], memory)
     blocks = {}
+    request = 0
     while True:
+        idle = monotonic_ns()
         signal.setitimer(signal.ITIMER_REAL, 300)
         try:
             frame = _frame(source, min(memory, 32 << 20))
         except EOFError:
             return
+        header_wait = monotonic_ns() - idle
+        request += 1
         meta = frame["meta"]
         remaining = (meta["until"] - time_ns()) / 1e9
         require(remaining > 0 and digest(meta) == frame["binding"], "stale request")
@@ -1229,7 +1233,9 @@ def _serve(source, out):
             {
                 "binding": frame["binding"],
                 "reader_started_ns": began,
-                "reconstruction": reconstruction,
+                "reconstruction": dict(
+                    reconstruction, request=request, header_wait_ns=header_wait
+                ),
                 "reader_ended_ns": time_ns(),
                 "output": output,
                 "failed": failed,
@@ -1310,6 +1316,8 @@ class Channel:
         self.cache = {}
         self.reserved = 0
         self.claims = {}
+        # Lightweight scheduling hints expire with this exact live channel.
+        self.commitments = {}
         self.token = None
         self.data = bytearray()
         self.pending = []
@@ -1375,10 +1383,20 @@ class Channel:
             return pin
 
         def immutable(rows):
-            return {
-                name: add(("body", sha256(raw).digest()), lambda raw=raw: raw)
-                for name, raw in rows.items()
-            }
+            # The content address is already known here. Hash each history
+            # and parent once, even on a cold transfer.
+            result = {}
+            for name, raw in rows.items():
+                pin = sha256(raw).hexdigest()
+                source = ("body", pin)
+                if source in self.index:
+                    self.reused += len(raw)
+                else:
+                    blobs[pin] = raw
+                index[source] = (pin, len(raw))
+                sizes[pin] = len(raw)
+                result[name] = pin
+            return result
 
         def file(path, stamp):
             source = (path, stamp, key)
@@ -1532,6 +1550,30 @@ class Channel:
                         )
                     ),
                     "stale verification result",
+                )
+                hints = row["reconstruction"]
+                require(
+                    isinstance(hints, dict)
+                    and all(
+                        type(hints[k]) is bool
+                        for k in ("parent_retained", "prefix_retained")
+                    )
+                    and all(
+                        type(hints[k]) is int and hints[k] >= 0
+                        for k in (
+                            "parent_groups",
+                            "prefix_groups",
+                            "request",
+                            "header_wait_ns",
+                        )
+                    )
+                    and all(
+                        type(hints[k]) is list
+                        and len(hints[k]) <= 257
+                        and all(type(v) is str and len(v) <= 64 for v in hints[k])
+                        for k in ("removed", "evicted")
+                    ),
+                    "invalid reader inventory",
                 )
                 return row
         return None

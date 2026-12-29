@@ -1,7 +1,7 @@
 """Private reconstruction commitments for a single model-free reader process."""
 
 import json
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from hashlib import sha256
 from time import monotonic_ns
 
@@ -17,6 +17,17 @@ from . import transport
 def allowance(memory):
     """Charge the full bounded index, even during cold reads."""
     return min(4 << 20, memory // 128)
+
+
+def route_keys(task):
+    """Opaque scheduling hints only. These cannot authorize a reconstruction."""
+    family = task.get("family")
+    parent = (
+        "isolated"
+        if family == "isolated"
+        else digest(["parents", family, task.get("parents", [])])
+    )
+    return parent, digest(["trajectory", task.get("unit")])
 
 
 def _identity(code, meta):
@@ -163,6 +174,8 @@ class Replay:
         self.code = code
         self.limit = allowance(memory)
         self.index = OrderedDict()
+        self.invalidated = set()
+        self.evicted = deque(maxlen=257)
 
     def _take(self, key, identity):
         raw = self.index.pop(key, None)
@@ -172,6 +185,7 @@ class Replay:
             item = json.loads(body)
             if item["identity"] == identity:
                 return item
+            self.invalidated.add(key)
         return None
 
     def _put(self, key, identity, **evidence):
@@ -179,7 +193,8 @@ class Replay:
         cost = len(body) + 32 + 512
         if cost <= self.limit:
             while len(self.index) >= 256 or self.retained + cost > self.limit:
-                self.index.popitem(last=False)
+                retired, _ = self.index.popitem(last=False)
+                self.evicted.append(retired)
             self.index[key] = sha256(body).digest() + body
 
     @property
@@ -191,6 +206,9 @@ class Replay:
         from .verification import _decoder
 
         start = monotonic_ns()
+        self.invalidated.clear()
+        self.evicted.clear()
+        prior = set(self.index)
         try:
             reader = _decoder(meta, blocks)
             setup = monotonic_ns() - start
@@ -203,7 +221,13 @@ class Replay:
         return (
             output,
             failed,
-            dict(metrics, projection_ns=setup, retained_bytes=self.retained),
+            dict(
+                metrics,
+                projection_ns=setup,
+                retained_bytes=self.retained,
+                evicted=list(self.evicted),
+                removed=sorted(prior.difference(self.index)),
+            ),
         )
 
     def _read(self, reader, meta, blocks):
@@ -233,17 +257,20 @@ class Replay:
             and unit.key not in reader.original
             and meta.get("accepted_prefix") is not None
         )
-        parent_key = (
-            "isolated" if isolated else digest(["parents", unit.family, unit.parents])
-        )
+        parent_key, prefix_key = route_keys(task)
         if isolated and ancestors:
             identity = digest([identity, unit.key, task["profile"], width])
         else:
             self.index.pop("isolated", None)
-        prefix_key = digest(["trajectory", unit.key])
         cache, siblings = {}, {}
+        parent_status = "absent" if ancestors else "ineligible"
+        prefix_status = "absent" if continuous else "ineligible"
         if ancestors:
             receipt = self._take(parent_key, identity)
+            if parent_key in self.invalidated:
+                parent_status = "identity_changed"
+            elif receipt:
+                parent_status = "scope_or_sibling_changed"
             if (
                 receipt
                 and receipt["token"] != meta["token"]
@@ -259,6 +286,7 @@ class Replay:
                     )
                 ):
                     cache = _parents(reader, receipt["parents"])
+                    parent_status = "verified"
                 else:
                     siblings = {}
         parent_groups = sum(len(v.pins) for v in cache.values())
@@ -266,8 +294,18 @@ class Replay:
             self.index.pop(prefix_key, None)
         else:
             receipt = self._take(prefix_key, identity)
-            if receipt:
+            if prefix_key in self.invalidated:
+                prefix_status = "identity_changed"
+            elif receipt:
                 reader.prefix = _resume(reader, meta, receipt)
+                if reader.prefix:
+                    prefix_status = "verified"
+                elif receipt["generation"] + 1 != meta["generation"]:
+                    prefix_status = "generation_changed"
+                elif receipt["token"] != meta.get("prior"):
+                    prefix_status = "prior_changed"
+                else:
+                    prefix_status = "witness_or_boundary_changed"
         prefix_groups = len(reader.prefix.pins) if reader.prefix else 0
         lookup = monotonic_ns() - began
         _, output, failed = transport.verify_diagnostic(
@@ -314,6 +352,10 @@ class Replay:
             {
                 "parent_groups": parent_groups,
                 "prefix_groups": prefix_groups,
+                "parent_status": parent_status,
+                "prefix_status": prefix_status,
+                "parent_retained": not failed and parent_key in self.index,
+                "prefix_retained": not failed and prefix_key in self.index,
                 "lookup_ns": lookup,
                 "population_ns": monotonic_ns() - population,
             },

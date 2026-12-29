@@ -1992,17 +1992,31 @@ class Controller:
         pool = getattr(self, "verification", None)
         if pool is not None and pool.pending:
             next_at = min(until, since + 100_000_000)
+        readers = getattr(self, "readback", None)
+        busy = set()
+        if readers is not None and readers.active:
+            busy = {ch.spec["name"] for ch in readers.active.values()}
+            for at in (
+                *readers.retry.values(),
+                (self.standing or {}).get("renewed_until"),
+            ):
+                if at and at > since:
+                    next_at = min(next_at, at)
         for row in self._pending():
             grant = json.loads(row["grant"])
             boundaries = [grant["stop"], transport.deadline(grant), row["next_ns"]]
             if row["status"] == "captured" and (row["next_ns"] or 0) <= since:
-                readers = getattr(self, "readback", None)
                 channel = readers.active.get(row["token"]) if readers else None
-                if channel is None or channel.response is not None:
-                    # An idle reader cannot wake epoll for an unsubmitted row.
-                    next_at = min(next_at, since + 100_000_000)
-                else:
+                if channel is not None and channel.response is None:
                     boundaries.append(channel.until)
+                elif (
+                    channel is not None
+                    or not busy
+                    or any(name not in busy for name in readers.available(self, grant))
+                ):
+                    # A queued return needs a timer only if a reader could
+                    # accept it. A busy peer wakes epoll on response or exit.
+                    next_at = min(next_at, since + 100_000_000)
             if row["status"] == "issued":
                 boundaries.append(row["expires"])
             elif row["status"] == "transfer":

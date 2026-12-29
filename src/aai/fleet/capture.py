@@ -251,6 +251,7 @@ class _Readers:
         self.blocked = set()
         self.detached_only = False
         self.service = {}
+        self.prices = {}
         self.epoll = select.epoll()
         self.fd = self.epoll.fileno()
 
@@ -349,6 +350,7 @@ class _Readers:
             if ch is None:
                 ch = Channel(self.epoll, spec, c.version)
             end = transport.deadline(grant)
+            estimate, _ = _estimate(self, c, grant, name, ch)
             ch.submit(
                 c,
                 grant,
@@ -378,6 +380,10 @@ class _Readers:
                     reused_bytes=ch.reused,
                     concurrent=len(self.active),
                     remote="command" in spec,
+                    predicted_ns=estimate or None,
+                    predicted_margin_ns=end - time_ns() - estimate
+                    if estimate
+                    else None,
                 )
         except BaseException:
             self.active.pop(grant["token"], None)
@@ -477,10 +483,84 @@ def _affinity(g):
     return (g.get("standing"), g["admission"], t.get("unit"), t.get("profile"))
 
 
+def _geometry(c, grant):
+    """Charge the full ancestor closure once and the cumulative target length."""
+    task = grant.get("task", {})
+    group_count = len(task.get("groups", ()))
+    prefix = grant.get("accepted_prefix") or 0
+    target = min(group_count, prefix + (grant.get("chunk") or group_count))
+    ancestors = 0
+    seen = set()
+    todo = list(task.get("parents", ()))
+    while todo:
+        key = todo.pop()
+        if key not in seen:
+            seen.add(key)
+            parent = c.graph[key]
+            ancestors += len(parent["groups"])
+            todo.extend(parent["parents"])
+    cohort = (
+        grant.get("runtime"),
+        task.get("member", "").rsplit("/", 1)[0],
+        task.get("family"),
+    )
+    return cohort, ancestors, target
+
+
+def _shape(c, grant):
+    from .readback_cache import route_keys
+
+    return _geometry(c, grant), route_keys(grant.get("task", {}))
+
+
+def _estimate(pool, c, grant, name, channel, shape=None):
+    """Observed reader cost and retained work. Never use a hint as a verdict."""
+    (cohort, parents, target), (parent, trajectory) = shape or _shape(c, grant)
+    receipts = getattr(channel, "commitments", {})
+    saved = 0
+    if parent in receipts and (
+        parent != "isolated" or receipts[parent] == _affinity(grant)
+    ):
+        saved += parents
+    prefix = grant.get("accepted_prefix")
+    if prefix and receipts.get(trajectory) == (grant["generation"], prefix):
+        saved += prefix - 1  # re-open the last authenticated packet
+    prices = getattr(pool, "prices", {})
+    rate = prices.get((cohort, name), prices.get((cohort, None)))
+    if not rate:
+        return pool.service.get(name, 0), saved
+    cpu, transfer = rate
+    return cpu * max(1, parents + target - saved) + transfer, saved
+
+
+def _observe(pool, c, grant, ch, output, elapsed):
+    from .readback_cache import route_keys
+
+    answer = ch.response
+    info = answer["reconstruction"]
+    for key in info["removed"]:
+        ch.commitments.pop(key, None)
+    parent, trajectory = route_keys(grant["task"])
+    if info["parent_retained"]:
+        ch.commitments[parent] = _affinity(grant) if parent == "isolated" else True
+    if info["prefix_retained"]:
+        ch.commitments[trajectory] = grant["generation"] + 1, len(output)
+    if len(ch.commitments) > 256:
+        ch.commitments.clear()
+    cohort, ancestors, _ = _geometry(c, grant)
+    prefix = info["prefix_groups"]
+    groups = len(output) + ancestors - info["parent_groups"] - max(0, prefix - 1)
+    if groups > 0:
+        rate = answer["elapsed_ns"] // groups, max(0, elapsed - answer["elapsed_ns"])
+        for name in (ch.spec["name"], None):
+            key = cohort, name
+            prev = pool.prices.get(key, rate)
+            pool.prices[key] = tuple((3 * a + b) // 4 for a, b in zip(prev, rate))
+
+
 def _matching(pool, c, grants):
     """Match free processes only. Earlier deadlines retain priority on contention."""
-    from collections import Counter
-
+    now = time_ns()
     busy = {ch.spec["name"] for ch in pool.active.values()}
     edges = {}
     for token, g in grants.items():
@@ -491,33 +571,58 @@ def _matching(pool, c, grants):
             and name not in pool.failures.get(token, ())
             and (token, name) not in pool.blocked
         ]
-    constrained = Counter(v[0] for v in edges.values() if len(v) == 1)
+    # A queue restricted to a subset of several readers can also starve.
+    # Never hold a free reader for a later hit or evict an urgent assignment
+    # onto a route predicted to miss its deadline.
+    demand = {}
+    costs = {}
+    for token, names in edges.items():
+        if not names:
+            continue
+        shape = _shape(c, grants[token])
+        for name in names:
+            demand[name] = demand.get(name, 0) + 1 / len(names)
+            costs[token, name] = _estimate(
+                pool, c, grants[token], name, pool.idle.get(name), shape
+            )
     for token, g in grants.items():
+        deadline = transport.deadline(g)
         edges[token].sort(
             key=lambda name: (
-                constrained[name],
+                now + costs[token, name][0] >= deadline,
+                demand[name],
+                costs[token, name][0],
+                -costs[token, name][1],
                 getattr(pool.idle.get(name), "affinity", None) != _affinity(g),
                 name not in pool.idle
                 or ("projection", g["admission"]) not in pool.idle[name].index,
-                pool.service.get(name, 0),
                 name,
             )
         )
     owners = {}
 
-    def augment(token, visited):
-        for name in sorted(edges[token], key=owners.__contains__):
+    def augment(token, visited, current=None):
+        due = transport.deadline(grants[token])
+        for name in sorted(
+            edges[token],
+            key=lambda n: (now + costs[token, n][0] >= due, n in owners),
+        ):
             if name in visited:
                 continue
+            if (
+                current is not None
+                and now + costs[token, current][0] < due <= now + costs[token, name][0]
+            ):
+                continue
             visited.add(name)
-            if name not in owners or augment(owners[name], visited):
+            if name not in owners or augment(owners[name], visited, name):
                 owners[name] = token
                 return True
         return False
 
     def urgency(token):
         g = grants[token]
-        service = min((pool.service.get(n, 0) for n in edges[token]), default=0)
+        service = min((costs[token, n][0] for n in edges[token]), default=0)
         return transport.deadline(g) - service, transport.deadline(g), len(edges[token])
 
     for token in sorted(grants, key=urgency):
@@ -606,6 +711,10 @@ def verify(c, row, g):
             "reused_bytes": ch.reused,
             "writer_ns": monotonic_ns() - start,
         }
+        if failed:
+            ch.commitments.clear()
+        else:
+            _observe(pool, c, g, ch, output, elapsed)
         del pool.active[token]
         ch.token = None
         ch.response = None
@@ -694,6 +803,41 @@ def transferring(c):
     return pool is not None and any(ch.pending for ch in pool.active.values())
 
 
+def _pump(c, pool, pending, grants, stop):
+    """Service ready pipes in short bursts between full mailbox reconciliations."""
+    from .controller import _delivery_stop
+
+    if not c.dev:
+        stop = min(
+            stop,
+            c.standing.get("renewed_until", 0),
+            c.standing["capacity"]["expires_ns"],
+        )
+    for row in pending:
+        grant = grants[row["token"]]
+        if row["next_ns"]:
+            stop = min(stop, row["next_ns"])
+        if row["status"] == "issued":
+            stop = min(stop, row["expires"], grant["stop"])
+        elif row["status"] == "transfer":
+            stop = min(stop, _delivery_stop(grant))
+        elif row["status"] == "publishing":
+            stop = min(stop, grant["stop"])
+    # The writer still checks authority and live generations on each wake.
+    # Return on the first ready answer or channel loss. This never renews
+    # a receipt, a process timeout, a lease, or the collection window.
+    burst = monotonic_ns() + 10_000_000
+    count = len(pool.active)
+    while len(pool.active) == count and transferring(c):
+        if any(ch.response is not None for ch in pool.active.values()):
+            return
+        stop = min(stop, *(ch.until for ch in pool.active.values()))
+        left = min(burst - monotonic_ns(), stop - time_ns())
+        if left <= 0 or not pool.epoll.poll(min(0.001, left / 1e9)):
+            return
+        supervise(c)
+
+
 def drain(c):
     """Flush ready answers first. Keep other readers busy across durable captures."""
     pending = c._pending()
@@ -728,6 +872,10 @@ def drain(c):
         finally:
             pool.detached_only = False
 
+    if transferring(c):
+        _pump(c, pool, pending, grants, stop)
+        if c.readback is not pool:
+            return
     for token in sorted(rows, key=lambda t: transport.deadline(grants[t])):
         if token in pool.active:
             if pool.active[token].response is not None:
