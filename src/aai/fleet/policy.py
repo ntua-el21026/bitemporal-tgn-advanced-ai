@@ -97,7 +97,8 @@ def check_slots(permit, proof, slots):
             fields(h, role="preparer", sizing=False)
             require(s["until_ns"] <= h["worker_until_ns"], "outside worker partition")
         if "google_controller" in permit:
-            fields(s, provider="google")
+            require(h["provider"] in ("google", "slices"), "invalid worker provider")
+            fields(s, provider=h["provider"])
         fields(s, boot=proof["boots"][name], held=False)
         if "cpu_cores" in h:
             require(
@@ -154,6 +155,7 @@ def _lanes(permit, proof, cap, *, folder=None):
             "reserve_ns": cap["overheads"]["close"]["observed_ns"],
         },
         permit["namespace"],
+        enrolled=hosts if "standing" in cap and "allocation" in cap else None,
     )
     extra = {}
     if "settlement" in cap["storage"]["controller"]:

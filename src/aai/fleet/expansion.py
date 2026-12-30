@@ -15,6 +15,79 @@ from ..lineage import digest, fields, pins
 from . import budget, graph, numerics
 
 
+def _slices(entry, grants, usage):
+    """Charge the full VM against one co-signed research grant across all sites."""
+    h, grant = entry["host"], entry.get("allocation")
+    require(isinstance(grant, dict), "missing SLICES allocation")
+    fields(grant, purpose="slices-n03", approved=True, paid=False)
+    project = grant["project"]
+    pins(project, grant["authorization"], entry["data_permission"])
+    fields(entry, eligibility=digest(grant))
+    require(
+        grants.setdefault(("project", project), entry["eligibility"])
+        == entry["eligibility"]
+        and grants.setdefault(("authorization", grant["authorization"]), project)
+        == project
+        and budget.natural(grant["from_ns"])
+        and budget.natural(grant["until_ns"])
+        and budget.natural(entry["provider_until_ns"])
+        and budget.natural(entry["stop_ns"])
+        and budget.natural(entry["observed_ns"])
+        and grant["from_ns"] <= entry["observed_ns"]
+        and entry["stop_ns"] <= min(grant["until_ns"], entry["provider_until_ns"]),
+        "inconsistent or expired SLICES allocation",
+    )
+    limits, background, assigned = (
+        grant["limits"],
+        grant["background"],
+        entry["resources"],
+    )
+    require(
+        limits.keys()
+        == background.keys()
+        == assigned.keys()
+        == {"instances", "vcpus", "memory_bytes", "storage_bytes"},
+        "incomplete SLICES allocation",
+    )
+    for key, amount in assigned.items():
+        other = background[key]
+        require(
+            budget.natural(amount)
+            and budget.natural(limits[key])
+            and type(other) is int
+            and other >= 0
+            and usage[project, key] + other + amount <= limits[key],
+            "SLICES project capacity exceeded",
+        )
+        usage[project, key] += amount
+    require(
+        assigned["instances"] == 1
+        and entry["physical_cores"] <= assigned["vcpus"]
+        and budget.natural(entry["effective_millicpus"])
+        and 1000 * h["width"]
+        <= entry["effective_millicpus"]
+        <= 1000 * assigned["vcpus"]
+        and h["memory"] <= assigned["memory_bytes"]
+        and max(h["storage"], h["scratch"]) <= assigned["storage_bytes"],
+        "unmeasured SLICES capacity",
+    )
+    if h["worker_cpus"]:
+        fields(
+            entry, scope="n03-worker-and-readback" if h["reader_cpus"] else "n03-worker"
+        )
+        require(
+            entry.get("worker_samples", {}).keys() == entry["templates"].keys()
+            and len(entry["templates"]) == len(h["worker_cpus"]),
+            "missing SLICES numerical measurement",
+        )
+    else:
+        fields(entry, scope="model-free-readback")
+        require(
+            not entry["templates"] and not entry.get("worker_samples"),
+            "SLICES reader cannot run predictors",
+        )
+
+
 def enroll(permit, inventory, proposal):
     """Apply the second signature's exact roster only to the base N03 split."""
     extra = proposal["expansion"]
@@ -24,6 +97,7 @@ def enroll(permit, inventory, proposal):
     require(extra and not extra.keys() & hosts.keys(), "existing host replacement")
     charged = Counter()
     background = {}
+    grants, usage = {}, Counter()
     for identity, entry in extra.items():
         h = entry["host"]
         fields(entry, code=proposal["code"])
@@ -47,7 +121,7 @@ def enroll(permit, inventory, proposal):
         )
         require(
             identity == digest([provider, entry["instance"]])
-            and provider in {"google", "oracle"}
+            and provider in {"google", "oracle", "slices"}
             and entry["boot"] not in boots.values()
             and entry["observed_ns"] >= proposal["clock"]["start_ns"]
             and entry["observed_ns"]
@@ -56,7 +130,7 @@ def enroll(permit, inventory, proposal):
             <= permit["hard_ns"]
             <= entry["stop_ns"]
             and entry["stop_ns"] <= permit["continuation"]["protection_until_ns"]
-            and entry["credit_until_ns"] >= entry["stop_ns"]
+            and (provider == "slices" or entry["credit_until_ns"] >= entry["stop_ns"])
             and budget.natural(entry["physical_cores"])
             and entry["combined_peak_bytes"] <= h["memory"]
             and budget.natural(entry["combined_peak_bytes"])
@@ -67,7 +141,9 @@ def enroll(permit, inventory, proposal):
             ),
             "unprotected diagnostic addition",
         )
-        if provider == "oracle":
+        if provider == "slices":
+            _slices(entry, grants, usage)
+        elif provider == "oracle":
             # Never grant predictor or recovery access through a reader permit.
             fields(entry, scope="model-free-readback")
             pins(entry["data_permission"])
@@ -110,12 +186,13 @@ def _worker(name, slot, template, entry):
     fields(
         slot,
         boot=entry["boot"],
-        provider="google",
+        provider=h["provider"],
         root=str(Path(template["root"]).with_name(name)),
     )
     fields(trial, qualification=entry["qualification"], boot=entry["boot"])
     require(
-        h["provider"] == "google"
+        h["provider"] in {"google", "slices"}
+        and template["provider"] in {"google", "slices"}
         and name.isidentifier()
         and slot["cpu"] in h["worker_cpus"]
         and slot["runtime"] in h["runtimes"]
@@ -126,7 +203,28 @@ def _worker(name, slot, template, entry):
         and slot["envelopes"].keys() == template["envelopes"].keys(),
         "unqualified additional worker",
     )
+    if h["provider"] == "slices":
+        sample = entry["worker_samples"][name]
+        pins(sample["expected"])
+        fields(
+            sample,
+            boot=entry["boot"],
+            runtime=slot["runtime"],
+            trial=digest(trial),
+            actual=sample["expected"],
+            complete=True,
+        )
+        require(
+            budget.natural(trial["start_ns"])
+            and budget.natural(trial["end_ns"])
+            and entry["allocation"]["from_ns"]
+            <= trial["start_ns"]
+            < trial["end_ns"]
+            <= entry["observed_ns"],
+            "unmeasured SLICES runtime",
+        )
     for k in template.keys() - {
+        "provider",
         "host_id",
         "boot",
         "core",
@@ -154,6 +252,39 @@ def _worker(name, slot, template, entry):
             },
             "changed diagnostic charge",
         )
+
+
+def _reader(entry, spec, record, classes_by_member):
+    h = entry["host"]
+    fields(record, endpoint=digest(spec), boot=entry["boot"], complete=True)
+    pins(record["transport"], record["isolation"])
+    require(
+        spec["members"]
+        and numerics.COMPATIBLE not in spec["members"]
+        and spec["cpu"] in h["reader_cpus"]
+        and spec["boot"] == entry["boot"]
+        and spec["until_ns"] <= h["until_ns"]
+        and record["peak_bytes"] <= record["address_peak_bytes"] <= spec["memory"]
+        and budget.natural(record["address_peak_bytes"])
+        and budget.natural(record["peak_bytes"])
+        and budget.natural(record["transfer_ns"])
+        and budget.natural(record["reader_ns"])
+        and (not h["worker_cpus"] or 0 < record["overlap_ns"] <= record["reader_ns"]),
+        "unqualified verifier",
+    )
+    members, profiles = set(spec["members"]), set(spec["profiles"])
+    classes = {
+        r
+        for (member, profile), variants in classes_by_member.items()
+        if member in members and profile in profiles
+        for r in variants
+    }
+    require(
+        classes
+        and classes == record["samples"].keys()
+        and classes <= set(h["runtimes"]),
+        "missing reader runtime",
+    )
 
 
 def routes(old, candidate, proposal):
@@ -215,37 +346,12 @@ def routes(old, candidate, proposal):
             _worker(name, lane, old["slots"][entry["templates"][name]], entry)
         for name, spec in endpoints.items():
             record = entry["readers"][name]
-            fields(record, endpoint=digest(spec), boot=entry["boot"], complete=True)
-            pins(record["transport"], record["isolation"])
-            require(
-                spec["members"]
-                and numerics.COMPATIBLE not in spec["members"]
-                and spec["cpu"] in h["reader_cpus"]
-                and spec["boot"] == entry["boot"]
-                and spec["until_ns"] <= h["until_ns"]
-                and record["peak_bytes"]
-                <= record["address_peak_bytes"]
-                <= spec["memory"]
-                and budget.natural(record["address_peak_bytes"])
-                and budget.natural(record["peak_bytes"])
-                and budget.natural(record["transfer_ns"])
-                and budget.natural(record["reader_ns"])
-                and (not lanes or 0 < record["overlap_ns"] <= record["reader_ns"]),
-                "unqualified verifier",
-            )
-            members, profiles = set(spec["members"]), set(spec["profiles"])
-            classes = {
-                r
-                for (member, profile), variants in classes_by_member.items()
-                if member in members and profile in profiles
-                for r in variants
-            }
-            require(
-                classes
-                and classes == record["samples"].keys()
-                and classes <= set(h["runtimes"]),
-                "missing reader runtime",
-            )
+            _reader(entry, spec, record, classes_by_member)
+        if h["provider"] == "slices":
+            measured = {s["runtime"] for s in lanes.values()}
+            for record in entry["readers"].values():
+                measured.update(record["samples"])
+            require(measured == set(h["runtimes"]), "unmeasured SLICES runtime")
     return added, used
 
 
@@ -273,6 +379,7 @@ def nominate(old, parent, additions, outside):
             width = len(entry["templates"])
             slot.update(
                 host_id=ident,
+                provider=entry["host"]["provider"],
                 boot=boot,
                 cpu=cpu,
                 trial=trial,
@@ -298,6 +405,39 @@ def nominate(old, parent, additions, outside):
     return cap, {"phase": "expand", "expansion": roster}
 
 
+def requalify(parent, code, observations):
+    """Bind fresh measurements to new software without replacing any host evidence."""
+    prior = parent["expansion"]
+    pins(code)
+    require(
+        code != parent["code"] and prior.keys() == observations.keys(),
+        "incomplete release requalification",
+    )
+    roster = {}
+    for host, entry in prior.items():
+        record = observations[host]
+        require(isinstance(record, dict), "missing release requalification")
+        fields(entry, code=parent["code"])
+        fields(
+            record, previous=digest(entry), boot=entry["boot"], code=code, complete=True
+        )
+        pins(record["qualification"])
+        require(
+            record["qualification"]
+            != entry.get("requalification", entry)["qualification"]
+            and budget.natural(record["combined_peak_bytes"])
+            and record["combined_peak_bytes"] <= entry["host"]["memory"]
+            and record["workers"].keys() == entry["templates"].keys()
+            and record["readers"].keys() == entry["readers"].keys()
+            and budget.natural(record["start_ns"])
+            and budget.natural(record["observed_ns"])
+            and parent["issued_ns"] <= record["start_ns"] < record["observed_ns"],
+            "unmeasured release requalification",
+        )
+        roster[host] = entry | {"code": code, "requalification": record}
+    return roster
+
+
 def check_parent(parent, proposal):
     """The roster may only grow. The base enrollment remains the preparer lock."""
     if parent is None:
@@ -306,10 +446,25 @@ def check_parent(parent, proposal):
     prior = parent.get("expansion", {})
     current = proposal.get("expansion", {})
     fields(proposal, enrollment=parent["enrollment"])
-    require(prior.items() <= current.items(), "changed diagnostic enrollment")
+    require(prior.keys() <= current.keys(), "removed diagnostic host")
+    if prior and parent["code"] != proposal["code"]:
+        records = {h: current[h].get("requalification") for h in prior}
+        prior = requalify(parent, proposal["code"], records)
+        require(
+            all(
+                0 <= proposal["issued_ns"] - r["observed_ns"] < 300 * 10**9
+                for r in records.values()
+            ),
+            "stale release requalification",
+        )
+    require(
+        all(digest(current[h]) == digest(entry) for h, entry in prior.items()),
+        "changed diagnostic enrollment",
+    )
     added = current.keys() - prior.keys()
     require(
-        bool(added) == (proposal["epoch"]["phase"] == "expand"),
+        bool(added) == (proposal["epoch"]["phase"] == "expand")
+        and all("requalification" not in current[h] for h in added),
         "unbound placement change",
     )
     return added
@@ -365,16 +520,50 @@ def _source(db, obj, runtime, journal):
 def reconcile(db, old, candidate, parent, proposal, *, journal=None):
     """Match the independent trial outputs to closed, immutable ledger generations."""
     added = check_parent(parent, proposal)
-    if not added:
+    renewed = set()
+    if parent and parent.get("expansion") and parent["code"] != proposal["code"]:
+        from . import standing
+
+        renewed = set(parent["expansion"])
+        classes = standing.reader_classes(candidate["slots"])
+    if added:
+        _, used = routes(old, candidate, proposal)
+        require(used == added, "additional host outside new enrollment")
+    if not added and not renewed:
         return
-    _, used = routes(old, candidate, proposal)
-    require(used == added, "additional host outside new enrollment")
     specs = {r["name"]: r for r in candidate["standing"]["capture"].get("readers", [])}
     bindings = set()
-    for host in added:
+    for host in added | renewed:
         entry = proposal["expansion"][host]
-        for name, record in entry["readers"].items():
+        evidence = entry
+        earliest = 0
+        latest = proposal["issued_ns"]
+        if host in renewed:
+            evidence = entry["requalification"]
+            earliest, latest = evidence["start_ns"], evidence["observed_ns"]
+            for name, sample in evidence["workers"].items():
+                slot = candidate["slots"][name]
+                fields(slot, boot=entry["boot"], host_id=host)
+                require(
+                    digest(slot) == digest(old["slots"][name]),
+                    "changed worker placement",
+                )
+                pins(sample["expected"])
+                fields(
+                    sample,
+                    slot=digest(slot),
+                    runtime=slot["runtime"],
+                    actual=sample["expected"],
+                    complete=True,
+                )
+        elif entry["host"]["provider"] == "slices":
+            earliest, latest = entry["allocation"]["from_ns"], entry["observed_ns"]
+        for name, record in evidence["readers"].items():
             spec = specs[name]
+            if host in renewed:
+                fields(spec, host_id=host)
+                fields(entry["readers"][name], endpoint=digest(spec))
+                _reader(entry, spec, record, classes)
             for runtime, samples in record["samples"].items():
                 require(
                     samples and len({x["token"] for x in samples}) == len(samples),
@@ -417,10 +606,10 @@ def reconcile(db, old, candidate, parent, proposal, *, journal=None):
                         and digest(g) == obj["grant"]
                         and obj["output"] == digest(answer)
                         and obj["failed"] == {}
-                        and row["ended"]
+                        and max(earliest, row["ended"])
                         <= obj["start_ns"]
                         < obj["end_ns"]
-                        <= proposal["issued_ns"],
+                        <= latest,
                         "mismatched independent readback",
                     )
                 for (key, generation), prefix in continuations:

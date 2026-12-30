@@ -421,13 +421,16 @@ class Controller:
             else budget.approved(self.folder, "lanes")
         )
         fields(config, namespace=self.ns, code=self.version)
+        roster = {}
         if "standing" in config:
             require(not self.dev, "standing placement requires operator and policy")
             delegation = standing.load(self.folder, config)
             if "allocation" in config:
                 from . import extension
 
-                fields(config, allocation=digest(extension.epoch(self.db, self.folder)))
+                operating = extension.epoch(self.db, self.folder)
+                fields(config, allocation=digest(operating))
+                roster = operating.get("expansion", {})
         else:
             delegation = None
         if config == self.config:
@@ -465,7 +468,16 @@ class Controller:
         for name, s in slots.items():
             require(
                 name.isidentifier()
-                and s["provider"] == ("development" if self.dev else "google")
+                and (
+                    s["provider"] == ("development" if self.dev else "google")
+                    or (
+                        s["provider"] == "slices"
+                        and (entry := roster.get(s["host_id"])) is not None
+                        and entry["host"]["provider"] == "slices"
+                        and entry["boot"] == s["boot"]
+                        and name in entry["templates"]
+                    )
+                )
                 and s["lease_ns"] > 0
                 and s["protected"]
                 and s["until_ns"] > 0,

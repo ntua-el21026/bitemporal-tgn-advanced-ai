@@ -47,6 +47,13 @@ OPERATIONS = frozenset(
 )
 
 
+# The plan compiler is outside OPERATIONS. Allow exactly the reviewed provider
+# predicate in reason(), never an arbitrary change to graph construction.
+_GATE = "fleet/graph.py"
+_GATE_FROM = "e040e345b1178cb918d315d25a1a1e8b9a71f6384e0bc41a9055867fd95384ba"
+_GATE_TO = "1fa42053ae4d4524a85ea59bfea1158448a6b01c552fce661a322e1d09b32aaa"
+
+
 def present(folder):
     path = folder / FILE
     require(
@@ -67,7 +74,12 @@ def compare_sources(permit, before):
         if before.get(k) != current.get(k)
     }
     require(
-        changes.keys() <= OPERATIONS and "fleet/extension.py" in changes,
+        changes.keys() - {_GATE} <= OPERATIONS
+        and (
+            _GATE not in changes
+            or (before.get(_GATE), current.get(_GATE)) == (_GATE_FROM, _GATE_TO)
+        )
+        and "fleet/extension.py" in changes,
         "nonoperational release change",
     )
     return {
@@ -88,7 +100,7 @@ def check_release(permit, proposal):
     fields(proposal, **compare_sources(permit, before))
 
 
-def boundary(db, keys, previous, *, phase="au", parent=None):
+def boundary(db, keys, previous, *, phase="au", parent=None, successor=None):
     """Seal the actual paused ledger, including negative dispositions and partial prefixes."""
     row = db.execute(
         "select mode,namespace,code,assessment,start from control"
@@ -165,11 +177,21 @@ def boundary(db, keys, previous, *, phase="au", parent=None):
     pins(transition)
     count, maximum = db.execute("select count(*),max(rowid) from attempts").fetchone()
     require(count and count == maximum, "noncontiguous attempt archive")
-    # The first expansion admits one new operational executable. Later
-    # additions and the AX rotation share it, including on an empty epoch.
+    # A same-code addition, rotation or resize preserves every interval.
+    # A distinct SLICES publication requires a separate post-rotation cut.
     upgrade = parent["epoch"].get("upgrade") if parent else None
-    if phase == "expand" and upgrade is None:
+    replacing = upgrade and successor is not None and successor != previous
+    if replacing:
+        require(
+            phase == "expand"
+            and completed == parent["epoch"]["completed"] == 22
+            and "earlier" not in upgrade
+            and parent["code"] == previous,
+            "unsupported release boundary",
+        )
+    if phase == "expand" and (upgrade is None or replacing):
         upgrade = {
+            **({"earlier": upgrade} if replacing else {}),
             "previous": previous,
             "row": count + 1,
             "generation": parent["epoch"]["generation"] + 1,
@@ -299,6 +321,49 @@ def measurement(row, protected, reserve):
     } | {"inventory": digest(row), "protected": protected, "reserve": reserve}
 
 
+def _intervals(epoch):
+    """Oldest first. Empty generations share a boundary but retain their code."""
+    u = epoch.get("upgrade")
+    if not u:
+        return ()
+    return (u["earlier"], u) if "earlier" in u else (u,)
+
+
+def _check_lineage(p):
+    e = p["epoch"]
+    steps = _intervals(e)
+    require(
+        isinstance(p["expansion"], dict) and p["expansion"] and steps,
+        "missing release roster",
+    )
+    if len(steps) == 2:
+        require(
+            e["completed"] == 22
+            and any(h["host"]["provider"] == "slices" for h in p["expansion"].values()),
+            "missing SLICES scope",
+        )
+    seen = {p["code"], p["predecessor"]}
+    generation, first = 1, e["release_row"]
+    for index, u in enumerate(steps):
+        pins(u["previous"])
+        require(
+            set(u)
+            == {"previous", "row", "generation"} | ({"earlier"} if index else set())
+            and type(u["generation"]) is int
+            and type(u["row"]) is int
+            and generation < u["generation"] <= e["generation"]
+            and first <= u["row"] <= e["first_row"]
+            and (
+                u["generation"] != e["generation"]
+                or (e["phase"] == "expand" and u["row"] == e["first_row"])
+            )
+            and u["previous"] not in seen,
+            "invalid release lineage",
+        )
+        seen.add(u["previous"])
+        generation, first = u["generation"], u["row"]
+
+
 def validate(permit, proposal):
     """Validate the fixed scope independently of today’s wall clock."""
     p = proposal
@@ -370,23 +435,12 @@ def validate(permit, proposal):
         "unbound expansion",
     )
     if "upgrade" in e:
-        u = e["upgrade"]
-        pins(u["previous"])
-        require(
-            set(u) == {"previous", "row", "generation"}
-            and type(u["generation"]) is int
-            and type(u["row"]) is int
-            and 1 < u["generation"] <= e["generation"]
-            and e["release_row"] <= u["row"] <= e["first_row"]
-            and (
-                u["generation"] != e["generation"]
-                or (e["phase"] == "expand" and u["row"] == e["first_row"])
-            )
-            and u["previous"] not in (p["code"], p["predecessor"])
-            and isinstance(p["expansion"], dict)
-            and p["expansion"],
-            "invalid release lineage",
-        )
+        _check_lineage(p)
+    require(
+        (_GATE in p["previous"]) == ("earlier" in e.get("upgrade", {}))
+        and p["previous"].get(_GATE, _GATE_FROM) == _GATE_FROM,
+        "unbound provider gate",
+    )
     if e["phase"] not in ("growth", "expand"):
         require(
             (e["completed"] == 22) == (e["phase"] != "ax"),
@@ -429,7 +483,7 @@ def validate(permit, proposal):
         require(limit < p["previous_limit"], "unknown prior cap")
     require(
         p["code"] != p["predecessor"]
-        and p["previous"].keys() <= OPERATIONS
+        and p["previous"].keys() - {_GATE} <= OPERATIONS
         and "fleet/extension.py" in p["previous"]
         and all(
             type(v) is int and v > 0
@@ -576,6 +630,7 @@ def _live(db, database, permit, p, keys, now, parent=None):
             parent["code"] if parent else p["predecessor"],
             phase=p["epoch"]["phase"],
             parent=parent,
+            successor=p["code"],
         )
         == p["epoch"],
         "changed operating cut",
@@ -840,6 +895,7 @@ def inspect(folder, database, permit, packet, now, inventory, candidate, trial):
             "reserve_ns": candidate["overheads"]["close"]["observed_ns"],
         },
         permit["namespace"],
+        enrolled=hosts,
     )
     standing.configuration(candidate, permit)
     standing.readers(candidate, hosts, proof)
@@ -906,8 +962,10 @@ def attempt_code(change, ordinal, original):
     """Select the immutable producer release from the signed attempt ordinal."""
     if not change or ordinal < change["epoch"]["release_row"]:
         return original
-    u = change["epoch"].get("upgrade")
-    return u["previous"] if u and ordinal < u["row"] else change["code"]
+    for u in _intervals(change["epoch"]):
+        if ordinal < u["row"]:
+            return u["previous"]
+    return change["code"]
 
 
 def check_successor(old, candidate, proposal):
@@ -928,6 +986,8 @@ def check_successor(old, candidate, proposal):
         and proposal["previous_limit"] == old["storage"]["controller"]["limit"],
         "wrong capacity predecessor",
     )
+    if "earlier" in e.get("upgrade", {}):
+        require(not _split(old) and not _split(candidate), "AX rotation required")
     if e["phase"] == "growth":
         require(proposal["limit"] > proposal["previous_limit"], "no measured growth")
     elif e["parent"]:
@@ -1060,7 +1120,14 @@ def check_epoch(db, p):
         and tuple(record) == (digest(p), e["first_row"], p["prior"], p["code"]),
         "different committed extension",
     )
-    upgrade = e.get("upgrade")
+    steps = _intervals(e)
+    boundaries = {u["generation"]: u["row"] for u in steps}
+
+    def release(generation):
+        return next(
+            (u["previous"] for u in steps if generation < u["generation"]), p["code"]
+        )
+
     epochs = list(
         db.execute(
             "select id,identity,parent,first_row,code from operating order by id"
@@ -1072,13 +1139,8 @@ def check_epoch(db, p):
         and all(
             i == j + 1
             and parent == (epochs[j - 1][1] if j else None)
-            and code
-            == (
-                upgrade["previous"]
-                if upgrade and i < upgrade["generation"]
-                else p["code"]
-            )
-            and (not upgrade or i != upgrade["generation"] or first == upgrade["row"])
+            and code == release(i)
+            and first == boundaries.get(i, first)
             and (not j or first >= epochs[j - 1][3])
             for j, (i, _, parent, first, code) in enumerate(epochs)
         )
@@ -1095,15 +1157,17 @@ def check_epoch(db, p):
         == e["transition"],
         "different original continuation",
     )
-    if upgrade:
+    start = e["release_row"]
+    for upgrade in steps:
         require(
             not db.execute(
                 """select 1 from attempts where rowid>=? and rowid<? and
              json_extract(cast(grant as text),'$.code') is not ? limit 1""",
-                (e["release_row"], upgrade["row"], upgrade["previous"]),
+                (start, upgrade["row"], upgrade["previous"]),
             ).fetchone(),
             "wrong earlier release",
         )
+        start = upgrade["row"]
     history = db.execute(
         "select * from attempts where rowid < ? order by rowid", (e["first_row"],)
     )
@@ -1111,8 +1175,8 @@ def check_epoch(db, p):
     require(
         not db.execute(
             """select 1 from attempts where rowid>=? and
-           (json_extract(cast(grant as text),'$.code') is not ? or started < ?) limit 1""",
-            (e["first_row"], p["code"], p["issued_ns"]),
+           (json_extract(cast(grant as text),'$.code') is not ? or (rowid>=? and started < ?)) limit 1""",
+            (start, p["code"], e["first_row"], p["issued_ns"]),
         ).fetchone(),
         "mixed post-boundary attempt",
     )
@@ -1375,7 +1439,7 @@ def draft(root, previous, inventory, candidate, trial):
     previous_files = budget.sources()
     # Reconstruct the prior manifest from the old components. The original
     # permit must cover the entire reconstructed tree including unchanged files.
-    for name in OPERATIONS:
+    for name in OPERATIONS | {_GATE}:
         path = previous / name
         if path.is_file():
             previous_files[name] = sha256(path.read_bytes()).hexdigest()
@@ -1397,7 +1461,14 @@ def draft(root, previous, inventory, candidate, trial):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         db.execute("begin")
         phase = _partition(db, old, candidate, trial)
-        cut = boundary(db, keys, lanes["code"], phase=phase, parent=parent)
+        cut = boundary(
+            db,
+            keys,
+            lanes["code"],
+            phase=phase,
+            parent=parent,
+            successor=release["code"],
+        )
         p, cap = propose(
             permit,
             old,

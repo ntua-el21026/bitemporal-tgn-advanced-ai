@@ -214,7 +214,8 @@ def reason(t, slot, at):
     if (
         slot["role"] != "cpu"
         or slot["threads"] != 1
-        or slot["provider"] not in ("google", "development")
+        or slot["provider"] not in ("google", "development", "slices")
+        or (slot["provider"] == "slices" and t["exclusive"])
     ):
         return "ineligible resource"
     if t["member"] not in slot["members"] or slot["runtime"] != slot["members"].get(

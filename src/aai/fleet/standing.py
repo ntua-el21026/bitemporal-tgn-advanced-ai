@@ -347,9 +347,56 @@ def member_path(root, member):
     return admission.decision_path(root, (ds, model, int(seed)))
 
 
+class ReachableIndex(graph.DiagnosticIndex):
+    """Skip ranking jobs with no reachable lane, preserving all timing checks."""
+
+    def __init__(self, jobs, cap):
+        super().__init__(jobs, cap)
+        # Intern identical placement sets. Diagnostic replicas usually share a
+        # broad key inventory; do not generate or retain additional payloads.
+        shared = {}
+        self._lanes = {}
+        for lane, slot in cap["slots"].items():
+            keys = frozenset(slot["allowed"])
+            self._lanes[lane] = shared.setdefault(keys, keys)
+        self._groups = len(shared)
+
+    def match(self, jobs, ready, free, timing):
+        if not ready or not free:
+            return {}
+        # A key is excluded from a replica group only if ALL free lanes in
+        # the group defer it. Never propagate a deferral to another host.
+        blocked = {}
+        for lane, slot in free.items():
+            group = self._lanes[lane]
+            if group in blocked and not blocked[group]:
+                continue
+            denied = slot.get("deferred")
+            if not denied:
+                blocked[group] = ()
+            elif group not in blocked:
+                blocked[group] = denied
+            elif blocked[group] is not denied:
+                blocked[group] = set(blocked[group]).intersection(denied)
+        # When every endpoint class is available, all edges can be productive.
+        # Avoid building an inventory as large as the original.
+        if len(blocked) == self._groups and not any(blocked.values()):
+            return super().match(jobs, ready, free, timing)
+        reachable = set()
+        for keys, denied in blocked.items():
+            available = ready.keys() & keys
+            if denied:
+                available.difference_update(denied)
+            reachable.update(available)
+        if not reachable:
+            return {}
+        narrowed = {key: ready[key] for key in reachable}
+        return super().match(jobs, narrowed, free, timing)
+
+
 def _index(c):
     if "index" not in c.standing:
-        c.standing["index"] = graph.DiagnosticIndex(c.graph, c.standing["capacity"])
+        c.standing["index"] = ReachableIndex(c.graph, c.standing["capacity"])
     return c.standing["index"]
 
 

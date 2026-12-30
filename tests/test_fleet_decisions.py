@@ -502,7 +502,7 @@ class Decisions(unittest.TestCase):
             )
             atomic(signer / "response", encode(doc))
             atomic(signer / "bad", b"bad")
-            with self.assertRaisesRegex(ValueError, "review signature"):
+            with self.assertRaisesRegex(ValueError, "invalid authorization signature"):
                 review.deliver(folder, signer / "response", signer / "bad")
             self.assertFalse((folder / "decisions").exists())
             pin = simulation._sign(signer, doc, key)
@@ -541,7 +541,7 @@ class Decisions(unittest.TestCase):
         c.db.executescript(SCHEMA)
         c.graph = {k: child | {"parents": []}}
         slots, overheads = simulated(c.graph)
-        c.config = {"slots": slots, "namespace": "development"}
+        c.config = {"slots": slots, "namespace": "development", "code": "v"}
         charge = {
             "controller": {"retained": 80, "temporary": 20},
             "first": {"retained": 10, "temporary": 50},

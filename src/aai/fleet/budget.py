@@ -699,7 +699,7 @@ def fresh(doc, at, current):
         )
 
 
-def evidence(doc, namespace):
+def evidence(doc, namespace, *, enrolled=None):
     """Resource qualification does not require the future service duration."""
     clock = doc["scope"]["clock"]
 
@@ -720,9 +720,15 @@ def evidence(doc, namespace):
         require(s["boot"] != "controller", "controller cannot be a worker")
         trial = s["trial"]
         fields(trial, boot=s["boot"], namespace=namespace)
+        provider = "google" if namespace == "production" else "development"
+        if provider == "google" and enrolled and s["provider"] == "slices":
+            host = enrolled["hosts"][s["host_id"]]
+            fields(host, provider="slices", role="worker", paid=False, protected=True)
+            require(s["cpu"] in host["worker_cpus"], "unallocated SLICES processor")
+            provider = "slices"
         fields(
             s,
-            provider="google" if namespace == "production" else "development",
+            provider=provider,
             threads=1,
             role="cpu",
             paid=False,
