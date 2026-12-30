@@ -1561,7 +1561,8 @@ class Controller:
                     from . import capture
 
                     if row["status"] == "publishing":
-                        capture.stage(self, row, g, job, receipt)
+                        with physical.publication(self, g):
+                            capture.stage(self, row, g, job, receipt)
                         return
                     result = capture.verify(self, row, g)
                     if result is None:
@@ -1576,14 +1577,15 @@ class Controller:
                     size, output, failed, error, guard = result
                     require(error is None, error)
                 else:
-                    size, output, failed = transport.diagnostic(
-                        self.root,
-                        job,
-                        g,
-                        self.ns,
-                        self._reader(t),
-                        fence_ns=receipt.get("fence_ns"),
-                    )
+                    with physical.publication(self, g):
+                        size, output, failed = transport.diagnostic(
+                            self.root,
+                            job,
+                            g,
+                            self.ns,
+                            self._reader(t),
+                            fence_ns=receipt.get("fence_ns"),
+                        )
                 left = [i for i in t["groups"] if i not in output and i not in failed]
                 detail = json.dumps(failed) if failed else None
                 if failed:

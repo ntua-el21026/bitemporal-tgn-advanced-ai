@@ -968,6 +968,29 @@ def attempt_code(change, ordinal, original):
     return change["code"]
 
 
+def _writer_profile(old, candidate, proposal, expected):
+    """Only a co-signed post-rotation executable may opt into shared staging."""
+    capture = candidate["standing"]["capture"]
+    if "serial_writer" not in capture or "serial_writer" in expected:
+        # The full successor comparison still rejects removal or modification.
+        return
+    e = proposal["epoch"]
+    require(
+        capture["serial_writer"] == "n03-v1"
+        and e["phase"] == "expand"
+        and e["completed"] == 22
+        and "earlier" in e.get("upgrade", {})
+        and e["upgrade"]["generation"] == e["generation"]
+        and proposal["code"] == candidate["code"] != old["code"]
+        and not _split(old)
+        and not _split(candidate)
+        and candidate["pricing"] == "diagnosis"
+        and not candidate["standing"].get("retain"),
+        "unapproved writer profile",
+    )
+    expected["serial_writer"] = capture["serial_writer"]
+
+
 def check_successor(old, candidate, proposal):
     """Existing assignments and numerical admission survive operational changes."""
     fields(
@@ -997,6 +1020,7 @@ def check_successor(old, candidate, proposal):
         )
     retiring = e["phase"] == "au"
     expected = json.loads(encode(old["standing"]))
+    _writer_profile(old, candidate, proposal, expected["capture"])
     for endpoint in expected["capture"].get("readers", []):
         if retiring and numerics.COMPATIBLE in endpoint.get("members", []):
             from . import graph

@@ -178,8 +178,221 @@ def enroll(permit, inventory, proposal):
     return permit | {"hosts": hosts}, inventory | {"boots": boots}
 
 
+def service_profile(name, row):
+    """Pin enforceable guest limits independently of the yet unsigned placement."""
+    return digest(
+        [
+            "worker-profile-v1",
+            name,
+            {
+                "MemoryMax": row["memory"],
+                "LimitAS": row["address_limit"],
+                "MemorySwapMax": 0,
+                "AllowedCPUs": row["cpu"],
+                "CPUAffinity": row["cpu"],
+            },
+        ]
+    )
+
+
+def _partition(template, name, entry):
+    """Narrow a baseline route to independently measured workload profiles."""
+    require(
+        "resource_profile" not in template.get("trial", {}),
+        "cannot inherit a reduced partition without its measurements",
+    )
+    if "resource_profile" not in entry:
+        return template
+    require(
+        entry["host"]["provider"] == "slices"
+        and template["provider"] == "google"
+        and numerics.COMPATIBLE not in template["members"],
+        "invalid resource profile source",
+    )
+    row = entry["resource_profile"]["lanes"][name]
+    memory, scratch = row["memory"], row["scratch"]
+    require(
+        budget.natural(memory)
+        and budget.natural(scratch)
+        and memory <= template["memory"]
+        and row["address_limit"] <= template["memory"]
+        and scratch <= template["scratch"],
+        "increased resource envelope",
+    )
+    plan = graph.compile_plan()
+    sizes = {}
+    charges = template["envelopes"].copy()
+    for profile, case in row["workloads"].items():
+        key = case["task"]
+        require(key in template["allowed"], "unregistered workload")
+        job = plan[key]
+        fields(job, profile=profile, exclusive=False)
+        fields(case, complete=True, actual=case["expected"], groups=len(job["groups"]))
+        pins(case["expected"], case["trace"])
+        sizes[profile] = len(job["groups"])
+        charge = charges[profile]
+        require(
+            sum(charge["worker"].values()) <= scratch,
+            "scratch below retained and temporary writes",
+        )
+        charges[profile] = charge | {"memory": memory, "scratch": scratch}
+    # Keep the original key order, member identities, CPU launch and both disk
+    # charges. No new job, larger batch, or unsampled profile can reach this lane.
+    allowed = [
+        k
+        for k in template["allowed"]
+        if len(plan[k]["groups"]) <= sizes.get(plan[k]["profile"], -1)
+    ]
+    require(allowed, "no measured workload")
+    return template | {
+        "allowed": allowed,
+        "envelopes": charges,
+        "memory": memory,
+        "scratch": scratch,
+    }
+
+
+def _resources(entry, lanes, renewal=None):
+    """Check a simultaneous boot-specific trial, including cold and restore peaks."""
+    if "resource_profile" not in entry:
+        require(
+            "resource_profile" not in entry["host"]
+            and all("resource_profile" not in s["trial"] for s in lanes.values()),
+            "missing resource profile",
+        )
+        return
+    h = entry["host"]
+    require(
+        h["provider"] == "slices" and lanes and not h["reader_cpus"],
+        "measured partitions require a dedicated SLICES worker host",
+    )
+    trial = next(iter(lanes.values()))["trial"]
+    original = entry["resource_profile"]
+    fields(h, resource_profile=digest(original))
+    fields(
+        trial, resource_profile=digest(original), width=len(lanes), boot=entry["boot"]
+    )
+    evidence = entry if renewal is None else renewal
+    proof = evidence["resource_profile"]
+    fields(
+        proof,
+        schema="slices-resources-v1",
+        code=entry["code"],
+        boot=entry["boot"],
+        combined_peak_bytes=evidence["combined_peak_bytes"],
+        swap_bytes=0,
+        oom_events=0,
+        complete=True,
+    )
+    pins(proof["trace"])
+    if renewal is None:
+        fields(
+            trial,
+            combined_peak_bytes=proof["combined_peak_bytes"],
+            start_ns=proof["start_ns"],
+            end_ns=proof["end_ns"],
+        )
+    else:
+        require(
+            proof["trace"] != original["trace"]
+            and renewal["start_ns"] <= proof["start_ns"]
+            and proof["end_ns"] <= renewal["observed_ns"],
+            "stale resource evidence",
+        )
+    rows = proof["lanes"]
+    require(
+        rows.keys() == lanes.keys()
+        and all(
+            budget.natural(proof[k])
+            for k in (
+                "reserve_bytes",
+                "available_bytes",
+                "min_available_bytes",
+                "combined_peak_bytes",
+                "start_ns",
+                "end_ns",
+            )
+        )
+        and proof["reserve_bytes"]
+        <= proof["min_available_bytes"]
+        <= proof["available_bytes"]
+        <= entry["resources"]["memory_bytes"]
+        and proof["combined_peak_bytes"] <= trial["memory"]
+        and budget.natural(evidence["available_bytes"])
+        and evidence["available_bytes"] <= entry["resources"]["memory_bytes"]
+        and trial["memory"] + proof["reserve_bytes"]
+        <= min(proof["available_bytes"], evidence["available_bytes"])
+        and all(slot["trial"] == trial for slot in lanes.values()),
+        "incomplete simultaneous memory evidence",
+    )
+    graph.capacity(lanes)
+    traces = set()
+    for name, lane in lanes.items():
+        row = rows[name]
+        fields(
+            row,
+            memory=lane["memory"],
+            scratch=lane["scratch"],
+            cpu=lane["cpu"],
+            runtime=lane["runtime"],
+            swap_max=0,
+            service=service_profile(name, row),
+            complete=True,
+        )
+        original_row = original["lanes"][name]
+        fields(row, service=original_row["service"])
+        sample = evidence["worker_samples" if renewal is None else "workers"][name]
+        fields(sample, resources=digest(row))
+        require(
+            all(
+                budget.natural(row[k])
+                for k in (
+                    "start_ns",
+                    "end_ns",
+                    "rss_peak",
+                    "address_peak",
+                    "charged_peak",
+                    "scratch_peak",
+                    "memory_margin",
+                    "address_limit",
+                    "address_margin",
+                    "scratch_margin",
+                )
+            )
+            and proof["start_ns"] <= row["start_ns"] < row["end_ns"] <= proof["end_ns"]
+            and row["rss_peak"] <= row["address_peak"]
+            and row["address_peak"] + row["address_margin"] <= row["address_limit"]
+            and row["charged_peak"] <= proof["combined_peak_bytes"]
+            and max(row["rss_peak"], row["charged_peak"]) + row["memory_margin"]
+            <= row["memory"]
+            and row["scratch_peak"] + row["scratch_margin"] <= row["scratch"],
+            "insufficient measured worker headroom",
+        )
+        require(
+            row["workloads"].keys() == original_row["workloads"].keys(),
+            "changed measured workload scope",
+        )
+        for profile, case in row["workloads"].items():
+            pins(case["trace"])
+            require(case["trace"] not in traces, "repeated measurement")
+            traces.add(case["trace"])
+            if renewal is not None:
+                original_case = original_row["workloads"][profile]
+                require(
+                    case["trace"] != original_case["trace"]
+                    and case == original_case | {"trace": case["trace"]},
+                    "changed workload or replayed trace",
+                )
+    require(
+        max(r["start_ns"] for r in rows.values())
+        < min(r["end_ns"] for r in rows.values()),
+        "no simultaneous worker trial",
+    )
+
+
 def _worker(name, slot, template, entry):
     """Replicate an admitted numerical class, never the special AX owner."""
+    template = _partition(template, name, entry)
     require(numerics.COMPATIBLE not in template["members"], "additional AX owner")
     h = entry["host"]
     trial = slot["trial"]
@@ -342,6 +555,15 @@ def routes(old, candidate, proposal):
                 ),
                 "unmeasured diagnostic volume",
             )
+        _resources(entry, lanes)
+        if lanes and "resource_profile" in entry:
+            scratch = next(iter(lanes.values()))["trial"]["scratch"]
+            require(
+                scratch + terms["protected"] <= entry["free"]
+                and scratch + terms["initial"] + external + terms["protected"]
+                <= terms["limit"],
+                "inadequate free space for worker partitions",
+            )
         for name, lane in lanes.items():
             _worker(name, lane, old["slots"][entry["templates"][name]], entry)
         for name, spec in endpoints.items():
@@ -374,7 +596,7 @@ def nominate(old, parent, additions, outside):
                 name not in cap["slots"] and name.isidentifier(),
                 "duplicate or invalid lane",
             )
-            slot = deepcopy(old["slots"][template])
+            slot = deepcopy(_partition(old["slots"][template], name, entry))
             trial, cpu = packet["trial"], packet["processors"][name]
             width = len(entry["templates"])
             slot.update(
@@ -541,6 +763,11 @@ def reconcile(db, old, candidate, parent, proposal, *, journal=None):
         if host in renewed:
             evidence = entry["requalification"]
             earliest, latest = evidence["start_ns"], evidence["observed_ns"]
+            _resources(
+                entry,
+                {name: candidate["slots"][name] for name in evidence["workers"]},
+                evidence,
+            )
             for name, sample in evidence["workers"].items():
                 slot = candidate["slots"][name]
                 fields(slot, boot=entry["boot"], host_id=host)

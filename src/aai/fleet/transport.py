@@ -24,6 +24,34 @@ from ..recovery.store import Store
 
 _meters = ContextVar("transfer_meter", default=None)
 _route = ContextVar("nfs_meter", default=None)
+_primary = ContextVar("primary_writer", default=None)
+
+
+@contextmanager
+def primary_writer(root, bound, room):
+    """One foreground publication. Charge actual writes before each atomic rename."""
+    require(_primary.get() is None, "overlapping primary writes")
+    used = 0
+
+    def debit(path, size):
+        nonlocal used
+        require(path.is_relative_to(root), "unexpected primary write")
+        if size > bound["temporary"] or used + size > bound["retained"]:
+            raise RuntimeError("primary write exceeds signed storage")
+        if used + size > room:
+            raise OSError("primary publication backpressure")
+        used += size
+
+    token = _primary.set(debit)
+    try:
+        yield
+    finally:
+        _primary.reset(token)
+
+
+def _debit(path, data):
+    if (debit := _primary.get()) is not None:
+        debit(path, len(data))
 
 
 @contextmanager
@@ -205,6 +233,7 @@ def put(path, data, *, staging=None):
         require(_read(path) == data, "conflicting durable object")
         sync_directory(path.parent)
         return 0
+    _debit(path, data)
     atomic(path, data, new=True, staging=staging)
     _count("installed_bytes", len(data))
     return len(data)
@@ -250,6 +279,7 @@ def ledger(source, target, u, children=None, *, fence_ns=None):
         for row in old:
             line = encode(row)
             data.extend(target.sign(line).hex().encode() + b" " + line + b"\n")
+        _debit(path, data)
         atomic(path, data)
         _count("installed_bytes", len(data))
     return size

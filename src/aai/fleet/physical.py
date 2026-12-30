@@ -2,6 +2,7 @@
 
 import hmac
 import json
+from contextlib import contextmanager
 from time import monotonic_ns, time_ns
 
 from ..design import require
@@ -300,6 +301,75 @@ def _measure(c, grant, local, report):
     return volumes, observed
 
 
+def _serial(c, grant):
+    terms = c.standing
+    if not terms or "serial_writer" not in terms["capture"]:
+        return False
+    task = grant["task"]
+    require(
+        terms["capture"]["serial_writer"] == "n03-v1"
+        and c.reviewed
+        and not c.dev
+        and c.ns == grant["namespace"] == "production"
+        and getattr(c, "verification", None) is None
+        and not terms.get("retain")
+        and terms["capacity"]["pricing"] == "diagnosis"
+        and grant["standing"] == terms["identity"]
+        and grant["code"] == c.version
+        and not task["exclusive"]
+        and task["member"] != numerics.COMPATIBLE
+        and grant["charge"] == storage.charge(c.slots[grant["lane"]], task),
+        "invalid serial writer scope",
+    )
+    return True
+
+
+def _serial_charges(claims):
+    """Project only the single writer's atomic staging onto a shared peak.
+
+    Each grant keeps its entire retained bound. Worker copies, including
+    simultaneous sibling transfers, remain additive on every worker volume.
+    No grant or historical overlap record is rewritten.
+    """
+    primary = [claim["controller"] for claim in claims]
+    workers = [
+        {k: v for k, v in claim.items() if k != "controller"} for claim in claims
+    ]
+    peak = {
+        "retained": sum(item["retained"] for item in primary),
+        "temporary": max(item["temporary"] for item in primary),
+    }
+    return [*workers, {"controller": peak}]
+
+
+@contextmanager
+def publication(c, grant):
+    """Fence both ordinary and interrupted primary writes under the writer lock."""
+    if not grant.get("physical") or not _serial(c, grant):
+        yield
+        return
+    from . import transport
+
+    # A restart or a failed copy can leave installed files or a stranded
+    # temporary inode. Include both in a fresh volume cut before retrying.
+    # New claims still reserve ALL live retained amounts. Here count only
+    # the writes about to occur, never a second copy of an existing prefix.
+    c._volume_cut = None
+    local = _report(c)
+    terms = c.standing
+    limit = terms["capacity"]["storage"]["controller"]
+    measured = local["allocated"] + terms["outside"]["controller"]
+    charge = grant["charge"]["controller"]
+    room = (
+        min(limit["limit"] - max(limit["initial"], measured), storage.available(c.root))
+        - limit["protected"]
+        - terms["capture"]["reserve"]
+        - charge["temporary"]
+    )
+    with transport.primary_writer(c.journal.base, charge, room):
+        yield
+
+
 def reserve(c, grant, prepared):
     """Call in the same IMMEDIATE transaction as the generation CAS."""
     require(
@@ -313,6 +383,7 @@ def reserve(c, grant, prepared):
     require(grant.get("charge", charge) == charge, "assignment charge changed")
     volumes, observed = _measure(c, grant, *prepared)
     volumes["controller"]["free"] = storage.available(c.root)
+    serial = _serial(c, grant)
     live = []
     # Captures have no remaining worker writes or staging. The primary files
     # are in this measurement and the reserved floor protects SQLite closure.
@@ -320,11 +391,14 @@ def reserve(c, grant, prepared):
         "select grant from attempts where ended is null and status!='captured'"
     ):
         other = json.loads(raw)
+        if serial:
+            _serial(c, other)
         live.append({h: v for h, v in other["charge"].items() if h in volumes})
+    claims = [*live, charge]
+    if serial:
+        claims = _serial_charges(claims)
     try:
-        peak = storage.physical(
-            limits, volumes, [*live, charge], terms["capture"]["reserve"]
-        )
+        peak = storage.physical(limits, volumes, claims, terms["capture"]["reserve"])
     except ValueError as exc:
         raise CapacityHeld("volume backpressure: " + str(exc), charge=charge) from exc
     # Only a genuinely matched, unfunded split lane can request priority
@@ -367,6 +441,8 @@ def reserve(c, grant, prepared):
         "overlap": live,
         "peak": peak,
     }
+    if serial:
+        proof["serial_writer"] = terms["capture"]["serial_writer"]
     _write(c, "issue/" + grant["token"], proof)
     grant.update(charge=charge, physical=digest(proof))
 
