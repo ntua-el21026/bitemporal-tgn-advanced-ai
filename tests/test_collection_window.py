@@ -116,6 +116,23 @@ class Collection(unittest.TestCase):
         g = {"task": {"profile": "common", "member": "other"}, "boot": "b"}
         self.assertEqual(list(p.available(SimpleNamespace(dev=False), g)), ["ok"])
 
+    def test_volume_rename_destination_first(self):
+        old, new = self.base / "one", self.base / "two"
+        old.write_bytes(b"one")
+        meter = storage.Volume(self.base)
+        self.addCleanup(meter.close)
+        meter.snapshot()
+        old.rename(new)
+        # Deliver the same dirty paths in the problematic order deterministically.
+        changes = dict.fromkeys((new, old))
+        with patch.object(meter, "_events", side_effect=[changes, set()]):
+            report, initial, changed = meter.snapshot()
+        self.assertFalse(initial)
+        self.assertEqual(changed, 2)
+        reference = storage.sample(self.base)
+        for key in ("files", "allocated", "logical", "aliases"):
+            self.assertEqual(report.get(key, 0), reference.get(key, 0))
+
     def test_volume_publication_and_recovery(self):
         root = self.base
         c = SimpleNamespace(root=root, folder=root)

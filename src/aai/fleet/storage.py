@@ -176,7 +176,9 @@ class Volume:
             if not changes:
                 return dict(self.totals), initial, updated
             updated += len(changes)
-            for path in changes:
+            # Retire a rename's old path before indexing its new name. Adding
+            # the destination first makes a single inode look hard-linked.
+            for path in sorted(changes, key=lambda p: p not in self.paths):
                 self._refresh(path)
         raise OSError("unstable volume cut")
 
