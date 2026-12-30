@@ -660,6 +660,15 @@ def worker(job, g, clock):
 
 
 def check(c, g, now, *, collecting=False):
+    checked = _check_once(c, g, now, collecting)
+    if checked >= c.standing["renewed_until"]:
+        # Ledger and worker checks can straddle supervision expiry. Reauthorize
+        # and validate the same grant once, with its original deadlines.
+        checked = _check_once(c, g, checked, collecting)
+    require(checked < c.standing["renewed_until"], "expired authorization")
+
+
+def _check_once(c, g, now, collecting):
     from .controller import _placement
 
     current(c, now)
@@ -715,11 +724,13 @@ def check(c, g, now, *, collecting=False):
         require(
             c.row()["mode"] == "running"
             and c.present(lane, now)
-            and time_ns() < min(g["transfer_until"], g["stop"])
             and g["collect_until"] < c.supervise_until,
             "lost supervision or lane",
         )
+    checked = time_ns()
     require(
-        time_ns() < min(g["collect_until"], c.standing["renewed_until"]),
-        "expired authorization",
+        collecting or checked < min(g["transfer_until"], g["stop"]),
+        "lost supervision or lane",
     )
+    require(checked < g["collect_until"], "expired authorization")
+    return checked
