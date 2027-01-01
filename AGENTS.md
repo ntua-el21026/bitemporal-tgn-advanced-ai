@@ -9,6 +9,11 @@ The **500 MiB** laptop target covers all three projects together. Never
 silently download missing inputs, create a local backup, or use the laptop
 as a fallback worker. Preserve existing evidence and active campaigns.
 
+Use the [remote course workflow](docs/COURSE_WORKSPACE.md) for all new
+offline executions. Codex, DeepSeek, ChatGPT and human contributors share
+the same execution and retention limits. Preserve historical instructions
+as evidence when superseding older local examples.
+
 ## Course workflow
 
 Read the research protocol and the relevant reproduction guide before

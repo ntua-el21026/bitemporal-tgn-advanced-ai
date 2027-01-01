@@ -6,24 +6,24 @@ The four notebooks run offline. Use the root of this checkout as the working dir
 
 ## Execution location
 
-Follow the [storage policy](STORAGE_POLICY.md). The offline commands below
-run on a prepared remote host with verified inputs. Resolve filesystem paths
-there, including sibling directories and private review output. Preserve
-each release's expected layout. Keep the active controller and its database
-on the designated volume. Archive closed reports separately.
+First complete the [remote workspace setup](COURSE_WORKSPACE.md).
+Use separate editions for report regeneration and historical reconstruction.
+The older module commands below describe the registered interfaces on the
+authorized host. They confer no authority to deploy or run on a laptop.
+Leave active controllers, writer volumes and signed launch procedures intact.
 
 ## Regenerate the reports
 
 Use Bash with an existing Python environment containing the reporting dependencies in [pyproject.toml](../pyproject.toml). The reviewed environment for rendering used CPython 3.12.14, Matplotlib 3.11.2, NumPy 2.5.5, ipykernel 7.4.0, nbclient 0.11.0 and nbformat 5.11.1. Use CPython 3.12.14 for the recorded sampling behavior. The retrospective readers use the standard library, including the Europe/Paris time zone database. The separate diagnostic worker requires the frozen operator environment described below. A separate environment can install the package with its report extra using `uv pip install '.[report]'` where the dependencies are available. An existing compatible environment requires no installation.
 
 ```bash
-export PRIVATE="$(dirname "$PWD")/bitemporal-tgn-advanced-ai-storage"
+python -IB tools/course_run.py check
+export PRIVATE="${NTUA_WORKSPACE:?}/bitemporal-tgn-advanced-ai-storage"
 export PYTHONPATH="$PWD/src"
 export PYTHONDONTWRITEBYTECODE=1
 export MPLBACKEND=Agg
 umask 077
-mkdir -p "$PRIVATE/review"
-python -m aai.report --review "$PRIVATE/review"
+python -IB tools/course_run.py report
 ```
 
 This executes each cleared source in a fresh kernel. It writes `01_data_and_oracle_report.ipynb`, `02_models_and_validation_report.ipynb`, `03_failure_modes_report.ipynb` and `04_recovery_and_synthesis_report.ipynb` outside the checkout and updates changed SVG exports under `results/`. Use `--only 01`, `--only 02`, `--only 03` or `--only 04` for one report. Each kernel needs the course package, design and release tables. No network, other project, private dataset, scheduler or GPU is required. To work interactively, start a kernel from the same directory and environment.
@@ -32,28 +32,27 @@ A missing table is identified at the point of use. Sections without its operands
 
 ## Reconstruct the compact tables with controlled access
 
-The source and selection records are restricted. Supply the following existing directories in the shell environment.
+The source and selection records are restricted. Restore the selected
+storage root under `bitemporal-tgn-storage/` on the approved host.
+Set `FREEZE_REL` to the production freeze directory with its workload annexes,
+schedules and calibration. Set `CUSTODY_REL` to the December 25 suspension
+directory with the catalog, archive index, receipt and sealed registry.
+Both paths must be relative to that storage root.
 
-| Variable | Required contents |
-|---|---|
-| `S` | Historical storage root with the prepared projections and accepted local object stores |
-| `FREEZE` | Production freeze with its workload annexes, schedule and calibration records |
-| `CUSTODY` | December 25 suspension directory containing the catalog, archive index, receipt and sealed registry |
-| `PRIVATE` | Owner-only course storage outside the checkout and inherited inputs |
-
-Use the same environment as above. The first command builds per-stream retrospective summaries. The second reads readiness without writing. To export both the private index and public tables, use the third command **instead of** the second.
+Use the same host environment as above. Start with a fresh private edition.
+The first command builds the per-stream summaries. The second reads readiness.
+Use the third instead of the second to export both the private index and
+tables in the isolated checkout.
 
 ```bash
-python -m aai.sources --storage "$S" --freeze "$FREEZE" \
-  --private "$PRIVATE/sources" --output results/n01
-
-evidence=(python -m aai.evidence --storage "$S" --freeze "$FREEZE"
-          --custody "$CUSTODY" --sources "$PRIVATE/sources")
+python -IB tools/course_run.py sources --freeze "${FREEZE_REL:?}"
+evidence=(python -IB tools/course_run.py evidence --freeze "$FREEZE_REL"
+          --custody "${CUSTODY_REL:?}")
 "${evidence[@]}"
-"${evidence[@]}" --private "$PRIVATE/evidence" --output results/n02
+"${evidence[@]}" --export
 ```
 
-An optional repeatable `--store` argument adds a local read-only object directory using the same two-character prefix layout. Only referenced keys are inspected. Keep the two source roots immutable and do not point an output argument into them. A registry with unresolved journal state is rejected. All database access uses read-only connections. No restore, transfer, training, calibration run or release operation is performed.
+An optional repeatable `--store` argument adds a storage-root-relative read-only object directory using the same two-character prefix layout. Only referenced keys are inspected. Keep the two source roots immutable and do not point an output argument into them. A registry with unresolved journal state is rejected. All database access uses read-only connections. No restore, transfer, training, calibration run or release operation is performed.
 
 The N01 reader checks the freeze and prepared manifests, scans time-ordered physical identities, reconciles split masks, derives calibration and verifies schedule positions. Retained metadata supply raw quality and feature contracts. Neither the original raw bytes nor every feature value was independently audited. An unchanged projection reuses its private summary if its file identity, manifest, design and calibration availability agree. A missing validation annex cannot generate observations. Failed sources remain in the private source index.
 
@@ -120,7 +119,7 @@ A separate partial reduction can expose missingness before the complete diagnost
 python -m aai.campaign reduce --private "$PRIVATE" --production --output "$PRIVATE/review/diagnostic-tables"
 ```
 
-The reducer reads authenticated projections and lossless operands without installing a predictor. A later scientific review can read the stored evidence after acquisition closes. This does not authorize extending the experiment. Inspect the private `n03/production/withheld.json` for specific failures. Keep partial reductions private. After separate review of a coherent release use `python -m aai.report --only 03 --review "$PRIVATE/review/current"` for the offline report.
+The reducer reads authenticated projections and lossless operands without installing a predictor. A later scientific review can read the stored evidence after acquisition closes. This does not authorize extending the experiment. Inspect the private `n03/production/withheld.json` for specific failures. Keep partial reductions private. After separate review of a coherent release use `python -IB tools/course_run.py report --only 03` for the offline report.
 
 ## Bounded diagnostic dispatch and restoration
 
@@ -139,7 +138,7 @@ These commands read only the [course design](../design/README.md) and [reviewed 
 ```bash
 python -m aai.recovery plan
 python -m aai.recovery report
-python -m aai.report --only 04 --review "$PRIVATE/review/current"
+python -IB tools/course_run.py report --only 04
 ```
 
 ## Generated recovery checks

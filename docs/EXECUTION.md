@@ -2,6 +2,11 @@
 
 [Protocol](PROTOCOL.md) · [Study design](../design/README.md) · [Notebook deliverables](NOTEBOOKS.md)
 
+Apply the [storage policy](STORAGE_POLICY.md) to all new runs.
+Use the [offline workspace](COURSE_WORKSPACE.md) for isolated reconstruction.
+Keep deployed release identities, scientific gates and live volumes intact.
+Earlier examples of local files refer to the execution host's native storage.
+
 ## 1. Stage dependencies
 
 This design uses completed evidence as input to a new study. Historical training remains closed. Each materialized input has a version, an owner, its permitted use, and a record of the source and transformation that produced it. The public design identifies the expected population. Controlled records bind the physical inputs.

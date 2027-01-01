@@ -28,6 +28,12 @@ data and cache directories. Include each root once, check for read errors,
 and count shared hard links only once. Account separately for files outside
 WSL. Do not equate this total with space returned to the host filesystem.
 
+Use the shared storage commands in `docs/REMOTE_STORAGE.md` for aggregate
+accounting and version-specific transfers. Follow the [course workspace
+guide](COURSE_WORKSPACE.md) before rendering, rebuilding an index, or running
+a course study. Never use a historical machine path to locate a missing
+input. An incomplete restoration is ineligible for research execution.
+
 ## Before executing or transferring
 
 1. Check the execution host, destination, access rights, data permissions,
