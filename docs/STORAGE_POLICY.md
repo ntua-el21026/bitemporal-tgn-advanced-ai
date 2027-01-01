@@ -63,3 +63,9 @@ input. An incomplete restoration is ineligible for research execution.
 - Report remaining local usage, unverified items, and any retention or restore
   gaps. This policy does not authorize a migration, deletion of existing
   material, campaign changes, or additional spending.
+
+## Storage commands
+
+Use the [remote storage commands](REMOTE_STORAGE.md) for footprint checks,
+version-pinned transfer and remote execution. Run the staged guard before
+committing. Keep private adapters, grants and recovery keys outside Git.

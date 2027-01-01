@@ -25,3 +25,10 @@ for each part and leave the other part's running jobs undisturbed.
 Keep the public repository free of private paths, raw data, credentials,
 model payloads, and operational records. Review the staged diff and use
 explicit paths when committing.
+
+## Storage commands
+
+Codex, DeepSeek, ChatGPT and human operators follow the same placement rules.
+Use the [remote storage commands](docs/REMOTE_STORAGE.md) for footprint checks,
+version-pinned transfer and remote execution. Run the staged guard before
+committing. Keep private adapters, grants and recovery keys outside Git.
