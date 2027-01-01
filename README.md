@@ -47,6 +47,12 @@ The [design files](design/README.md) give the exact cohort and calendar selectio
 
 ## Access and reproducibility
 
+Follow the [storage policy](docs/STORAGE_POLICY.md) for both course parts.
+Use the laptop for development, approved remote hosts for experiments,
+and private SLICES S3 for durable research artifacts. Prepare a
+[remote course workspace](docs/COURSE_WORKSPACE.md) before running a report
+or reconstructing historical inputs.
+
 Run the four notebooks from the repository root with the [offline reporting instructions](docs/REPRODUCTION.md). The [results dictionary](results/README.md) connects each vector figure to its compact tables and identifies the available evidence. Canonical notebooks have empty outputs. Executed reports remain in controlled storage pending review.
 
 The [course package](src/aai/) also reads the original evidence in place under explicit access controls. Full predictor reconstruction requires the prepared releases, selected parameters, transforms, states and matching evaluation records. The public tables contain no source interactions, per-query predictions or model payloads.
