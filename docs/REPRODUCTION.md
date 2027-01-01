@@ -4,6 +4,14 @@
 
 The four notebooks run offline. Use the root of this checkout as the working directory. The scientific definitions are those of [AAI-A-1.0](../design/README.md). Historical evidence comes from the author's earlier Part A work. The course readers and displays implement a separate analysis. They do not start a trained model.
 
+## Execution location
+
+Follow the [storage policy](STORAGE_POLICY.md). The offline commands below
+run on a prepared remote host with verified inputs. Resolve filesystem paths
+there, including sibling directories and private review output. Preserve
+each release's expected layout. Keep the active controller and its database
+on the designated volume. Archive closed reports separately.
+
 ## Regenerate the reports
 
 Use Bash with an existing Python environment containing the reporting dependencies in [pyproject.toml](../pyproject.toml). The reviewed environment for rendering used CPython 3.12.14, Matplotlib 3.11.2, NumPy 2.5.5, ipykernel 7.4.0, nbclient 0.11.0 and nbformat 5.11.1. Use CPython 3.12.14 for the recorded sampling behavior. The retrospective readers use the standard library, including the Europe/Paris time zone database. The separate diagnostic worker requires the frozen operator environment described below. A separate environment can install the package with its report extra using `uv pip install '.[report]'` where the dependencies are available. An existing compatible environment requires no installation.
